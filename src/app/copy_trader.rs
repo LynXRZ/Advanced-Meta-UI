@@ -62,17 +62,20 @@ fn show_request_path() -> Option<PathBuf> {
 }
 
 /// `copy_trader.exe` lands in the same workspace `target/<profile>` directory as this
-/// app's own exe (same Cargo workspace), so check there first.
+/// app's own exe (same Cargo workspace). Resolve relative to `current_exe()` only --
+/// never the process's current working directory, which varies depending on how the
+/// exe was launched (e.g. double-clicked from Explorer, where CWD is the exe's own
+/// folder, not the repo root) and previously made this lookup unreliable.
 fn resolve_copy_trader_exe() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("copy_trader.exe"));
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("target").join("debug").join("copy_trader.exe"));
-        candidates.push(cwd.join("target").join("release").join("copy_trader.exe"));
+    let exe = std::env::current_exe().ok()?;
+    let profile_dir = exe.parent()?;
+    let mut candidates = vec![profile_dir.join("copy_trader.exe")];
+    // Also check the sibling profile directory (target/release <-> target/debug), so a
+    // debug build of this app can still find a release-only build of copy_trader.exe
+    // and vice versa.
+    if let Some(target_dir) = profile_dir.parent() {
+        candidates.push(target_dir.join("release").join("copy_trader.exe"));
+        candidates.push(target_dir.join("debug").join("copy_trader.exe"));
     }
     candidates.into_iter().find(|p| p.is_file())
 }
@@ -85,8 +88,19 @@ fn touch_sentinel(path: &std::path::Path) {
 }
 
 impl AdvancedMetaApp {
+    /// Spawns (or respawns) the detached copy_trader process. Safe to call whether or
+    /// not it's already marked activated -- used both for the initial "Activate"
+    /// button and for relaunching after the user quit the process directly (its own
+    /// tray Exit, task manager, etc.) while Advanced Meta UI stayed open.
     pub(super) fn activate_copy_trader(&mut self) {
         self.copy_trader_activated = true;
+        // A previous Deactivate may have left a stop-request sentinel behind if the
+        // process had already exited by the time it was written (nothing was left to
+        // consume and delete it). A fresh launch would otherwise see it immediately on
+        // startup and exit right away.
+        if let Some(path) = stop_request_path() {
+            let _ = std::fs::remove_file(path);
+        }
         match resolve_copy_trader_exe() {
             Some(exe) => match Command::new(&exe).arg("--start-minimized").spawn() {
                 Ok(_) => self.push_log(

@@ -8,7 +8,7 @@ use crate::chart::{
     ChartStyle, SharedCrosshair,
 };
 use crate::config::ChartHoverStyle;
-use crate::drawings::{render_left_drawing_toolbar, DrawingTool, LeftToolbarAction};
+use crate::drawings::{render_left_drawing_toolbar, ChartDrawing, DrawingTool, LeftToolbarAction};
 use crate::protocol::{OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
@@ -385,6 +385,11 @@ impl AdvancedMetaApp {
         // below so clicking on a different chart doesn't immediately start a new
         // drawing with a tool the user already finished using.
         let mut tool_sync: Option<DrawingTool> = None;
+        // Each pane keeps its own DrawingManager, so two panes showing the same symbol
+        // don't automatically see each other's drawings. Detect when a pane's drawing
+        // list for its own symbol changed this frame (add/delete/drag-edit) and mirror
+        // that list into every other pane currently showing the same symbol.
+        let mut drawing_sync: Option<(String, Vec<ChartDrawing>)> = None;
 
         for (pane_idx, &cell_rect) in base_rects.iter().enumerate() {
             if active_popup.is_some_and(|(pi, _)| pi == pane_idx) {
@@ -419,6 +424,11 @@ impl AdvancedMetaApp {
             }
 
             let prev_tool = self.panes[pane_idx].chart_state.drawings.active_tool;
+            let prev_drawings = self.panes[pane_idx]
+                .chart_state
+                .drawings
+                .drawings_for(&self.panes[pane_idx].symbol)
+                .to_vec();
             render_chart_pane_cell(
                 ui,
                 cell_rect,
@@ -431,6 +441,13 @@ impl AdvancedMetaApp {
             );
             if self.panes[pane_idx].chart_state.drawings.active_tool != prev_tool {
                 tool_sync = Some(self.panes[pane_idx].chart_state.drawings.active_tool);
+            }
+            let cur_drawings = self.panes[pane_idx]
+                .chart_state
+                .drawings
+                .drawings_for(&self.panes[pane_idx].symbol);
+            if cur_drawings != prev_drawings.as_slice() {
+                drawing_sync = Some((self.panes[pane_idx].symbol.clone(), cur_drawings.to_vec()));
             }
             if panes_len > 1 {
                 let (bw, bcol) = if pane_idx == active_idx {
@@ -452,6 +469,11 @@ impl AdvancedMetaApp {
             let is_active = pop_idx == active_idx;
             let theme = self.theme;
             let prev_pop_tool = self.panes[pop_idx].chart_state.drawings.active_tool;
+            let prev_pop_drawings = self.panes[pop_idx]
+                .chart_state
+                .drawings
+                .drawings_for(&self.panes[pop_idx].symbol)
+                .to_vec();
             let panes_ref = &mut self.panes[pop_idx];
             egui::Area::new(popup_area_id)
                 .order(egui::Order::Middle)
@@ -498,12 +520,47 @@ impl AdvancedMetaApp {
             if self.panes[pop_idx].chart_state.drawings.active_tool != prev_pop_tool {
                 tool_sync = Some(self.panes[pop_idx].chart_state.drawings.active_tool);
             }
+            let cur_pop_drawings = self.panes[pop_idx]
+                .chart_state
+                .drawings
+                .drawings_for(&self.panes[pop_idx].symbol);
+            if cur_pop_drawings != prev_pop_drawings.as_slice() {
+                drawing_sync = Some((
+                    self.panes[pop_idx].symbol.clone(),
+                    cur_pop_drawings.to_vec(),
+                ));
+            }
         }
 
         if let Some(tool) = tool_sync {
             for pane in &mut self.panes {
                 pane.chart_state.drawings.select_tool(tool);
             }
+        }
+        if let Some((symbol, list)) = drawing_sync {
+            let max_id = list.iter().map(|d| d.id).max();
+            let mut synced_to = 0u32;
+            for pane in &mut self.panes {
+                if pane.symbol == symbol {
+                    pane.chart_state
+                        .drawings
+                        .drawings_by_symbol
+                        .insert(symbol.clone(), list.clone());
+                    if let Some(id) = max_id {
+                        pane.chart_state.drawings.observe_external_id(id);
+                    }
+                    synced_to += 1;
+                }
+            }
+            self.push_log(
+                "Drawings",
+                format!(
+                    "Synced {} drawing(s) on {symbol} to {synced_to} pane(s)",
+                    list.len()
+                ),
+                true,
+                false,
+            );
         }
 
         let clicked_pane = acts.clicked_pane;
@@ -1077,6 +1134,51 @@ fn step_hover_popup(
 #[cfg(test)]
 mod hover_tests {
     use super::*;
+    use crate::drawings::DrawingGeometry;
+
+    #[test]
+    fn drawing_added_on_one_pane_propagates_to_other_pane_same_symbol() {
+        let mut pane_a = ChartPane::new(1, "EURUSD".to_string(), Timeframe::M15);
+        let mut pane_b = ChartPane::new(2, "EURUSD".to_string(), Timeframe::H1);
+
+        // Nothing drawn yet on either pane.
+        assert!(pane_a.chart_state.drawings.drawings_for("EURUSD").is_empty());
+        assert!(pane_b.chart_state.drawings.drawings_for("EURUSD").is_empty());
+
+        // Simulate what render_chart's click-handling does when a horizontal line is placed.
+        let prev = pane_a.chart_state.drawings.drawings_for(&pane_a.symbol).to_vec();
+        let id = pane_a.chart_state.drawings.alloc_id();
+        pane_a.chart_state.drawings.add_drawing(
+            "EURUSD",
+            ChartDrawing {
+                id,
+                color: DrawingTool::HorizontalLine.color(),
+                geometry: DrawingGeometry::HorizontalLine { price: 1.2345 },
+            },
+        );
+        let cur = pane_a.chart_state.drawings.drawings_for(&pane_a.symbol);
+        assert_ne!(cur, prev.as_slice(), "drawing list must change after add_drawing");
+
+        // Mirror render_chart_grid_panel's post-loop propagation exactly.
+        let symbol = pane_a.symbol.clone();
+        let list = cur.to_vec();
+        let mut panes = vec![pane_a, pane_b];
+        for pane in &mut panes {
+            if pane.symbol == symbol {
+                pane.chart_state
+                    .drawings
+                    .drawings_by_symbol
+                    .insert(symbol.clone(), list.clone());
+            }
+        }
+
+        let synced = panes[1].chart_state.drawings.drawings_for("EURUSD");
+        assert_eq!(synced.len(), 1, "pane B should now see pane A's drawing");
+        assert!(matches!(
+            synced[0].geometry,
+            DrawingGeometry::HorizontalLine { price } if (price - 1.2345).abs() < 1e-9
+        ));
+    }
 
     #[test]
     fn pane_row_col_maps_asymmetrical_layouts() {

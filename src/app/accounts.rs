@@ -385,9 +385,14 @@ impl AdvancedMetaApp {
                         ui.weak("Starting... (no status yet)");
                     }
                 }
+                let is_running = self.copy_trader_status.as_ref().is_some_and(|s| s.running);
                 ui.horizontal(|ui| {
-                    if ui.button("Show Window").clicked() {
-                        self.show_copy_trader_window();
+                    if is_running {
+                        if ui.button("Show Window").clicked() {
+                            self.show_copy_trader_window();
+                        }
+                    } else if ui.button("Start Copy Trader").clicked() {
+                        self.activate_copy_trader();
                     }
                     if ui.button("Deactivate").clicked() {
                         self.deactivate_copy_trader();
