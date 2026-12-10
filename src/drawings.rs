@@ -21,10 +21,13 @@ pub enum DrawingTool {
     Rectangle,
     Brush,
     Measure,
+    /// Long/Short Setup tool: click to place an entry/SL/TP risk-sized trade plan.
+    LongSetup,
+    ShortSetup,
 }
 
 impl DrawingTool {
-    pub const ALL: [DrawingTool; 10] = [
+    pub const ALL: [DrawingTool; 12] = [
         DrawingTool::Cursor,
         DrawingTool::TrendLine,
         DrawingTool::Ray,
@@ -35,6 +38,8 @@ impl DrawingTool {
         DrawingTool::Rectangle,
         DrawingTool::Brush,
         DrawingTool::Measure,
+        DrawingTool::LongSetup,
+        DrawingTool::ShortSetup,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +54,8 @@ impl DrawingTool {
             DrawingTool::Rectangle => "Rectangle Zone",
             DrawingTool::Brush => "Brush",
             DrawingTool::Measure => "Measure / Ruler",
+            DrawingTool::LongSetup => "Long Setup",
+            DrawingTool::ShortSetup => "Short Setup",
         }
     }
 
@@ -63,6 +70,43 @@ impl DrawingTool {
             DrawingTool::Rectangle => Color32::from_rgb(59, 130, 246),
             DrawingTool::Brush => Color32::from_rgb(244, 114, 182),
             DrawingTool::Measure => Color32::from_rgb(56, 189, 248),
+            DrawingTool::LongSetup => Color32::from_rgb(34, 197, 94),
+            DrawingTool::ShortSetup => Color32::from_rgb(239, 68, 68),
+        }
+    }
+}
+
+/// Risk sizing mode for a `DrawingGeometry::TradeSetup`: either a percent of account
+/// equity, or a fixed dollar amount.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum RiskMode {
+    Percent(f64),
+    Dollar(f64),
+}
+
+impl RiskMode {
+    pub fn value(self) -> f64 {
+        match self {
+            RiskMode::Percent(v) | RiskMode::Dollar(v) => v,
+        }
+    }
+
+    pub fn is_percent(self) -> bool {
+        matches!(self, RiskMode::Percent(_))
+    }
+
+    pub fn with_value(self, v: f64) -> Self {
+        match self {
+            RiskMode::Percent(_) => RiskMode::Percent(v),
+            RiskMode::Dollar(_) => RiskMode::Dollar(v),
+        }
+    }
+
+    /// Resolves to a dollar risk amount given the account's equity.
+    pub fn resolve_dollar(self, equity: f64) -> f64 {
+        match self {
+            RiskMode::Percent(pct) => equity * (pct / 100.0),
+            RiskMode::Dollar(amt) => amt,
         }
     }
 }
@@ -83,6 +127,29 @@ pub enum DrawingGeometry {
     FibRetracement { p1: ChartPoint, p2: ChartPoint },
     Rectangle { p1: ChartPoint, p2: ChartPoint },
     Brush { points: Vec<ChartPoint> },
+    /// A Long/Short Setup placed by `DrawingTool::LongSetup`/`ShortSetup`: entry/SL/TP
+    /// price handles (dragged via `DrawingHandle::Point1/2/3`) plus the risk-sizing
+    /// config needed to compute lot size and build the resulting order(s).
+    TradeSetup {
+        is_long: bool,
+        entry_time: i64,
+        entry_price: f64,
+        sl_price: f64,
+        /// Primary take-profit (handle `Point3`).
+        tp_price: f64,
+        /// Additional TP levels beyond the primary one, each `(price, close_pct)`
+        /// where `close_pct` is this level's share of total size (0-100). Each level
+        /// becomes its own separate position with its own fixed TP when placed.
+        extra_tps: Vec<(f64, f64)>,
+        risk_mode: RiskMode,
+        /// Number of laddered pending entries (1 = a single entry at `entry_price`).
+        /// When > 1, entries are evenly spaced in price between `ladder_from_price`
+        /// and `entry_price`.
+        split_entries: u32,
+        /// The market price captured when the setup was created/last reset -- the
+        /// start of the split-entry ladder. Unused when `split_entries == 1`.
+        ladder_from_price: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,6 +503,16 @@ fn paint_tool_icon(painter: &egui::Painter, r: Rect, tool: DrawingTool, col: Col
                 painter.line_segment([Pos2::new(x, c.y - 4.0), Pos2::new(x, c.y)], s);
             }
         }
+        DrawingTool::LongSetup => {
+            painter.line_segment([Pos2::new(c.x, r.max.y - 1.0), Pos2::new(c.x, r.min.y + 1.0)], s);
+            painter.line_segment([Pos2::new(c.x, r.min.y + 1.0), Pos2::new(c.x - 3.5, r.min.y + 4.5)], s);
+            painter.line_segment([Pos2::new(c.x, r.min.y + 1.0), Pos2::new(c.x + 3.5, r.min.y + 4.5)], s);
+        }
+        DrawingTool::ShortSetup => {
+            painter.line_segment([Pos2::new(c.x, r.min.y + 1.0), Pos2::new(c.x, r.max.y - 1.0)], s);
+            painter.line_segment([Pos2::new(c.x, r.max.y - 1.0), Pos2::new(c.x - 3.5, r.max.y - 4.5)], s);
+            painter.line_segment([Pos2::new(c.x, r.max.y - 1.0), Pos2::new(c.x + 3.5, r.max.y - 4.5)], s);
+        }
     }
 }
 
@@ -693,6 +770,35 @@ fn drawing_handles(geom: &DrawingGeometry, xf: &ChartTransform<'_>) -> Vec<(Draw
                 ),
             ]
         }
+        DrawingGeometry::TradeSetup {
+            entry_time,
+            entry_price,
+            sl_price,
+            tp_price,
+            ..
+        } => vec![
+            (
+                DrawingHandle::Point1,
+                xf.chart_point_to_pos(ChartPoint {
+                    time: *entry_time,
+                    price: *entry_price,
+                }),
+            ),
+            (
+                DrawingHandle::Point2,
+                xf.chart_point_to_pos(ChartPoint {
+                    time: *entry_time,
+                    price: *sl_price,
+                }),
+            ),
+            (
+                DrawingHandle::Point3,
+                xf.chart_point_to_pos(ChartPoint {
+                    time: *entry_time,
+                    price: *tp_price,
+                }),
+            ),
+        ],
         DrawingGeometry::HorizontalLine { .. }
         | DrawingGeometry::VerticalLine { .. }
         | DrawingGeometry::Brush { .. } => Vec::new(),
@@ -758,6 +864,19 @@ fn hits_drawing_body(
                 dist_point_to_segment(pos, xf.chart_point_to_pos(w[0]), xf.chart_point_to_pos(w[1]))
                     <= tol
             })
+        }
+        DrawingGeometry::TradeSetup {
+            entry_time,
+            entry_price,
+            sl_price,
+            tp_price,
+            ..
+        } => {
+            let x0 = xf.time_to_x(*entry_time);
+            pos.x >= x0 - tol
+                && [*entry_price, *sl_price, *tp_price]
+                    .iter()
+                    .any(|p| (pos.y - xf.price_to_y(*p)).abs() <= tol)
         }
     }
 }
@@ -827,6 +946,35 @@ pub fn apply_drawing_drag(
                 *pt = shift(*opt);
             }
         }
+        (
+            DrawingGeometry::TradeSetup {
+                entry_time,
+                entry_price,
+                sl_price,
+                tp_price,
+                ..
+            },
+            DrawingGeometry::TradeSetup {
+                entry_time: ot,
+                entry_price: oe,
+                sl_price: osl,
+                tp_price: otp,
+                ..
+            },
+        ) => match handle {
+            DrawingHandle::Body => {
+                *entry_time = *ot + dt;
+                *entry_price = (*oe + dp).max(1e-8);
+                *sl_price = (*osl + dp).max(1e-8);
+                *tp_price = (*otp + dp).max(1e-8);
+            }
+            DrawingHandle::Point1 => {
+                *entry_time = current.time;
+                *entry_price = current.price.max(1e-8);
+            }
+            DrawingHandle::Point2 => *sl_price = current.price.max(1e-8),
+            DrawingHandle::Point3 => *tp_price = current.price.max(1e-8),
+        },
         _ => {}
     }
 }
@@ -1122,6 +1270,70 @@ fn render_geometry(
                 plot_painter.line(pts, stroke);
             }
         }
+        DrawingGeometry::TradeSetup {
+            is_long,
+            entry_time,
+            entry_price,
+            sl_price,
+            tp_price,
+            extra_tps,
+            ..
+        } => {
+            let x0 = xf.time_to_x(*entry_time);
+            let x1 = xf.plot_rect.max.x;
+            let sl_color = Color32::from_rgb(239, 68, 68);
+            let tp_color = Color32::from_rgb(34, 197, 94);
+            let y_entry = xf.price_to_y(*entry_price);
+            let y_sl = xf.price_to_y(*sl_price);
+            let y_tp = xf.price_to_y(*tp_price);
+
+            let zone = |y_a: f32, y_b: f32, c: Color32| {
+                let r = Rect::from_min_max(
+                    Pos2::new(x0, y_a.min(y_b)),
+                    Pos2::new(x1, y_a.max(y_b)),
+                );
+                plot_painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 22));
+            };
+            zone(y_entry, y_sl, sl_color);
+            zone(y_entry, y_tp, tp_color);
+            for (px, _) in extra_tps {
+                zone(y_entry, xf.price_to_y(*px), tp_color);
+            }
+
+            let line_at = |y: f32, c: Color32, lbl: String| {
+                plot_painter.line_segment(
+                    [Pos2::new(x0, y), Pos2::new(x1, y)],
+                    Stroke::new(if selected { 2.0 } else { 1.4 }, c),
+                );
+                let badge = Rect::from_min_max(
+                    Pos2::new(x1 - 92.0, y - 8.0),
+                    Pos2::new(x1 - 2.0, y + 8.0),
+                );
+                plot_painter.rect_filled(badge, CornerRadius::same(3), c);
+                plot_painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    FontId::monospace(9.5),
+                    contrast_text(c),
+                );
+            };
+            line_at(y_entry, color, format!("Entry {entry_price:.digits$}"));
+            line_at(y_sl, sl_color, format!("SL {sl_price:.digits$}"));
+            line_at(y_tp, tp_color, format!("TP {tp_price:.digits$}"));
+            for (px, pct) in extra_tps {
+                line_at(xf.price_to_y(*px), tp_color, format!("TP {px:.digits$} ({pct:.0}%)"));
+            }
+
+            let dir_lbl = if *is_long { "LONG" } else { "SHORT" };
+            plot_painter.text(
+                Pos2::new(x0 + 4.0, y_entry - 4.0),
+                Align2::LEFT_BOTTOM,
+                dir_lbl,
+                FontId::monospace(10.0),
+                color,
+            );
+        }
     }
 
     if selected {
@@ -1177,6 +1389,177 @@ fn render_measure_overlay(
         FontId::monospace(10.0),
         contrast_text(accent),
     );
+}
+
+/// A single planned order to submit for a `DrawingGeometry::TradeSetup`, built by
+/// `build_setup_orders` and dispatched by the app as one `DriverCommand::PlaceOrder`
+/// each -- no further app-side tracking/monitoring after that (see plan: "Multiple
+/// TPs" = separate positions, "Split entries" = separate pending orders).
+#[derive(Debug, Clone)]
+pub struct PlannedOrder {
+    pub symbol: String,
+    pub side: &'static str,
+    pub order_kind: &'static str,
+    pub volume: f64,
+    pub price: f64,
+    pub sl: f64,
+    pub tp: f64,
+}
+
+/// Live-computed info for a `TradeSetup`, shown in its context menu (lot size, total
+/// risk $, R:R). `None` when the symbol's tick_value/tick_size spec isn't known yet.
+#[derive(Debug, Clone)]
+pub struct TradeSetupSummary {
+    pub entry_prices: Vec<f64>,
+    pub entry_sizes: Vec<f64>,
+    pub total_volume: f64,
+    pub risk_amount: f64,
+    pub reward_amount: f64,
+}
+
+/// Evenly spaces `split` entry prices between `ladder_from` (the market price at
+/// setup-creation time) and `geom_entry` (the chosen limit/stop entry); `split <= 1`
+/// is just the single entry price.
+fn ladder_entry_prices(geom_entry: f64, ladder_from: f64, split: u32) -> Vec<f64> {
+    let n = split.max(1);
+    if n == 1 {
+        return vec![geom_entry];
+    }
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / (n as f64 - 1.0);
+            ladder_from + (geom_entry - ladder_from) * t
+        })
+        .collect()
+}
+
+pub fn trade_setup_summary(
+    geom: &DrawingGeometry,
+    equity: f64,
+    tick_value: f64,
+    tick_size: f64,
+) -> Option<TradeSetupSummary> {
+    let DrawingGeometry::TradeSetup {
+        entry_price,
+        sl_price,
+        tp_price,
+        risk_mode,
+        split_entries,
+        ladder_from_price,
+        ..
+    } = geom
+    else {
+        return None;
+    };
+    if tick_value <= 0.0 || tick_size <= 0.0 {
+        return None;
+    }
+    let entry_prices = ladder_entry_prices(*entry_price, *ladder_from_price, *split_entries);
+    let risk_amount = risk_mode.resolve_dollar(equity);
+    let entry_sizes = crate::protocol::compute_split_entry_sizes(
+        &entry_prices,
+        *sl_price,
+        risk_amount,
+        tick_value,
+        tick_size,
+    )?;
+    let total_volume: f64 = entry_sizes.iter().sum();
+    let reward_distance = (tp_price - entry_price).abs();
+    let risk_distance = (sl_price - entry_price).abs();
+    let reward_amount = if risk_distance > 1e-12 {
+        risk_amount * (reward_distance / risk_distance)
+    } else {
+        0.0
+    };
+    Some(TradeSetupSummary {
+        entry_prices,
+        entry_sizes,
+        total_volume,
+        risk_amount,
+        reward_amount,
+    })
+}
+
+/// Builds the concrete order(s) to submit for a `TradeSetup`: one per (ladder entry x
+/// TP level) combination, each sized as its ladder entry's risk-sized volume split
+/// across TP levels by `close_pct`, rounded to the symbol's volume step. Market vs.
+/// pending order type is picked per-entry from `current_price` (within ~2 ticks of the
+/// entry price submits at market; otherwise a resting limit/stop in the implied
+/// direction). Returns `None` when the geometry isn't a `TradeSetup` or the risk
+/// sizing inputs are invalid (mirrors `trade_setup_summary`).
+pub fn build_setup_orders(
+    geom: &DrawingGeometry,
+    symbol: &str,
+    equity: f64,
+    tick_value: f64,
+    tick_size: f64,
+    volume_min: f64,
+    volume_max: f64,
+    volume_step: f64,
+    current_price: f64,
+) -> Option<Vec<PlannedOrder>> {
+    let DrawingGeometry::TradeSetup {
+        is_long,
+        sl_price,
+        tp_price,
+        extra_tps,
+        ..
+    } = geom
+    else {
+        return None;
+    };
+    let summary = trade_setup_summary(geom, equity, tick_value, tick_size)?;
+
+    let mut tp_levels: Vec<(f64, f64)> = Vec::new();
+    if extra_tps.is_empty() {
+        tp_levels.push((*tp_price, 100.0));
+    } else {
+        let used: f64 = extra_tps.iter().map(|(_, pct)| *pct).sum();
+        let primary_pct = (100.0 - used).max(0.0);
+        if primary_pct > 0.0 {
+            tp_levels.push((*tp_price, primary_pct));
+        }
+        tp_levels.extend(extra_tps.iter().copied().filter(|(_, pct)| *pct > 0.0));
+    }
+
+    let tol = tick_size.max(1e-9) * 2.0;
+    let mut out = Vec::new();
+    for (entry, size) in summary.entry_prices.iter().zip(summary.entry_sizes.iter()) {
+        let order_kind: &'static str = if (entry - current_price).abs() <= tol {
+            "MARKET"
+        } else if *is_long {
+            if *entry < current_price {
+                "LIMIT"
+            } else {
+                "STOP"
+            }
+        } else if *entry > current_price {
+            "LIMIT"
+        } else {
+            "STOP"
+        };
+        for (tp, pct) in &tp_levels {
+            let raw_vol = size * (pct / 100.0);
+            let vol = crate::mt5_pipe::normalize_lot(raw_vol, volume_min, volume_max, volume_step);
+            if vol <= 0.0 {
+                continue;
+            }
+            out.push(PlannedOrder {
+                symbol: symbol.to_string(),
+                side: if *is_long { "BUY" } else { "SELL" },
+                order_kind,
+                volume: vol,
+                price: if order_kind == "MARKET" { 0.0 } else { *entry },
+                sl: *sl_price,
+                tp: *tp,
+            });
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 #[cfg(test)]

@@ -231,6 +231,29 @@ impl AdvancedMetaApp {
                     self.history_loading = false;
                     self.push_log("Worker", message, false, true);
                 }
+                DriverEvent::SymbolSpec {
+                    symbol,
+                    digits,
+                    tick_value,
+                    tick_size,
+                    volume_min,
+                    volume_max,
+                    volume_step,
+                    ..
+                } => {
+                    self.symbol_spec_pending.remove(&symbol);
+                    self.symbol_specs.insert(
+                        symbol,
+                        super::SymbolSpecCached {
+                            digits,
+                            tick_value,
+                            tick_size,
+                            volume_min,
+                            volume_max,
+                            volume_step,
+                        },
+                    );
+                }
                 DriverEvent::Pong { .. } => {}
             }
         }

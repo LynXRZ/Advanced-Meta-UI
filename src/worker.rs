@@ -1331,6 +1331,38 @@ impl WorkerBridge {
                             });
                             ctx.request_repaint();
                         }
+                        DriverCommand::GetSymbolInfo { request_id, symbol }
+                            if rust_client.is_some() =>
+                        {
+                            let c = rust_client.as_mut().unwrap();
+                            let resolved = resolve_symbol_for_account(&symbol, &rust_symbols);
+                            match c.symbol_info(&resolved) {
+                                Ok(si) => {
+                                    let _ = event_tx.send(DriverEvent::SymbolSpec {
+                                        request_id,
+                                        symbol,
+                                        digits: si.digits,
+                                        tick_value: si.tick_value,
+                                        tick_size: si.tick_size,
+                                        volume_min: si.volume_min,
+                                        volume_max: si.volume_max,
+                                        volume_step: si.volume_step,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Err(err) => {
+                                    if is_pipe_transport_error(&err) {
+                                        trigger_pipe_err = Some(err);
+                                    } else {
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id,
+                                            message: format!("GetSymbolInfo failed: {err}"),
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
                         DriverCommand::PlaceOrder {
                             request_id,
                             symbol,

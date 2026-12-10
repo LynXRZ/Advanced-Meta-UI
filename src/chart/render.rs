@@ -3,6 +3,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2
 use crate::drawings::{
     apply_drawing_drag, hit_test_drawings, render_all_drawings, ChartDrawing,
     ChartTransform, DrawingDragState, DrawingGeometry, DrawingTool, MeasureOverlay, PendingDrawing,
+    RiskMode,
 };
 use crate::indicators::compute_ema;
 use crate::protocol::{estimate_price_pnl, format_pnl_badge};
@@ -151,7 +152,7 @@ pub fn render_chart(
                 out.refresh_chart = true;
             }
         }
-        show_chart_context_menu(&response, state, &params, None, None, &mut out);
+        show_chart_context_menu(&response, state, &params, None, None, None, &mut out);
         return out;
     }
 
@@ -166,7 +167,39 @@ pub fn render_chart(
             !wants_kbd && (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)),
         )
     });
-    if esc_pressed || response.secondary_clicked() {
+    let prev_xf = (state.last_max_price > state.last_min_price).then(|| ChartTransform {
+        plot_rect,
+        bars: params.bars,
+        timeframe: params.timeframe,
+        right_idx_f: state.last_right_idx_f,
+        bar_spacing: state.bar_spacing,
+        min_p: state.last_min_price,
+        max_p: state.last_max_price,
+    });
+
+    // Right-clicking directly on a TradeSetup opens its risk/entry config menu
+    // instead of the generic chart menu, and must keep it selected rather than
+    // falling into the Escape/right-click deselect branch below.
+    let right_clicked_setup = response.secondary_clicked().then(|| {
+        hover_pos.zip(prev_xf.as_ref()).and_then(|(p, xf)| {
+            if !plot_rect.contains(p) {
+                return None;
+            }
+            let (id, _) =
+                hit_test_drawings(p, state.drawings.drawings_for(params.symbol), state.drawings.selected_id, xf)?;
+            state
+                .drawings
+                .drawings_for(params.symbol)
+                .iter()
+                .find(|d| d.id == id && matches!(d.geometry, DrawingGeometry::TradeSetup { .. }))
+                .map(|_| id)
+        })
+    });
+    let right_clicked_setup = right_clicked_setup.flatten();
+
+    if right_clicked_setup.is_some() {
+        state.drawings.selected_id = right_clicked_setup;
+    } else if esc_pressed || response.secondary_clicked() {
         if state.drawings.pending.is_some()
             || state.drawings.measure.is_some()
             || state.drawings.active_tool != DrawingTool::Cursor
@@ -182,16 +215,6 @@ pub fn render_chart(
     } else if del_pressed && state.drawings.selected_id.is_some() {
         state.drawings.delete_selected_or_clear(params.symbol);
     }
-
-    let prev_xf = (state.last_max_price > state.last_min_price).then(|| ChartTransform {
-        plot_rect,
-        bars: params.bars,
-        timeframe: params.timeframe,
-        right_idx_f: state.last_right_idx_f,
-        bar_spacing: state.bar_spacing,
-        min_p: state.last_min_price,
-        max_p: state.last_max_price,
-    });
 
     let hovered_plus_rect = if state.drag_mode == DragMode::None {
         hover_pos.and_then(|pos| {
@@ -251,6 +274,7 @@ pub fn render_chart(
             .filter(|(p, _)| plot_rect.contains(*p))
             .map(|(p, xf)| round_price(xf.y_to_price(p.y), params.digits));
         state.context_menu_alarm = hovered_alarm_line;
+        state.context_menu_setup = right_clicked_setup;
     }
 
     if del_pressed && state.drawings.selected_id.is_none() {
@@ -417,6 +441,41 @@ pub fn render_chart(
                         }
                     }
                     DrawingTool::Brush => {}
+                    DrawingTool::LongSetup | DrawingTool::ShortSetup => {
+                        let is_long = tool == DrawingTool::LongSetup;
+                        let price_span = (xf.max_p - xf.min_p).abs().max(1e-6);
+                        let default_dist = price_span * 0.08;
+                        let (sl_price, tp_price) = if is_long {
+                            (pt.price - default_dist, pt.price + default_dist * 2.0)
+                        } else {
+                            (pt.price + default_dist, pt.price - default_dist * 2.0)
+                        };
+                        let ladder_from_price = params
+                            .latest_tick
+                            .map(|t| if is_long { t.ask } else { t.bid })
+                            .filter(|p| *p > 0.0)
+                            .or_else(|| params.bars.last().map(|b| b.close))
+                            .unwrap_or(pt.price);
+                        let id = state.drawings.alloc_id();
+                        state.drawings.add_drawing(
+                            params.symbol,
+                            ChartDrawing {
+                                id,
+                                color: tool.color(),
+                                geometry: DrawingGeometry::TradeSetup {
+                                    is_long,
+                                    entry_time: pt.time,
+                                    entry_price: pt.price,
+                                    sl_price: sl_price.max(1e-8),
+                                    tp_price: tp_price.max(1e-8),
+                                    extra_tps: Vec::new(),
+                                    risk_mode: RiskMode::Percent(1.0),
+                                    split_entries: 1,
+                                    ladder_from_price,
+                                },
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -487,7 +546,11 @@ pub fn render_chart(
                                     active: true,
                                 });
                             }
-                            DrawingTool::HorizontalLine | DrawingTool::VerticalLine | DrawingTool::Cursor => {
+                            DrawingTool::HorizontalLine
+                            | DrawingTool::VerticalLine
+                            | DrawingTool::LongSetup
+                            | DrawingTool::ShortSetup
+                            | DrawingTool::Cursor => {
                                 state.drag_mode = DragMode::Plot;
                             }
                         }
@@ -1516,6 +1579,7 @@ pub fn render_chart(
         &params,
         state.context_menu_alarm,
         state.context_menu_price,
+        state.context_menu_setup,
         &mut out,
     );
     out

@@ -217,6 +217,42 @@ pub fn estimate_price_pnl(
     None
 }
 
+/// Computes per-entry position sizes for a (possibly laddered/"split") trade setup so
+/// that, if *every* entry fills and price reaches `sl_price`, total loss equals exactly
+/// `risk_amount` -- entries closer to the stop get proportionally larger size since they
+/// have less room (each of `entry_prices.len()` entries carries an equal risk share,
+/// `risk_amount / n`). A single-entry setup is just this with a one-element slice.
+/// Returns `None` on invalid input (no entries, non-positive risk/tick_value/tick_size,
+/// or an entry sitting exactly on the stop price).
+pub fn compute_split_entry_sizes(
+    entry_prices: &[f64],
+    sl_price: f64,
+    risk_amount: f64,
+    tick_value: f64,
+    tick_size: f64,
+) -> Option<Vec<f64>> {
+    if entry_prices.is_empty()
+        || !risk_amount.is_finite()
+        || risk_amount <= 0.0
+        || !tick_value.is_finite()
+        || tick_value <= 0.0
+        || !tick_size.is_finite()
+        || tick_size <= 0.0
+    {
+        return None;
+    }
+    let risk_per_entry = risk_amount / entry_prices.len() as f64;
+    let mut sizes = Vec::with_capacity(entry_prices.len());
+    for &price in entry_prices {
+        let distance_ticks = (price - sl_price).abs() / tick_size;
+        if !distance_ticks.is_finite() || distance_ticks <= 0.0 {
+            return None;
+        }
+        sizes.push(risk_per_entry / (distance_ticks * tick_value));
+    }
+    Some(sizes)
+}
+
 pub fn format_pnl_badge(pnl: Option<f64>, hide_sensitive: bool) -> String {
     if hide_sensitive {
         return " (••••)".to_string();
@@ -437,6 +473,19 @@ pub enum DriverEvent {
     Pong {
         ts: u64,
     },
+    /// On-demand symbol spec for risk-based lot sizing (e.g. the trade Setup tool),
+    /// since `tick_value`/`tick_size` are otherwise only cached for symbols with an
+    /// open position/order. Requested via `DriverCommand::GetSymbolInfo`.
+    SymbolSpec {
+        request_id: String,
+        symbol: String,
+        digits: i32,
+        tick_value: f64,
+        tick_size: f64,
+        volume_min: f64,
+        volume_max: f64,
+        volume_step: f64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -510,6 +559,12 @@ pub enum DriverCommand {
     },
     SyncState,
     Ping,
+    /// Fetches tick_value/tick_size/volume_min/max/step/digits for a symbol that may
+    /// not have an open position/order yet (see `DriverEvent::SymbolSpec`).
+    GetSymbolInfo {
+        request_id: String,
+        symbol: String,
+    },
 }
 
 #[cfg(test)]
@@ -560,5 +615,78 @@ mod tests {
         assert_eq!(Timeframe::M15.one_step_lower(), Some(Timeframe::M5));
         assert_eq!(Timeframe::M5.one_step_lower(), Some(Timeframe::M1));
         assert_eq!(Timeframe::M1.one_step_lower(), None);
+    }
+
+    #[test]
+    fn get_symbol_info_and_symbol_spec_round_trip() {
+        let cmd = DriverCommand::GetSymbolInfo {
+            request_id: "sym-1".into(),
+            symbol: "EURUSD".into(),
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        let back: DriverCommand = serde_json::from_str(&json).unwrap();
+        match back {
+            DriverCommand::GetSymbolInfo { request_id, symbol } => {
+                assert_eq!(request_id, "sym-1");
+                assert_eq!(symbol, "EURUSD");
+            }
+            _ => panic!("wrong variant"),
+        }
+
+        let raw = r#"{"type":"symbol_spec","request_id":"sym-1","symbol":"EURUSD","digits":5,"tick_value":1.0,"tick_size":0.00001,"volume_min":0.01,"volume_max":50.0,"volume_step":0.01}"#;
+        let ev: DriverEvent = serde_json::from_str(raw).unwrap();
+        match ev {
+            DriverEvent::SymbolSpec {
+                symbol,
+                tick_value,
+                tick_size,
+                volume_min,
+                ..
+            } => {
+                assert_eq!(symbol, "EURUSD");
+                assert!((tick_value - 1.0).abs() < 1e-9);
+                assert!((tick_size - 0.00001).abs() < 1e-9);
+                assert!((volume_min - 0.01).abs() < 1e-9);
+            }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    #[test]
+    fn compute_split_entry_sizes_distributes_risk_evenly_and_sizes_larger_near_sl() {
+        // Single entry: risk/1 / (distance_ticks * tick_value).
+        let sizes = compute_split_entry_sizes(&[1.1000], 1.0950, 500.0, 1.0, 0.0001).unwrap();
+        assert_eq!(sizes.len(), 1);
+        assert!((sizes[0] - 10.0).abs() < 1e-9); // 500 / (50 ticks * 1.0)
+
+        // Three entries at different distances from SL (1.0950): 0.0050 / 0.0030 / 0.0010.
+        let entries = [1.1000, 1.0980, 1.0960];
+        let sizes = compute_split_entry_sizes(&entries, 1.0950, 300.0, 1.0, 0.0001).unwrap();
+        assert_eq!(sizes.len(), 3);
+        assert!((sizes[0] - 2.0).abs() < 1e-6); // 100 / 50 ticks
+        assert!((sizes[1] - (100.0 / 30.0)).abs() < 1e-6); // 100 / 30 ticks
+        assert!((sizes[2] - 10.0).abs() < 1e-6); // 100 / 10 ticks
+        assert!(sizes[2] > sizes[1] && sizes[1] > sizes[0], "closer to SL -> larger size");
+
+        // If every entry fills and SL is hit, total loss must equal the risk target.
+        let total_risk: f64 = sizes
+            .iter()
+            .zip(entries.iter())
+            .map(|(sz, &price)| sz * ((price - 1.0950).abs() / 0.0001) * 1.0)
+            .sum();
+        assert!((total_risk - 300.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compute_split_entry_sizes_rejects_invalid_input() {
+        assert_eq!(compute_split_entry_sizes(&[], 1.0950, 100.0, 1.0, 0.0001), None);
+        assert_eq!(
+            compute_split_entry_sizes(&[1.1000], 1.1000, 100.0, 1.0, 0.0001),
+            None,
+            "entry exactly on SL has zero distance"
+        );
+        assert_eq!(compute_split_entry_sizes(&[1.1000], 1.0950, 0.0, 1.0, 0.0001), None);
+        assert_eq!(compute_split_entry_sizes(&[1.1000], 1.0950, 100.0, 0.0, 0.0001), None);
+        assert_eq!(compute_split_entry_sizes(&[1.1000], 1.0950, 100.0, 1.0, 0.0), None);
     }
 }
