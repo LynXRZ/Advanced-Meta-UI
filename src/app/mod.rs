@@ -20,9 +20,9 @@ use crate::chart::{ChartLayout, ChartStyle, SharedCrosshair};
 use crate::config::{ChartHoverStyle, OrderKind, PaneConfig, RightDrawerTab, WorkspaceConfig};
 use crate::multi_account::{AccountSlotState, BroadcastLotMode, MultiAccountBridge};
 use crate::protocol::{
-    AccountPayload, ActiveBridge, BridgeMode, CalendarItem, CodebaseItem, ExposureItem,
-    HelloPayload, HistoryDealItem, HistoryOrderItem, NewsItem, OrderItem, PositionItem,
-    TerminalLogLine, TickItem, Timeframe,
+    AccountPayload, ActiveBridge, BridgeMode, CalendarItem, CodebaseItem, DriverCommand,
+    ExposureItem, HelloPayload, HistoryDealItem, HistoryOrderItem, NewsItem, OrderItem,
+    PositionItem, TerminalLogLine, TickItem, Timeframe,
 };
 use crate::theme::{apply_native_window_theme, apply_theme, AppTheme};
 use crate::toolbox::{LogEntry, MailboxMessage, PriceAlert, ToolboxUiState};
@@ -33,6 +33,19 @@ use side_panels::{load_alerts, load_watchlist};
 
 fn clock_now() -> String {
     Local::now().format("%H:%M:%S").to_string()
+}
+
+/// On-demand symbol spec cache (see `DriverEvent::SymbolSpec`) used for risk-based lot
+/// sizing -- e.g. the trade Setup tool -- on symbols that may have no open
+/// position/order yet (the only other place `tick_value`/`tick_size` get cached).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SymbolSpecCached {
+    pub(super) digits: i32,
+    pub(super) tick_value: f64,
+    pub(super) tick_size: f64,
+    pub(super) volume_min: f64,
+    pub(super) volume_max: f64,
+    pub(super) volume_step: f64,
 }
 
 pub struct AdvancedMetaApp {
@@ -72,6 +85,13 @@ pub struct AdvancedMetaApp {
     /// reset the user's chosen tickers.
     layout_pane_cache: Vec<(ChartLayout, Vec<PaneConfig>)>,
     ticks: HashMap<String, TickItem>,
+    /// Lazily-fetched tick_value/tick_size/volume spec per symbol, for risk-based lot
+    /// sizing where there's no open position/order to read it from already.
+    symbol_specs: HashMap<String, SymbolSpecCached>,
+    /// Symbols for which a `GetSymbolInfo` request is already in flight (with when it
+    /// was sent, so a lost/failed response doesn't permanently block a retry) --
+    /// avoids spamming duplicate requests every frame while waiting on the response.
+    symbol_spec_pending: HashMap<String, Instant>,
 
     positions: Vec<PositionItem>,
     orders: Vec<OrderItem>,
@@ -234,6 +254,8 @@ impl AdvancedMetaApp {
             active_pane: cfg.active_pane,
             layout_pane_cache: cfg.layout_panes,
             ticks: HashMap::new(),
+            symbol_specs: HashMap::new(),
+            symbol_spec_pending: HashMap::new(),
             positions: Vec::new(),
             orders: Vec::new(),
             exposure: Vec::new(),
@@ -372,6 +394,29 @@ impl AdvancedMetaApp {
 
     fn active_timeframe(&self) -> Timeframe {
         self.active_pane().timeframe
+    }
+
+    /// Returns the cached spec if available, otherwise kicks off a `GetSymbolInfo`
+    /// request (once -- subsequent calls while it's in flight are no-ops) and returns
+    /// `None` until the response lands. Used for risk-based lot sizing (the trade
+    /// Setup tool) on symbols with no open position/order to read tick_value from.
+    pub(super) fn symbol_spec_or_fetch(&mut self, symbol: &str) -> Option<SymbolSpecCached> {
+        if let Some(spec) = self.symbol_specs.get(symbol) {
+            return Some(*spec);
+        }
+        let stale = self
+            .symbol_spec_pending
+            .get(symbol)
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(5));
+        if self.mt5_connected && stale {
+            self.symbol_spec_pending.insert(symbol.to_string(), Instant::now());
+            let req_id = self.next_req_id("sym");
+            self.worker.send(&DriverCommand::GetSymbolInfo {
+                request_id: req_id,
+                symbol: symbol.to_string(),
+            });
+        }
+        None
     }
 }
 

@@ -8,7 +8,9 @@ use crate::chart::{
     ChartStyle, SharedCrosshair,
 };
 use crate::config::ChartHoverStyle;
-use crate::drawings::{render_left_drawing_toolbar, ChartDrawing, DrawingTool, LeftToolbarAction};
+use crate::drawings::{
+    render_left_drawing_toolbar, ChartDrawing, DrawingTool, LeftToolbarAction, PlannedOrder,
+};
 use crate::protocol::{OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
@@ -17,6 +19,8 @@ use super::pane::ChartPane;
 use super::AdvancedMetaApp;
 
 pub(super) struct PaneRenderShared<'a> {
+    pub(super) account_equity: f64,
+    pub(super) symbol_specs: &'a HashMap<String, super::SymbolSpecCached>,
     pub(super) positions: &'a [PositionItem],
     pub(super) orders: &'a [OrderItem],
     pub(super) alerts: &'a [PriceAlert],
@@ -56,6 +60,7 @@ pub(super) struct PaneFrameActions {
     pub(super) open_settings_pane: Option<usize>,
     pub(super) open_order_pane: Option<usize>,
     pub(super) refresh_pane: Option<usize>,
+    pub(super) place_setup_orders: Vec<PlannedOrder>,
 }
 
 impl AdvancedMetaApp {
@@ -117,6 +122,18 @@ impl AdvancedMetaApp {
         let total_rect = ui.available_rect_before_wrap();
         if total_rect.width() < 20.0 || total_rect.height() < 20.0 || self.panes.is_empty() {
             return;
+        }
+
+        // Fetched once up front (needs `&mut self`) so the Setup tool's risk-sizing
+        // context menu has tick_value/tick_size available even for symbols with no
+        // open position/order to read it from otherwise.
+        let account_equity = self.account.as_ref().map(|a| a.equity).unwrap_or(0.0);
+        let pane_symbols: Vec<String> = self.panes.iter().map(|p| p.symbol.clone()).collect();
+        let mut symbol_specs: HashMap<String, super::SymbolSpecCached> = HashMap::new();
+        for sym in pane_symbols {
+            if let Some(spec) = self.symbol_spec_or_fetch(&sym) {
+                symbol_specs.insert(sym, spec);
+            }
         }
 
         let rows = self.chart_layout.row_counts();
@@ -370,6 +387,8 @@ impl AdvancedMetaApp {
         let mt5_connected = self.mt5_connected;
         let server_now_sec = self.current_server_now_sec();
         let shared = PaneRenderShared {
+            account_equity,
+            symbol_specs: &symbol_specs,
             positions: &self.positions,
             orders: &self.orders,
             alerts: &self.alerts,
@@ -588,6 +607,7 @@ impl AdvancedMetaApp {
         let toggle_alerts = acts.toggle_alerts;
         let delete_alerts = acts.delete_alerts;
         let need_more_panes = acts.need_more_panes;
+        let place_setup_orders = acts.place_setup_orders;
         let sym_change = acts.sym_change;
         let tf_change = acts.tf_change;
         let close_pane = acts.close_pane;
@@ -665,6 +685,20 @@ impl AdvancedMetaApp {
         }
         for id in delete_alerts {
             self.handle_toolbox_action(crate::toolbox::ToolboxAction::DeleteAlert(id));
+        }
+        for planned in place_setup_orders {
+            let req_id = self.next_req_id("setup");
+            self.worker.send(&crate::protocol::DriverCommand::PlaceOrder {
+                request_id: req_id,
+                symbol: planned.symbol,
+                side: planned.side.to_string(),
+                order_kind: planned.order_kind.to_string(),
+                volume: planned.volume,
+                price: planned.price,
+                sl: planned.sl,
+                tp: planned.tp,
+                comment: "Setup Tool".into(),
+            });
         }
         for idx in need_more_panes {
             if let Some(pane) = self.panes.get_mut(idx) {
@@ -1009,6 +1043,7 @@ fn render_chart_pane_cell(
                 None
             };
             let can_retry = pane.bars_error.is_some() || timed_out_empty || !shared.mt5_connected;
+            let setup_spec = shared.symbol_specs.get(&pane.symbol).copied().unwrap_or_default();
 
             let chart_out = render_chart(
                 ui,
@@ -1038,6 +1073,12 @@ fn render_chart_pane_cell(
                     magnifier_bars: &pane.magnifier_bars,
                     magnifier_timeframe: pane.magnifier_timeframe,
                     magnifier_loading: pane.magnifier_loading,
+                    account_equity: shared.account_equity,
+                    setup_tick_value: setup_spec.tick_value,
+                    setup_tick_size: setup_spec.tick_size,
+                    setup_volume_min: setup_spec.volume_min,
+                    setup_volume_max: setup_spec.volume_max,
+                    setup_volume_step: setup_spec.volume_step,
                 },
             );
 
@@ -1073,6 +1114,9 @@ fn render_chart_pane_cell(
             }
             if chart_out.need_more {
                 acts.need_more_panes.push(pane_idx);
+            }
+            if !chart_out.place_setup_orders.is_empty() {
+                acts.place_setup_orders.extend(chart_out.place_setup_orders);
             }
         },
     );

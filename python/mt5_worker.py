@@ -1029,6 +1029,33 @@ def _read_mt5_log_folder(folder: str, limit: int) -> list[dict[str, str]]:
     return parsed
 
 
+def handle_get_symbol_info(cmd: dict[str, Any]) -> None:
+    """On-demand tick_value/tick_size/volume spec for risk-based lot sizing (e.g. the
+    trade Setup tool) -- mirrors the --rpc mode's `op == "symbol_info"` handler, but
+    emits a SymbolSpec event on the normal telemetry stream instead of an RPC reply."""
+    req_id = str(cmd.get("request_id", ""))
+    req_symbol = str(cmd.get("symbol", ""))
+    symbol = _resolve_symbol(req_symbol)
+    mt5.symbol_select(symbol, True)
+    si = mt5.symbol_info(symbol)
+    if si is None:
+        emit_error(f"symbol_info None for {req_symbol}", req_id)
+        return
+    emit(
+        {
+            "type": "symbol_spec",
+            "request_id": req_id,
+            "symbol": req_symbol,
+            "digits": int(si.digits),
+            "tick_value": float(getattr(si, "trade_tick_value", 0.0) or 0.0),
+            "tick_size": float(getattr(si, "trade_tick_size", 0.0) or getattr(si, "point", 0.0) or 0.0),
+            "volume_min": float(si.volume_min),
+            "volume_max": float(si.volume_max),
+            "volume_step": float(si.volume_step),
+        }
+    )
+
+
 def handle_get_terminal_logs(cmd: dict[str, Any]) -> None:
     req_id = str(cmd.get("request_id", ""))
     limit = max(20, min(300, int(cmd.get("limit", 120))))
@@ -1176,7 +1203,7 @@ def main() -> None:
                 continue
 
             if not connected:
-                if ctype in ("get_bars", "get_history", "get_codebase", "get_terminal_logs", "sync_state"):
+                if ctype in ("get_bars", "get_history", "get_codebase", "get_terminal_logs", "get_symbol_info", "sync_state"):
                     if len(deferred_cmds) >= 24:
                         deferred_cmds.pop(0)
                     deferred_cmds.append(cmd)
@@ -1207,6 +1234,8 @@ def main() -> None:
                     handle_get_codebase(cmd)
                 elif ctype == "get_terminal_logs":
                     handle_get_terminal_logs(cmd)
+                elif ctype == "get_symbol_info":
+                    handle_get_symbol_info(cmd)
                 elif ctype == "place_order":
                     handle_place_order(cmd)
                     _sync_all_state()

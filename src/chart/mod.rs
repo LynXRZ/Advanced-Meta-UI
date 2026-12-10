@@ -13,7 +13,7 @@ pub use render::render_chart;
 
 use serde::{Deserialize, Serialize};
 
-use crate::drawings::DrawingManager;
+use crate::drawings::{DrawingManager, PlannedOrder};
 use crate::protocol::{BarItem, OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::AppTheme;
 use crate::toolbox::{AlertCondition, PriceAlert};
@@ -257,6 +257,10 @@ pub struct ChartOutput {
     pub open_settings: bool,
     pub open_order_ticket: bool,
     pub refresh_chart: bool,
+    /// Orders to submit for a `TradeSetup`, built by the "Place Order(s)" button in
+    /// its context menu -- the app sends one `DriverCommand::PlaceOrder` per entry and
+    /// never tracks the setup afterward.
+    pub place_setup_orders: Vec<PlannedOrder>,
 }
 
 pub struct ChartState {
@@ -277,6 +281,10 @@ pub struct ChartState {
     pub alarm_drag: Option<AlarmDragState>,
     pub context_menu_price: Option<f64>,
     pub context_menu_alarm: Option<AlarmDragState>,
+    /// Id of the `TradeSetup` drawing that was right-clicked to open the context
+    /// menu, if any -- lets `show_chart_context_menu` render that setup's risk/entry
+    /// config instead of (or alongside) the generic chart menu.
+    pub context_menu_setup: Option<u64>,
     pub drawings: DrawingManager,
     pub last_dataset_key: String,
     pub last_dataset_symbol: String,
@@ -304,6 +312,7 @@ impl Default for ChartState {
             alarm_drag: None,
             context_menu_price: None,
             context_menu_alarm: None,
+            context_menu_setup: None,
             drawings: DrawingManager::default(),
             last_dataset_key: String::new(),
             last_dataset_symbol: String::new(),
@@ -340,4 +349,15 @@ pub struct ChartParams<'a> {
     pub magnifier_bars: &'a [BarItem],
     pub magnifier_timeframe: Option<Timeframe>,
     pub magnifier_loading: bool,
+    /// Account equity, for the Setup tool's `RiskMode::Percent` sizing.
+    pub account_equity: f64,
+    /// This pane's symbol spec, for the Setup tool's risk-based lot sizing. Zeroed
+    /// when not yet fetched (see `AdvancedMetaApp::symbol_spec_or_fetch`), in which
+    /// case the Setup context menu shows a "fetching symbol info..." placeholder
+    /// instead of a lot size.
+    pub setup_tick_value: f64,
+    pub setup_tick_size: f64,
+    pub setup_volume_min: f64,
+    pub setup_volume_max: f64,
+    pub setup_volume_step: f64,
 }
