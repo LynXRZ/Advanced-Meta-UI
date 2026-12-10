@@ -1,0 +1,151 @@
+//! Launches and monitors the detached `copy_trader` plugin process (ported from the
+//! sibling Copy_Trader project). Advanced Meta UI never embeds copy-trading logic here —
+//! it only spawns the independent binary and polls the small JSON status file it writes,
+//! so the two processes stay fully decoupled and the copier keeps running even after this
+//! app exits.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+use super::AdvancedMetaApp;
+
+/// Must match the `channel_name` the ported `copy_trader` crate defaults to
+/// (`CopierConfig::default().channel_name`), since the status filename is derived from it.
+const DEFAULT_CHANNEL_NAME: &str = "CopyTrader_Ch1";
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct CopyTraderStatusView {
+    pub running: bool,
+    pub status_text: String,
+    pub bridge_type: String,
+    pub master_login: i64,
+    pub master_balance: f64,
+    pub master_equity: f64,
+    pub master_currency: String,
+    pub copier_login: i64,
+    pub copier_balance: f64,
+    pub copier_equity: f64,
+    pub copier_currency: String,
+    pub master_positions_count: usize,
+    pub master_orders_count: usize,
+    pub active_copied_count: usize,
+    #[allow(dead_code)]
+    pub recent_logs: Vec<String>,
+}
+
+fn safe_channel_name(channel: &str) -> String {
+    channel
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
+fn copy_trader_state_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|appdata| PathBuf::from(appdata).join("AdvancedMetaUI").join("CopyTrader"))
+}
+
+fn status_file_path() -> Option<PathBuf> {
+    copy_trader_state_dir()
+        .map(|dir| dir.join(format!("copier_status_{}.json", safe_channel_name(DEFAULT_CHANNEL_NAME))))
+}
+
+fn stop_request_path() -> Option<PathBuf> {
+    copy_trader_state_dir().map(|dir| dir.join("copier_stop_request.json"))
+}
+
+fn show_request_path() -> Option<PathBuf> {
+    copy_trader_state_dir().map(|dir| dir.join("copier_show_request.json"))
+}
+
+/// `copy_trader.exe` lands in the same workspace `target/<profile>` directory as this
+/// app's own exe (same Cargo workspace), so check there first.
+fn resolve_copy_trader_exe() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("copy_trader.exe"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target").join("debug").join("copy_trader.exe"));
+        candidates.push(cwd.join("target").join("release").join("copy_trader.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn touch_sentinel(path: &std::path::Path) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, b"{}");
+}
+
+impl AdvancedMetaApp {
+    pub(super) fn activate_copy_trader(&mut self) {
+        self.copy_trader_activated = true;
+        match resolve_copy_trader_exe() {
+            Some(exe) => match Command::new(&exe).arg("--start-minimized").spawn() {
+                Ok(_) => self.push_log(
+                    "CopyTrader",
+                    "Copy Trader activated — launched minimized to tray.",
+                    true,
+                    false,
+                ),
+                Err(err) => self.push_log(
+                    "CopyTrader",
+                    format!("Failed to launch copy_trader.exe: {err}"),
+                    false,
+                    true,
+                ),
+            },
+            None => self.push_log(
+                "CopyTrader",
+                "copy_trader.exe not found. Build it once with `cargo build -p copy_trader --release`.",
+                false,
+                true,
+            ),
+        }
+    }
+
+    pub(super) fn deactivate_copy_trader(&mut self) {
+        self.copy_trader_activated = false;
+        self.copy_trader_status = None;
+        if let Some(path) = stop_request_path() {
+            touch_sentinel(&path);
+        }
+        self.push_log(
+            "CopyTrader",
+            "Copy Trader deactivated — asked the running instance to exit.",
+            true,
+            false,
+        );
+    }
+
+    pub(super) fn show_copy_trader_window(&mut self) {
+        if let Some(path) = show_request_path() {
+            touch_sentinel(&path);
+        }
+    }
+
+    /// Polls the status JSON file the detached process writes every ~1s; cheap to call
+    /// every frame since it self-throttles and is a no-op when not activated.
+    pub(super) fn poll_copy_trader_status(&mut self) {
+        if !self.copy_trader_activated {
+            return;
+        }
+        if self.last_copy_trader_poll_at.elapsed() < Duration::from_millis(1200) {
+            return;
+        }
+        self.last_copy_trader_poll_at = Instant::now();
+        let Some(path) = status_file_path() else {
+            return;
+        };
+        self.copy_trader_status = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<CopyTraderStatusView>(&raw).ok());
+    }
+}

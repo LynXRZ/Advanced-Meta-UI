@@ -348,6 +348,60 @@ impl AdvancedMetaApp {
         });
         ui.separator();
 
+        ui.group(|ui| {
+            ui.label(RichText::new("Copy Trader").strong());
+            if self.copy_trader_activated {
+                match &self.copy_trader_status {
+                    Some(status) => {
+                        let status_color = if status.running {
+                            pal.ok_fg
+                        } else {
+                            pal.err_fg
+                        };
+                        ui.colored_label(status_color, &status.status_text);
+                        ui.small(format!("Bridge: {}", status.bridge_type));
+                        ui.label(format!(
+                            "Master #{} : {:.2} / {:.2} {}",
+                            status.master_login,
+                            status.master_balance,
+                            status.master_equity,
+                            status.master_currency
+                        ));
+                        ui.label(format!(
+                            "Copier #{} : {:.2} / {:.2} {}",
+                            status.copier_login,
+                            status.copier_balance,
+                            status.copier_equity,
+                            status.copier_currency
+                        ));
+                        ui.small(format!(
+                            "{} master pos / {} orders — {} actively copied",
+                            status.master_positions_count,
+                            status.master_orders_count,
+                            status.active_copied_count
+                        ));
+                    }
+                    None => {
+                        ui.weak("Starting... (no status yet)");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Show Window").clicked() {
+                        self.show_copy_trader_window();
+                    }
+                    if ui.button("Deactivate").clicked() {
+                        self.deactivate_copy_trader();
+                    }
+                });
+            } else {
+                ui.weak("Runs as its own detached process (keeps copying even if this app closes).");
+                if ui.button("Activate Copy Trader").clicked() {
+                    self.activate_copy_trader();
+                }
+            }
+        });
+        ui.separator();
+
         if self.multi_slots.is_empty() {
             ui.weak("No MT5 terminals discovered yet.");
             return;
