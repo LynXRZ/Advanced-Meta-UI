@@ -1,0 +1,1805 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use eframe::egui;
+
+use crate::mt5_pipe::{
+    resolve_symbol_for_account, round_to_digits, timeframe_to_mt5_code, DirectMt5Client,
+    MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT, ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT,
+    ORDER_TYPE_SELL_STOP, POS_TYPE_BUY, POS_TYPE_SELL,
+};
+use crate::protocol::{
+    AccountPayload, ActiveBridge, BarItem, BridgeMode, DriverCommand, DriverEvent, HelloPayload,
+    OrderItem, PositionItem, TerminalLogLine,
+};
+
+const EMBEDDED_WORKER_PY: &str = include_str!("../python/mt5_worker.py");
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct Mt5TerminalInfo {
+    pub terminal_id: String,
+    pub exe_path: String,
+    pub label: String,
+}
+
+pub fn decode_origin_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let utf16: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&utf16).trim().to_string();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let utf16: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&utf16).trim().to_string();
+    }
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(stripped).trim().to_string()
+}
+
+pub fn discover_mt5_terminals() -> Vec<Mt5TerminalInfo> {
+    let mut found = Vec::new();
+    let mut seen_exes: HashSet<String> = HashSet::new();
+
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let root = PathBuf::from(appdata).join("MetaQuotes").join("Terminal");
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let term_dir = entry.path();
+                if !term_dir.is_dir() {
+                    continue;
+                }
+                let origin_file = term_dir.join("origin.txt");
+                let Ok(bytes) = fs::read(&origin_file) else {
+                    continue;
+                };
+                let origin = decode_origin_bytes(&bytes);
+                if origin.is_empty() {
+                    continue;
+                }
+                let exe = PathBuf::from(&origin).join("terminal64.exe");
+                if exe.is_file() {
+                    let exe_str = exe.display().to_string();
+                    let key = exe_str.to_lowercase();
+                    if seen_exes.insert(key) {
+                        let label = PathBuf::from(&origin)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| origin.clone());
+                        found.push(Mt5TerminalInfo {
+                            terminal_id: entry.file_name().to_string_lossy().to_string(),
+                            exe_path: exe_str,
+                            label,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    found
+}
+
+pub fn resolve_worker_script_path() -> Result<PathBuf, std::io::Error> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("python").join("mt5_worker.py"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("python").join("mt5_worker.py"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent();
+        for _ in 0..5 {
+            if let Some(d) = dir {
+                candidates.push(d.join("python").join("mt5_worker.py"));
+                dir = d.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+
+    let fallback = std::env::temp_dir().join("advanced_meta_ui_mt5_worker.py");
+    if fs::read_to_string(&fallback).ok().as_deref() != Some(EMBEDDED_WORKER_PY) {
+        fs::write(&fallback, EMBEDDED_WORKER_PY)?;
+    }
+    Ok(fallback)
+}
+
+pub fn spawn_python_script(script_path: &PathBuf, extra_args: &[&str]) -> std::io::Result<Child> {
+    let candidates: [(&str, &[&str]); 2] = [("python", &["-u"]), ("py", &["-3.12", "-u"])];
+    let mut last_err = None;
+
+    for (bin, args) in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .arg(script_path)
+            .args(extra_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "python not found")
+    }))
+}
+
+fn spawn_python_child(script_path: &PathBuf) -> std::io::Result<Child> {
+    spawn_python_script(script_path, &[])
+}
+
+pub struct WorkerBridge {
+    cmd_tx: mpsc::Sender<DriverCommand>,
+    pub event_rx: mpsc::Receiver<DriverEvent>,
+    shutdown: Arc<AtomicBool>,
+    restart_req: Arc<AtomicBool>,
+    last_selected_terminal: Arc<Mutex<Option<String>>>,
+}
+
+fn pipe_order_type_name(t: i32) -> &'static str {
+    match t {
+        0 => "BUY",
+        1 => "SELL",
+        2 => "BUY_LIMIT",
+        3 => "SELL_LIMIT",
+        4 => "BUY_STOP",
+        5 => "SELL_STOP",
+        6 => "BUY_STOP_LIMIT",
+        7 => "SELL_STOP_LIMIT",
+        _ => "ORDER",
+    }
+}
+
+fn resolve_rust_target_exe(selected: &str, terminals: &[Mt5TerminalInfo]) -> String {
+    let trimmed = selected.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    terminals
+        .first()
+        .map(|t| t.exe_path.clone())
+        .unwrap_or_default()
+}
+
+fn write_json_line(stdin: &mut std::process::ChildStdin, val: &serde_json::Value) -> bool {
+    let line = val.to_string() + "\n";
+    stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+}
+
+fn send_cmd_to_python(stdin: &mut std::process::ChildStdin, cmd: &DriverCommand) -> bool {
+    let Ok(mut line) = serde_json::to_string(cmd) else {
+        return true;
+    };
+    if !line.ends_with('\n') {
+        line.push('\n');
+    }
+    stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
+}
+
+fn try_connect_rust_primary(
+    target_exe: &str,
+    terminals: &[Mt5TerminalInfo],
+) -> Result<(DirectMt5Client, String, String, HelloPayload, Vec<String>), String> {
+    let mut candidates = Vec::new();
+    let explicit = target_exe.trim();
+    if !explicit.is_empty() {
+        candidates.push(explicit.to_string());
+    } else {
+        for t in terminals {
+            candidates.push(t.exe_path.clone());
+        }
+    }
+    if candidates.is_empty() {
+        return Err("No MT5 terminal executable discovered for Rust named pipe".to_string());
+    }
+
+    let mut last_err = String::new();
+    for exe in candidates {
+        match DirectMt5Client::connect_existing(&exe, "Primary", 1_500) {
+            Ok(mut client) => match client.verify_health() {
+                Ok(()) => {
+                    let acct = client.fetch_account_info()?;
+                    let term = client.fetch_terminal_info()?;
+                    let all_syms = client.list_symbols().unwrap_or_default();
+                    let visible: Vec<String> = all_syms.iter().take(250).cloned().collect();
+                    let data_path = term.data_path.clone();
+                    let hello = HelloPayload {
+                        account: acct.login,
+                        broker: acct.company,
+                        server: String::new(),
+                        currency: if acct.currency.is_empty() {
+                            "USD".to_string()
+                        } else {
+                            acct.currency
+                        },
+                        leverage: acct.leverage,
+                        trade_mode: if term.trade_allowed { "LIVE" } else { "VIEW" }.to_string(),
+                        terminal_path: if term.path.is_empty() { exe.clone() } else { term.path },
+                        symbols: visible,
+                    };
+                    return Ok((client, exe, data_path, hello, all_syms));
+                }
+                Err(err) => last_err = err,
+            },
+            Err(err) => last_err = err,
+        }
+    }
+    Err(if last_err.is_empty() {
+        "MT5 Rust pipe offline".to_string()
+    } else {
+        last_err
+    })
+}
+
+fn aggregate_m15_to_m45(
+    rates: &[BarItem],
+    digits: i32,
+    drop_oldest_incomplete: bool,
+) -> (Vec<BarItem>, u32) {
+    let mut buckets: Vec<BarItem> = Vec::new();
+    let mut bucket_counts: Vec<u32> = Vec::new();
+
+    for r in rates {
+        let b_time = (r.time / 2700) * 2700;
+        let o = round_to_digits(r.open, digits);
+        let h = round_to_digits(r.high, digits);
+        let l = round_to_digits(r.low, digits);
+        let c = round_to_digits(r.close, digits);
+
+        if let Some(last) = buckets.last_mut().filter(|b| b.time == b_time) {
+            if h > last.high {
+                last.high = h;
+            }
+            if l < last.low {
+                last.low = l;
+            }
+            last.close = c;
+            last.volume = last.volume.saturating_add(r.volume);
+            if let Some(cnt) = bucket_counts.last_mut() {
+                *cnt += 1;
+            }
+        } else {
+            buckets.push(BarItem {
+                time: b_time,
+                open: o,
+                high: h,
+                low: l,
+                close: c,
+                volume: r.volume,
+            });
+            bucket_counts.push(1);
+        }
+    }
+
+    let mut dropped_m15 = 0u32;
+    if drop_oldest_incomplete && buckets.len() > 1 {
+        dropped_m15 = bucket_counts[0];
+        buckets.remove(0);
+    }
+    (buckets, dropped_m15)
+}
+
+fn is_pipe_transport_error(err: &str) -> bool {
+    err.contains("NamedPipe")
+        || err.contains("pipe")
+        || err.contains("ReadFile")
+        || err.contains("WriteFile")
+}
+
+#[derive(Debug, Clone)]
+struct PendingRustBarTask {
+    request_id: String,
+    symbol: String,
+    timeframe: String,
+    count: u32,
+    start_pos: u32,
+    attempt: u32,
+    due: Instant,
+    prev_sig: Option<(usize, i64, i64)>,
+}
+
+fn fetch_bars_via_rust(
+    client: &mut DirectMt5Client,
+    rust_symbols: &mut Vec<String>,
+    m45_cursors: &mut HashMap<String, u32>,
+    request_id: &str,
+    req_symbol: &str,
+    tf_str: &str,
+    count_in: u32,
+    start_pos: u32,
+) -> Result<(Vec<BarItem>, i32, bool), String> {
+    let mut resolved = resolve_symbol_for_account(req_symbol, rust_symbols);
+    if !rust_symbols.iter().any(|s| s.eq_ignore_ascii_case(&resolved)) {
+        if let Ok(fresh) = client.list_symbols() {
+            if !fresh.is_empty() {
+                *rust_symbols = fresh;
+                resolved = resolve_symbol_for_account(req_symbol, rust_symbols);
+            }
+        }
+    }
+
+    let _ = client.symbol_select(&resolved, true);
+    let si = client.symbol_info(&resolved)?;
+    let digits = si.digits.clamp(0, 8);
+    let count = count_in.clamp(10, 5000);
+
+    if start_pos == 0 && tf_str == "M45" {
+        m45_cursors.remove(&resolved);
+    }
+
+    if tf_str == "M45" {
+        let m15_start = if start_pos == 0 {
+            0
+        } else {
+            m45_cursors
+                .get(&resolved)
+                .copied()
+                .unwrap_or(start_pos.saturating_mul(3))
+                .saturating_sub(30)
+        };
+        let extra = if start_pos == 0 { 6 } else { 36 };
+        let m15_count = (count.saturating_mul(3) + extra).min(15000);
+        let rates = client.copy_rates_from_pos(&resolved, 15, m15_start, m15_count)?;
+        if rates.is_empty() {
+            return Ok((Vec::new(), digits, false));
+        }
+        let reached_end = (rates.len() as u32) < m15_count;
+        let (mut bars, dropped_m15) = aggregate_m15_to_m45(&rates, digits, !reached_end);
+        if start_pos == 0 && bars.len() > count as usize {
+            let keep_from = bars.len() - count as usize;
+            let trimmed = bars.split_off(keep_from);
+            let oldest_kept_time = trimmed[0].time;
+            let consumed_m15 = rates.iter().filter(|r| r.time >= oldest_kept_time).count() as u32;
+            m45_cursors.insert(resolved, consumed_m15);
+            bars = trimmed;
+        } else {
+            m45_cursors.insert(
+                resolved,
+                m15_start + (rates.len() as u32).saturating_sub(dropped_m15),
+            );
+        }
+        let _ = request_id;
+        return Ok((bars, digits, !reached_end));
+    }
+
+    let tf_code = timeframe_to_mt5_code(tf_str);
+    let rates = client.copy_rates_from_pos(&resolved, tf_code, start_pos, count)?;
+    if rates.is_empty() {
+        return Ok((Vec::new(), digits, false));
+    }
+    let has_more = (rates.len() as u32) >= count;
+    let rounded = rates
+        .into_iter()
+        .map(|b| BarItem {
+            time: b.time,
+            open: round_to_digits(b.open, digits),
+            high: round_to_digits(b.high, digits),
+            low: round_to_digits(b.low, digits),
+            close: round_to_digits(b.close, digits),
+            volume: b.volume,
+        })
+        .collect();
+    Ok((rounded, digits, has_more))
+}
+
+fn read_mt5_log_folder(folder: &std::path::Path, limit: usize) -> Vec<TerminalLogLine> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("log")) {
+            if let Ok(meta) = entry.metadata() {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if latest.as_ref().is_none_or(|(best, _)| mtime > *best) {
+                    latest = Some((mtime, path));
+                }
+            }
+        }
+    }
+    let Some((_, log_path)) = latest else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs::read(log_path) else {
+        return Vec::new();
+    };
+    let text = decode_origin_bytes(&bytes);
+    let mut lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() > limit {
+        lines.drain(..lines.len() - limit);
+    }
+    lines
+        .into_iter()
+        .rev()
+        .map(|ln| {
+            let parts: Vec<&str> = ln.split('\t').collect();
+            if parts.len() >= 5 {
+                TerminalLogLine {
+                    time: parts[2].trim().to_string(),
+                    source: parts[3].trim().to_string(),
+                    message: parts[4..].join("\t").trim().to_string(),
+                }
+            } else {
+                TerminalLogLine {
+                    time: String::new(),
+                    source: "MT5".to_string(),
+                    message: ln.trim().to_string(),
+                }
+            }
+        })
+        .collect()
+}
+
+fn sync_rust_primary_state(
+    client: &mut DirectMt5Client,
+    rust_positions: &mut Vec<crate::mt5_pipe::PipePosition>,
+    rust_orders: &mut Vec<crate::mt5_pipe::PipeOrder>,
+    rust_sym_specs: &mut HashMap<String, (f64, f64)>,
+    event_tx: &mpsc::Sender<DriverEvent>,
+) -> Result<(), String> {
+    let acct = client.fetch_account_info()?;
+    let positions = client.fetch_positions_all()?;
+    let orders = client.fetch_orders_all()?;
+
+    let mut get_spec = |sym: &str| -> (f64, f64) {
+        if let Some(&cached) = rust_sym_specs.get(sym) {
+            return cached;
+        }
+        if let Ok(si) = client.symbol_info(sym) {
+            let tv = if si.tick_value > 0.0 && si.tick_value.is_finite() { si.tick_value } else { 0.0 };
+            let ts = if si.tick_size > 0.0 && si.tick_size.is_finite() { si.tick_size } else { si.point };
+            let spec = (tv, ts);
+            rust_sym_specs.insert(sym.to_string(), spec);
+            return spec;
+        }
+        (0.0, 0.0)
+    };
+
+    let _ = event_tx.send(DriverEvent::Account(AccountPayload {
+        balance: (acct.balance * 100.0).round() / 100.0,
+        equity: (acct.equity * 100.0).round() / 100.0,
+        margin: (acct.margin * 100.0).round() / 100.0,
+        free_margin: (acct.margin_free * 100.0).round() / 100.0,
+        profit: (acct.profit * 100.0).round() / 100.0,
+        currency: if acct.currency.is_empty() {
+            "USD".to_string()
+        } else {
+            acct.currency
+        },
+    }));
+
+    let pos_items: Vec<PositionItem> = positions
+        .iter()
+        .map(|p| {
+            let (tick_value, tick_size) = get_spec(&p.symbol);
+            PositionItem {
+                ticket: p.ticket as u64,
+                symbol: p.symbol.clone(),
+                side: if p.pos_type == POS_TYPE_BUY { "BUY" } else { "SELL" }.to_string(),
+                volume: p.volume,
+                open_price: p.open_price,
+                current_price: if p.current_price > 0.0 {
+                    p.current_price
+                } else {
+                    p.open_price
+                },
+                sl: p.sl,
+                tp: p.tp,
+                profit: (p.profit * 100.0).round() / 100.0,
+                swap: (p.swap * 100.0).round() / 100.0,
+                open_time: p.open_time,
+                comment: p.comment.clone(),
+                tick_value,
+                tick_size,
+            }
+        })
+        .collect();
+    let _ = event_tx.send(DriverEvent::Positions { items: pos_items });
+
+    let ord_items: Vec<OrderItem> = orders
+        .iter()
+        .map(|o| {
+            let (tick_value, tick_size) = get_spec(&o.symbol);
+            OrderItem {
+                ticket: o.ticket as u64,
+                symbol: o.symbol.clone(),
+                order_type: pipe_order_type_name(o.ord_type).to_string(),
+                volume: o.volume,
+                price: o.open_price,
+                sl: o.sl,
+                tp: o.tp,
+                time_setup: o.setup_time,
+                comment: o.comment.clone(),
+                tick_value,
+                tick_size,
+            }
+        })
+        .collect();
+    let _ = event_tx.send(DriverEvent::Orders { items: ord_items });
+
+    *rust_positions = positions;
+    *rust_orders = orders;
+    Ok(())
+}
+
+struct PySidecar {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    child_running: Arc<AtomicBool>,
+    py_connected: Arc<AtomicBool>,
+    rust_owns_telemetry: Arc<AtomicBool>,
+    py_bridge_is_fallback: Arc<AtomicBool>,
+    last_activity_ms: Arc<AtomicU64>,
+    epoch: Instant,
+    last_ping_sent: Option<Instant>,
+    reader_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PySidecar {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        script_path: &PathBuf,
+        ctx: &egui::Context,
+        event_tx: &mpsc::Sender<DriverEvent>,
+        rust_owns: bool,
+        is_fallback: bool,
+        target_terminal: &str,
+        subscribed_symbols: &[String],
+    ) -> Result<Self, String> {
+        let mut child = spawn_python_child(script_path).map_err(|e| {
+            format!("Failed to start Python worker: {e}. Install Python 3.12 + MetaTrader5.")
+        })?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Python stdin not piped".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Python stdout not piped".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "Python stderr not piped".to_string())?;
+
+        let ev_err_tx = event_tx.clone();
+        let ctx_err = ctx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    let _ = ev_err_tx.send(DriverEvent::Error {
+                        request_id: String::new(),
+                        message: format!("Python stderr: {trimmed}"),
+                    });
+                    ctx_err.request_repaint();
+                }
+            }
+        });
+
+        let child_running = Arc::new(AtomicBool::new(true));
+        let child_running_w = Arc::clone(&child_running);
+        let epoch = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let last_activity_r = Arc::clone(&last_activity_ms);
+        let rust_owns_telemetry = Arc::new(AtomicBool::new(rust_owns));
+        let rust_owns_r = Arc::clone(&rust_owns_telemetry);
+        let py_connected = Arc::new(AtomicBool::new(false));
+        let py_connected_r = Arc::clone(&py_connected);
+        let py_bridge_is_fallback = Arc::new(AtomicBool::new(is_fallback));
+        let py_fb_r = Arc::clone(&py_bridge_is_fallback);
+
+        let ev_tx = event_tx.clone();
+        let ctx_out = ctx.clone();
+        let reader_handle = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                last_activity_r.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+                if let Ok(mut ev) = serde_json::from_str::<DriverEvent>(trimmed) {
+                    match &mut ev {
+                        DriverEvent::IpcStatus {
+                            connected,
+                            active_bridge,
+                            ..
+                        } => {
+                            py_connected_r.store(*connected, Ordering::Relaxed);
+                            if rust_owns_r.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            *active_bridge = if !*connected {
+                                ActiveBridge::None
+                            } else if py_fb_r.load(Ordering::Relaxed) {
+                                ActiveBridge::PythonFallback
+                            } else {
+                                ActiveBridge::Python
+                            };
+                        }
+                        DriverEvent::Hello(_) => {
+                            py_connected_r.store(true, Ordering::Relaxed);
+                            if rust_owns_r.load(Ordering::Acquire) {
+                                continue;
+                            }
+                        }
+                        DriverEvent::Account(_)
+                        | DriverEvent::Tick(_)
+                        | DriverEvent::Positions { .. }
+                        | DriverEvent::Orders { .. }
+                        | DriverEvent::Exposure { .. } => {
+                            if rust_owns_r.load(Ordering::Acquire) {
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = ev_tx.send(ev);
+                    ctx_out.request_repaint();
+                }
+            }
+            child_running_w.store(false, Ordering::Relaxed);
+        });
+
+        let _ = write_json_line(
+            &mut stdin,
+            &serde_json::json!({ "type": "set_telemetry_enabled", "enabled": !rust_owns }),
+        );
+        if !target_terminal.is_empty() {
+            let _ = send_cmd_to_python(
+                &mut stdin,
+                &DriverCommand::SelectTerminal {
+                    path: target_terminal.to_string(),
+                },
+            );
+        }
+        if !subscribed_symbols.is_empty() {
+            let _ = send_cmd_to_python(
+                &mut stdin,
+                &DriverCommand::Subscribe {
+                    symbols: subscribed_symbols.to_vec(),
+                },
+            );
+        }
+
+        Ok(Self {
+            child,
+            stdin,
+            child_running,
+            py_connected,
+            rust_owns_telemetry,
+            py_bridge_is_fallback,
+            last_activity_ms,
+            epoch,
+            last_ping_sent: None,
+            reader_handle: Some(reader_handle),
+        })
+    }
+
+    fn set_telemetry(&mut self, rust_owns: bool, is_fallback: bool) {
+        self.rust_owns_telemetry.store(rust_owns, Ordering::Release);
+        self.py_bridge_is_fallback.store(is_fallback, Ordering::Relaxed);
+        let _ = write_json_line(
+            &mut self.stdin,
+            &serde_json::json!({ "type": "set_telemetry_enabled", "enabled": !rust_owns }),
+        );
+    }
+
+    fn check_alive(&mut self) -> Result<(), bool> {
+        if !self.child_running.load(Ordering::Relaxed) {
+            return Err(false);
+        }
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let act_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        let silent_ms = now_ms.saturating_sub(act_ms);
+
+        if silent_ms < 4_000 {
+            self.last_ping_sent = None;
+        } else if let Some(ping_at) = self.last_ping_sent {
+            if ping_at.elapsed() >= Duration::from_secs(12) {
+                return Err(true);
+            }
+        } else if self.stdin.write_all(b"{\"type\":\"ping\"}\n").is_ok()
+            && self.stdin.flush().is_ok()
+        {
+            self.last_ping_sent = Some(Instant::now());
+        } else {
+            return Err(false);
+        }
+        Ok(())
+    }
+
+    fn stop(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(h) = self.reader_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl WorkerBridge {
+    pub fn start(
+        ctx: egui::Context,
+        initial_mode: BridgeMode,
+        initial_terminal: String,
+        terminals: Vec<Mt5TerminalInfo>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCommand>();
+        let (event_tx, event_rx) = mpsc::channel::<DriverEvent>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let restart_req = Arc::new(AtomicBool::new(false));
+        let last_selected_terminal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(
+            if initial_terminal.trim().is_empty() {
+                None
+            } else {
+                Some(initial_terminal.clone())
+            },
+        ));
+        let shutdown_flag = Arc::clone(&shutdown);
+        let restart_flag = Arc::clone(&restart_req);
+        let term_state = Arc::clone(&last_selected_terminal);
+
+        std::thread::spawn(move || {
+            let script_path = resolve_worker_script_path().ok();
+            let mut bridge_mode = initial_mode;
+            let mut target_terminal = initial_terminal;
+            if let Ok(guard) = term_state.lock() {
+                if let Some(term_path) = guard.as_ref() {
+                    target_terminal = term_path.clone();
+                }
+            }
+            let mut subscribed_symbols: Vec<String> = vec!["EURUSD".to_string()];
+
+            let mut rust_client: Option<DirectMt5Client> = None;
+            let mut rust_data_path = String::new();
+            let mut rust_symbols: Vec<String> = Vec::new();
+            let mut rust_positions = Vec::new();
+            let mut rust_orders = Vec::new();
+            let mut rust_sym_specs: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut rust_m45_cursors: HashMap<String, u32> = HashMap::new();
+            let mut pending_rust_bars: Vec<PendingRustBarTask> = Vec::new();
+            let mut last_ticks: HashMap<String, (f64, f64, i64)> = HashMap::new();
+            let mut last_rust_probe = Instant::now() - Duration::from_secs(30);
+            let mut last_rust_state_sync = Instant::now() - Duration::from_secs(10);
+            let mut fast_sync_until = Instant::now();
+            let mut fallback_reported = false;
+
+            let mut py_sidecar: Option<PySidecar> = None;
+            let mut last_py_spawn_attempt = Instant::now() - Duration::from_secs(30);
+            let mut py_spawn_err_reported = false;
+
+            let ensure_py_sidecar = |py_opt: &mut Option<PySidecar>,
+                                     last_attempt: &mut Instant,
+                                     err_reported: &mut bool,
+                                     rust_owns: bool,
+                                     is_fallback: bool,
+                                     target_exe: &str,
+                                     subs: &[String],
+                                     report_spawn_err: bool|
+             -> bool {
+                if py_opt.is_some() {
+                    return true;
+                }
+                if last_attempt.elapsed() < Duration::from_secs(4) {
+                    return false;
+                }
+                *last_attempt = Instant::now();
+                let Some(ref path) = script_path else {
+                    if report_spawn_err && !*err_reported {
+                        *err_reported = true;
+                        let _ = event_tx.send(DriverEvent::Error {
+                            request_id: String::new(),
+                            message: "Failed to locate embedded mt5_worker.py.".into(),
+                        });
+                        ctx.request_repaint();
+                    }
+                    return false;
+                };
+                match PySidecar::spawn(path, &ctx, &event_tx, rust_owns, is_fallback, target_exe, subs) {
+                    Ok(sidecar) => {
+                        *err_reported = false;
+                        *py_opt = Some(sidecar);
+                        true
+                    }
+                    Err(msg) => {
+                        if report_spawn_err && !*err_reported {
+                            *err_reported = true;
+                            let _ = event_tx.send(DriverEvent::Error {
+                                request_id: String::new(),
+                                message: msg,
+                            });
+                            ctx.request_repaint();
+                        }
+                        false
+                    }
+                }
+            };
+
+            let activate_bridge = |mode_now: BridgeMode,
+                                   target_exe: &str,
+                                   py_opt: &mut Option<PySidecar>,
+                                   last_py_try: &mut Instant,
+                                   py_err_rep: &mut bool,
+                                   subs: &[String],
+                                   rust_c: &mut Option<DirectMt5Client>,
+                                   data_path_out: &mut String,
+                                   rust_syms: &mut Vec<String>,
+                                   rust_pos: &mut Vec<crate::mt5_pipe::PipePosition>,
+                                   rust_ord: &mut Vec<crate::mt5_pipe::PipeOrder>,
+                                   rust_specs: &mut HashMap<String, (f64, f64)>,
+                                   m45_cur: &mut HashMap<String, u32>,
+                                   pending_bars: &mut Vec<PendingRustBarTask>,
+                                   ticks_cache: &mut HashMap<String, (f64, f64, i64)>,
+                                   fb_reported: &mut bool|
+             -> ActiveBridge {
+                *rust_c = None;
+                data_path_out.clear();
+                rust_specs.clear();
+                m45_cur.clear();
+                pending_bars.clear();
+                ticks_cache.clear();
+                match mode_now {
+                    BridgeMode::PythonOnly => {
+                        *fb_reported = false;
+                        let _ = ensure_py_sidecar(
+                            py_opt,
+                            last_py_try,
+                            py_err_rep,
+                            false,
+                            false,
+                            target_exe,
+                            subs,
+                            true,
+                        );
+                        let py_conn = if let Some(py) = py_opt.as_mut() {
+                            py.set_telemetry(false, false);
+                            py.py_connected.load(Ordering::Relaxed)
+                        } else {
+                            false
+                        };
+                        let _ = event_tx.send(DriverEvent::IpcStatus {
+                            connected: py_conn,
+                            terminal_path: target_exe.to_string(),
+                            active_bridge: if py_conn {
+                                ActiveBridge::Python
+                            } else {
+                                ActiveBridge::None
+                            },
+                        });
+                        ctx.request_repaint();
+                        ActiveBridge::Python
+                    }
+                    BridgeMode::RustOnly | BridgeMode::Auto => {
+                        if let Some(py) = py_opt.as_mut() {
+                            py.set_telemetry(true, false);
+                        }
+                        match try_connect_rust_primary(target_exe, &terminals) {
+                            Ok((mut c, connected_exe, dpath, hello, all_syms)) => {
+                                *fb_reported = false;
+                                *data_path_out = dpath;
+                                *rust_syms = all_syms;
+                                if let Some(py) = py_opt.as_mut() {
+                                    py.set_telemetry(true, false);
+                                }
+                                let _ = event_tx.send(DriverEvent::IpcStatus {
+                                    connected: true,
+                                    terminal_path: connected_exe,
+                                    active_bridge: ActiveBridge::Rust,
+                                });
+                                let _ = event_tx.send(DriverEvent::Hello(hello));
+                                let _ = sync_rust_primary_state(
+                                    &mut c,
+                                    rust_pos,
+                                    rust_ord,
+                                    rust_specs,
+                                    &event_tx,
+                                );
+                                *rust_c = Some(c);
+                                ctx.request_repaint();
+                                ActiveBridge::Rust
+                            }
+                            Err(err) => {
+                                if mode_now == BridgeMode::Auto {
+                                    if !*fb_reported {
+                                        *fb_reported = true;
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id: String::new(),
+                                            message: format!(
+                                                "Rust native pipe unavailable ({err}); falling back to Python bridge."
+                                            ),
+                                        });
+                                    }
+                                    let _ = ensure_py_sidecar(
+                                        py_opt,
+                                        last_py_try,
+                                        py_err_rep,
+                                        false,
+                                        true,
+                                        target_exe,
+                                        subs,
+                                        true,
+                                    );
+                                    let py_conn = if let Some(py) = py_opt.as_mut() {
+                                        py.set_telemetry(false, true);
+                                        py.py_connected.load(Ordering::Relaxed)
+                                    } else {
+                                        false
+                                    };
+                                    let _ = event_tx.send(DriverEvent::IpcStatus {
+                                        connected: py_conn,
+                                        terminal_path: target_exe.to_string(),
+                                        active_bridge: if py_conn {
+                                            ActiveBridge::PythonFallback
+                                        } else {
+                                            ActiveBridge::None
+                                        },
+                                    });
+                                    ctx.request_repaint();
+                                    ActiveBridge::PythonFallback
+                                } else {
+                                    let _ = event_tx.send(DriverEvent::IpcStatus {
+                                        connected: false,
+                                        terminal_path: target_exe.to_string(),
+                                        active_bridge: ActiveBridge::None,
+                                    });
+                                    let _ = event_tx.send(DriverEvent::Error {
+                                        request_id: String::new(),
+                                        message: format!("RustOnly pipe failed: {err}"),
+                                    });
+                                    ctx.request_repaint();
+                                    ActiveBridge::None
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+            let _ = activate_bridge(
+                bridge_mode,
+                &resolve_rust_target_exe(&target_terminal, &terminals),
+                &mut py_sidecar,
+                &mut last_py_spawn_attempt,
+                &mut py_spawn_err_reported,
+                &subscribed_symbols,
+                &mut rust_client,
+                &mut rust_data_path,
+                &mut rust_symbols,
+                &mut rust_positions,
+                &mut rust_orders,
+                &mut rust_sym_specs,
+                &mut rust_m45_cursors,
+                &mut pending_rust_bars,
+                &mut last_ticks,
+                &mut fallback_reported,
+            );
+
+            while !shutdown_flag.load(Ordering::Relaxed) {
+                if restart_flag.swap(false, Ordering::AcqRel) {
+                    rust_client = None;
+                    if let Some(py) = py_sidecar.take() {
+                        py.stop();
+                    }
+                    last_py_spawn_attempt = Instant::now() - Duration::from_secs(30);
+                    fallback_reported = false;
+                    let _ = activate_bridge(
+                        bridge_mode,
+                        &resolve_rust_target_exe(&target_terminal, &terminals),
+                        &mut py_sidecar,
+                        &mut last_py_spawn_attempt,
+                        &mut py_spawn_err_reported,
+                        &subscribed_symbols,
+                        &mut rust_client,
+                        &mut rust_data_path,
+                        &mut rust_symbols,
+                        &mut rust_positions,
+                        &mut rust_orders,
+                        &mut rust_sym_specs,
+                        &mut rust_m45_cursors,
+                        &mut pending_rust_bars,
+                        &mut last_ticks,
+                        &mut fallback_reported,
+                    );
+                }
+
+                // Keep Python alive only when Python owns telemetry (PythonOnly or Auto fallback)
+                let need_py_for_telemetry = bridge_mode == BridgeMode::PythonOnly
+                    || (bridge_mode == BridgeMode::Auto && rust_client.is_none());
+                if need_py_for_telemetry && py_sidecar.is_none() {
+                    let is_fb = bridge_mode == BridgeMode::Auto;
+                    let _ = ensure_py_sidecar(
+                        &mut py_sidecar,
+                        &mut last_py_spawn_attempt,
+                        &mut py_spawn_err_reported,
+                        false,
+                        is_fb,
+                        &resolve_rust_target_exe(&target_terminal, &terminals),
+                        &subscribed_symbols,
+                        true,
+                    );
+                }
+
+                if let Some(mut py) = py_sidecar.take() {
+                    match py.check_alive() {
+                        Ok(()) => py_sidecar = Some(py),
+                        Err(hung) => {
+                            py.stop();
+                            if rust_client.is_none() {
+                                if hung {
+                                    let _ = event_tx.send(DriverEvent::Error {
+                                        request_id: String::new(),
+                                        message: "MT5 Python worker stopped responding — restarting IPC...".into(),
+                                    });
+                                }
+                                let _ = event_tx.send(DriverEvent::IpcStatus {
+                                    connected: false,
+                                    terminal_path: target_terminal.clone(),
+                                    active_bridge: ActiveBridge::None,
+                                });
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
+
+                if (bridge_mode == BridgeMode::RustOnly || bridge_mode == BridgeMode::Auto)
+                    && rust_client.is_none()
+                    && last_rust_probe.elapsed() >= Duration::from_secs(2)
+                {
+                    last_rust_probe = Instant::now();
+                    let _ = activate_bridge(
+                        bridge_mode,
+                        &resolve_rust_target_exe(&target_terminal, &terminals),
+                        &mut py_sidecar,
+                        &mut last_py_spawn_attempt,
+                        &mut py_spawn_err_reported,
+                        &subscribed_symbols,
+                        &mut rust_client,
+                        &mut rust_data_path,
+                        &mut rust_symbols,
+                        &mut rust_positions,
+                        &mut rust_orders,
+                        &mut rust_sym_specs,
+                        &mut rust_m45_cursors,
+                        &mut pending_rust_bars,
+                        &mut last_ticks,
+                        &mut fallback_reported,
+                    );
+                }
+
+                let mut trigger_pipe_err: Option<String> = None;
+
+                match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(cmd) => match cmd {
+                        DriverCommand::SetBridgeMode { mode } => {
+                            if bridge_mode != mode {
+                                bridge_mode = mode;
+                                fallback_reported = false;
+                                let _ = activate_bridge(
+                                    bridge_mode,
+                                    &resolve_rust_target_exe(&target_terminal, &terminals),
+                                    &mut py_sidecar,
+                                    &mut last_py_spawn_attempt,
+                                    &mut py_spawn_err_reported,
+                                    &subscribed_symbols,
+                                    &mut rust_client,
+                                    &mut rust_data_path,
+                                    &mut rust_symbols,
+                                    &mut rust_positions,
+                                    &mut rust_orders,
+                                    &mut rust_sym_specs,
+                                    &mut rust_m45_cursors,
+                                    &mut pending_rust_bars,
+                                    &mut last_ticks,
+                                    &mut fallback_reported,
+                                );
+                            }
+                        }
+                        DriverCommand::SelectTerminal { path } => {
+                            target_terminal = path.clone();
+                            let resolved_exe = resolve_rust_target_exe(&target_terminal, &terminals);
+                            if let Some(py) = py_sidecar.as_mut() {
+                                let _ = send_cmd_to_python(
+                                    &mut py.stdin,
+                                    &DriverCommand::SelectTerminal { path: resolved_exe.clone() },
+                                );
+                            }
+                            fallback_reported = false;
+                            let _ = activate_bridge(
+                                bridge_mode,
+                                &resolved_exe,
+                                &mut py_sidecar,
+                                &mut last_py_spawn_attempt,
+                                &mut py_spawn_err_reported,
+                                &subscribed_symbols,
+                                &mut rust_client,
+                                &mut rust_data_path,
+                                &mut rust_symbols,
+                                &mut rust_positions,
+                                &mut rust_orders,
+                                &mut rust_sym_specs,
+                                &mut rust_m45_cursors,
+                                &mut pending_rust_bars,
+                                &mut last_ticks,
+                                &mut fallback_reported,
+                            );
+                        }
+                        DriverCommand::Subscribe { symbols } => {
+                            subscribed_symbols = symbols.clone();
+                            if let Some(py) = py_sidecar.as_mut() {
+                                let _ = send_cmd_to_python(
+                                    &mut py.stdin,
+                                    &DriverCommand::Subscribe { symbols },
+                                );
+                            }
+                            last_ticks.clear();
+                        }
+                        DriverCommand::SyncState => {
+                            if let Some(c) = rust_client.as_mut() {
+                                if let Err(err) = sync_rust_primary_state(
+                                    c,
+                                    &mut rust_positions,
+                                    &mut rust_orders,
+                                    &mut rust_sym_specs,
+                                    &event_tx,
+                                ) {
+                                    trigger_pipe_err = Some(err);
+                                } else {
+                                    last_rust_state_sync = Instant::now();
+                                }
+                            } else if let Some(py) = py_sidecar.as_mut() {
+                                let _ = send_cmd_to_python(&mut py.stdin, &DriverCommand::SyncState);
+                            }
+                        }
+                        DriverCommand::GetBars {
+                            request_id,
+                            symbol,
+                            timeframe,
+                            count,
+                            start_pos,
+                        } if rust_client.is_some() => {
+                            let c = rust_client.as_mut().unwrap();
+                            pending_rust_bars.retain(|t| {
+                                !(t.symbol == symbol
+                                    && t.timeframe == timeframe
+                                    && t.start_pos == start_pos)
+                            });
+                            match fetch_bars_via_rust(
+                                c,
+                                &mut rust_symbols,
+                                &mut rust_m45_cursors,
+                                &request_id,
+                                &symbol,
+                                &timeframe,
+                                count,
+                                start_pos,
+                            ) {
+                                Ok((bars, digits, has_more)) => {
+                                    if bars.is_empty() {
+                                        pending_rust_bars.push(PendingRustBarTask {
+                                            request_id,
+                                            symbol,
+                                            timeframe,
+                                            count,
+                                            start_pos,
+                                            attempt: 1,
+                                            due: Instant::now() + Duration::from_secs(1),
+                                            prev_sig: None,
+                                        });
+                                        if pending_rust_bars.len() > 8 {
+                                            pending_rust_bars.remove(0);
+                                        }
+                                    } else {
+                                        let sig = (
+                                            bars.len(),
+                                            bars.first().map(|b| b.time).unwrap_or(0),
+                                            bars.last().map(|b| b.time).unwrap_or(0),
+                                        );
+                                        let _ = event_tx.send(DriverEvent::Bars {
+                                            request_id: request_id.clone(),
+                                            symbol: symbol.clone(),
+                                            timeframe: timeframe.clone(),
+                                            digits,
+                                            start_pos,
+                                            has_more,
+                                            bars,
+                                        });
+                                        if start_pos == 0 {
+                                            pending_rust_bars.push(PendingRustBarTask {
+                                                request_id,
+                                                symbol,
+                                                timeframe,
+                                                count,
+                                                start_pos,
+                                                attempt: 1,
+                                                due: Instant::now() + Duration::from_millis(1300),
+                                                prev_sig: Some(sig),
+                                            });
+                                        }
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                Err(err) => {
+                                    if is_pipe_transport_error(&err) {
+                                        trigger_pipe_err = Some(err);
+                                    } else {
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id,
+                                            message: err,
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                        DriverCommand::GetHistory { request_id, days }
+                            if rust_client.is_some() =>
+                        {
+                            let c = rust_client.as_mut().unwrap();
+                            let now_dt = chrono::Local::now();
+                            let to_ts = (now_dt + chrono::Duration::days(2)).timestamp();
+                            let from_ts = if days == 0 {
+                                let midnight = now_dt
+                                    .date_naive()
+                                    .and_hms_opt(0, 0, 0)
+                                    .unwrap()
+                                    .and_local_timezone(chrono::Local)
+                                    .single()
+                                    .unwrap_or(now_dt);
+                                (midnight - chrono::Duration::days(1)).timestamp()
+                            } else {
+                                (now_dt - chrono::Duration::days(i64::from(days.max(1)))).timestamp()
+                            };
+                            match (
+                                c.fetch_history_deals_range(from_ts, to_ts),
+                                c.fetch_history_orders_range(from_ts, to_ts),
+                            ) {
+                                (Ok(deals), Ok(orders)) => {
+                                    let _ = event_tx.send(DriverEvent::History {
+                                        request_id,
+                                        deals,
+                                        orders,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                (Err(e), _) | (_, Err(e)) => {
+                                    if is_pipe_transport_error(&e) {
+                                        trigger_pipe_err = Some(e);
+                                    } else {
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id,
+                                            message: format!("GetHistory failed: {e}"),
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                        DriverCommand::GetTerminalLogs { request_id, limit }
+                            if rust_client.is_some() =>
+                        {
+                            let lim = limit.clamp(20, 300);
+                            let (experts, journal) = if !rust_data_path.is_empty() {
+                                let base = PathBuf::from(&rust_data_path);
+                                (
+                                    read_mt5_log_folder(&base.join("MQL5").join("Logs"), lim),
+                                    read_mt5_log_folder(&base.join("Logs"), lim),
+                                )
+                            } else {
+                                (Vec::new(), Vec::new())
+                            };
+                            let _ = event_tx.send(DriverEvent::TerminalLogs {
+                                request_id,
+                                experts,
+                                journal,
+                            });
+                            ctx.request_repaint();
+                        }
+                        DriverCommand::PlaceOrder {
+                            request_id,
+                            symbol,
+                            side,
+                            order_kind,
+                            volume,
+                            price,
+                            sl,
+                            tp,
+                            comment,
+                        } if rust_client.is_some() => {
+                            let c = rust_client.as_mut().unwrap();
+                            let resolved = resolve_symbol_for_account(&symbol, &rust_symbols);
+                            let is_buy = side.eq_ignore_ascii_case("BUY");
+                            let res = if order_kind.eq_ignore_ascii_case("MARKET") {
+                                c.open_market(
+                                    &resolved,
+                                    if is_buy { POS_TYPE_BUY } else { POS_TYPE_SELL },
+                                    volume,
+                                    sl,
+                                    tp,
+                                    30,
+                                    MAGIC_MULTI_TRADER,
+                                    &comment,
+                                )
+                            } else {
+                                let ord_type = match (order_kind.to_uppercase().as_str(), is_buy) {
+                                    ("LIMIT", true) => ORDER_TYPE_BUY_LIMIT,
+                                    ("LIMIT", false) => ORDER_TYPE_SELL_LIMIT,
+                                    (_, true) => ORDER_TYPE_BUY_STOP,
+                                    (_, false) => ORDER_TYPE_SELL_STOP,
+                                };
+                                c.place_pending(
+                                    &resolved,
+                                    ord_type,
+                                    volume,
+                                    price,
+                                    sl,
+                                    tp,
+                                    MAGIC_MULTI_TRADER,
+                                    &comment,
+                                )
+                            };
+                            let _ = event_tx.send(DriverEvent::TradeResult {
+                                request_id,
+                                ok: res.ok,
+                                retcode: res.retcode.max(0) as u32,
+                                deal: res.pos_id.max(0) as u64,
+                                order: res.order.max(0) as u64,
+                                price,
+                                volume,
+                                comment: if !res.error.is_empty() {
+                                    res.error
+                                } else {
+                                    res.ret_comment
+                                },
+                            });
+                            fast_sync_until = Instant::now() + Duration::from_secs(2);
+                            last_rust_state_sync = Instant::now() - Duration::from_secs(5);
+                            ctx.request_repaint();
+                        }
+                        DriverCommand::ModifyPosition {
+                            request_id,
+                            ticket,
+                            sl,
+                            tp,
+                        } if rust_client.is_some() => {
+                            let c = rust_client.as_mut().unwrap();
+                            if let Some(pos) = rust_positions.iter().find(|p| p.ticket == ticket as i64) {
+                                let res = c.modify_sltp(pos.ticket, &pos.symbol, sl, tp);
+                                let _ = event_tx.send(DriverEvent::TradeResult {
+                                    request_id,
+                                    ok: res.ok,
+                                    retcode: res.retcode.max(0) as u32,
+                                    deal: ticket,
+                                    order: 0,
+                                    price: 0.0,
+                                    volume: pos.volume,
+                                    comment: if !res.error.is_empty() {
+                                        res.error
+                                    } else {
+                                        res.ret_comment
+                                    },
+                                });
+                            } else {
+                                let _ = event_tx.send(DriverEvent::Error {
+                                    request_id,
+                                    message: format!("Position #{ticket} not found"),
+                                });
+                            }
+                            fast_sync_until = Instant::now() + Duration::from_secs(2);
+                            last_rust_state_sync = Instant::now() - Duration::from_secs(5);
+                            ctx.request_repaint();
+                        }
+                        DriverCommand::ModifyOrder {
+                            request_id,
+                            ticket,
+                            price,
+                            sl,
+                            tp,
+                        } if rust_client.is_some() => {
+                            let c = rust_client.as_mut().unwrap();
+                            if let Some(ord) = rust_orders.iter().find(|o| o.ticket == ticket as i64) {
+                                let target_price = if price > 0.0 { price } else { ord.open_price };
+                                let res = c.modify_pending(ord.ticket, &ord.symbol, target_price, sl, tp);
+                                let _ = event_tx.send(DriverEvent::TradeResult {
+                                    request_id,
+                                    ok: res.ok,
+                                    retcode: res.retcode.max(0) as u32,
+                                    deal: 0,
+                                    order: ticket,
+                                    price: target_price,
+                                    volume: ord.volume,
+                                    comment: if !res.error.is_empty() {
+                                        res.error
+                                    } else {
+                                        res.ret_comment
+                                    },
+                                });
+                            } else {
+                                let _ = event_tx.send(DriverEvent::Error {
+                                    request_id,
+                                    message: format!("Pending order #{ticket} not found"),
+                                });
+                            }
+                            fast_sync_until = Instant::now() + Duration::from_secs(2);
+                            last_rust_state_sync = Instant::now() - Duration::from_secs(5);
+                            ctx.request_repaint();
+                        }
+                        DriverCommand::ClosePosition {
+                            request_id,
+                            ticket,
+                            volume,
+                        } if rust_client.is_some() => {
+                            let c = rust_client.as_mut().unwrap();
+                            if let Some(pos) = rust_positions.iter().find(|p| p.ticket == ticket as i64) {
+                                let close_vol = if volume > 0.0 { volume } else { pos.volume };
+                                let res = c.close_position(
+                                    pos.ticket,
+                                    &pos.symbol,
+                                    pos.pos_type,
+                                    close_vol,
+                                    30,
+                                    MAGIC_MULTI_TRADER,
+                                );
+                                let _ = event_tx.send(DriverEvent::TradeResult {
+                                    request_id,
+                                    ok: res.ok,
+                                    retcode: res.retcode.max(0) as u32,
+                                    deal: ticket,
+                                    order: 0,
+                                    price: 0.0,
+                                    volume: close_vol,
+                                    comment: if !res.error.is_empty() {
+                                        res.error
+                                    } else {
+                                        res.ret_comment
+                                    },
+                                });
+                            } else {
+                                let _ = event_tx.send(DriverEvent::Error {
+                                    request_id,
+                                    message: format!("Position #{ticket} not found"),
+                                });
+                            }
+                            fast_sync_until = Instant::now() + Duration::from_secs(2);
+                            last_rust_state_sync = Instant::now() - Duration::from_secs(5);
+                            ctx.request_repaint();
+                        }
+                        DriverCommand::CancelOrder { request_id, ticket }
+                            if rust_client.is_some() =>
+                        {
+                            let c = rust_client.as_mut().unwrap();
+                            let res = c.cancel_pending(ticket as i64);
+                            let _ = event_tx.send(DriverEvent::TradeResult {
+                                request_id,
+                                ok: res.ok,
+                                retcode: res.retcode.max(0) as u32,
+                                deal: 0,
+                                order: ticket,
+                                price: 0.0,
+                                volume: 0.0,
+                                comment: if !res.error.is_empty() {
+                                    res.error
+                                } else {
+                                    res.ret_comment
+                                },
+                            });
+                            fast_sync_until = Instant::now() + Duration::from_secs(2);
+                            last_rust_state_sync = Instant::now() - Duration::from_secs(5);
+                            ctx.request_repaint();
+                        }
+                        other => {
+                            let rust_owns = rust_client.is_some();
+                            if ensure_py_sidecar(
+                                &mut py_sidecar,
+                                &mut last_py_spawn_attempt,
+                                &mut py_spawn_err_reported,
+                                rust_owns,
+                                !rust_owns && bridge_mode == BridgeMode::Auto,
+                                &resolve_rust_target_exe(&target_terminal, &terminals),
+                                &subscribed_symbols,
+                                !rust_owns,
+                            ) {
+                                if let Some(py) = py_sidecar.as_mut() {
+                                    let _ = send_cmd_to_python(&mut py.stdin, &other);
+                                }
+                            } else {
+                                match other {
+                                    DriverCommand::GetNews { request_id } => {
+                                        let _ = event_tx.send(DriverEvent::News {
+                                            request_id,
+                                            items: Vec::new(),
+                                            error: "News feed requires Python sidecar.".into(),
+                                        });
+                                    }
+                                    DriverCommand::GetCalendar { request_id } => {
+                                        let _ = event_tx.send(DriverEvent::Calendar {
+                                            request_id,
+                                            items: Vec::new(),
+                                            error: "Calendar requires Python sidecar.".into(),
+                                        });
+                                    }
+                                    DriverCommand::GetCodebase { request_id } => {
+                                        let _ = event_tx.send(DriverEvent::Codebase {
+                                            request_id,
+                                            items: Vec::new(),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    },
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        shutdown_flag.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+
+                // Process deferred .hcc bar retries / initial backfill checks in Rust mode
+                if trigger_pipe_err.is_none() && rust_client.is_some() && !pending_rust_bars.is_empty()
+                {
+                    let c = rust_client.as_mut().unwrap();
+                    let now = Instant::now();
+                    let mut next_tasks = Vec::new();
+                    for mut task in pending_rust_bars.drain(..) {
+                        if now < task.due {
+                            next_tasks.push(task);
+                            continue;
+                        }
+                        match fetch_bars_via_rust(
+                            c,
+                            &mut rust_symbols,
+                            &mut rust_m45_cursors,
+                            &task.request_id,
+                            &task.symbol,
+                            &task.timeframe,
+                            task.count,
+                            task.start_pos,
+                        ) {
+                            Ok((bars, digits, has_more)) => {
+                                if task.prev_sig.is_none() {
+                                    if bars.is_empty() {
+                                        if task.attempt < 3 {
+                                            task.attempt += 1;
+                                            task.due = now + Duration::from_secs(1);
+                                            next_tasks.push(task);
+                                        } else if task.start_pos > 0 {
+                                            let _ = event_tx.send(DriverEvent::Bars {
+                                                request_id: task.request_id,
+                                                symbol: task.symbol,
+                                                timeframe: task.timeframe,
+                                                digits,
+                                                start_pos: task.start_pos,
+                                                has_more: false,
+                                                bars: Vec::new(),
+                                            });
+                                        } else {
+                                            let _ = event_tx.send(DriverEvent::Error {
+                                                request_id: task.request_id,
+                                                message: format!(
+                                                    "No {} candles available for {}",
+                                                    task.timeframe, task.symbol
+                                                ),
+                                            });
+                                        }
+                                    } else {
+                                        let _ = event_tx.send(DriverEvent::Bars {
+                                            request_id: task.request_id,
+                                            symbol: task.symbol,
+                                            timeframe: task.timeframe,
+                                            digits,
+                                            start_pos: task.start_pos,
+                                            has_more,
+                                            bars,
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                } else if !bars.is_empty() {
+                                    let new_sig = (
+                                        bars.len(),
+                                        bars.first().map(|b| b.time).unwrap_or(0),
+                                        bars.last().map(|b| b.time).unwrap_or(0),
+                                    );
+                                    if Some(new_sig) != task.prev_sig {
+                                        let _ = event_tx.send(DriverEvent::Bars {
+                                            request_id: task.request_id,
+                                            symbol: task.symbol,
+                                            timeframe: task.timeframe,
+                                            digits,
+                                            start_pos: 0,
+                                            has_more,
+                                            bars,
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if is_pipe_transport_error(&err) {
+                                    trigger_pipe_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pending_rust_bars = next_tasks;
+                }
+
+                if let Some(c) = rust_client.as_mut() {
+                    if trigger_pipe_err.is_none() {
+                        for req_sym in &subscribed_symbols {
+                            let resolved = resolve_symbol_for_account(req_sym, &rust_symbols);
+                            match c.symbol_tick(&resolved) {
+                                Ok(mut t) => {
+                                    let key = (t.bid, t.ask, t.time_msc);
+                                    if last_ticks.get(req_sym).copied() != Some(key) {
+                                        last_ticks.insert(req_sym.clone(), key);
+                                        t.symbol = req_sym.clone();
+                                        let _ = event_tx.send(DriverEvent::Tick(t));
+                                        ctx.request_repaint();
+                                    }
+                                }
+                                Err(e) if is_pipe_transport_error(&e) => {
+                                    trigger_pipe_err = Some(e);
+                                    break;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+
+                    if trigger_pipe_err.is_none() {
+                        let state_every = if Instant::now() < fast_sync_until {
+                            Duration::from_millis(80)
+                        } else {
+                            Duration::from_millis(180)
+                        };
+                        if last_rust_state_sync.elapsed() >= state_every {
+                            last_rust_state_sync = Instant::now();
+                            if let Err(e) = sync_rust_primary_state(
+                                c,
+                                &mut rust_positions,
+                                &mut rust_orders,
+                                &mut rust_sym_specs,
+                                &event_tx,
+                            ) {
+                                trigger_pipe_err = Some(e);
+                            } else {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+
+                    if let Some(err) = trigger_pipe_err {
+                        rust_client = None;
+                        if bridge_mode == BridgeMode::Auto {
+                            let _ = activate_bridge(
+                                bridge_mode,
+                                &resolve_rust_target_exe(&target_terminal, &terminals),
+                                &mut py_sidecar,
+                                &mut last_py_spawn_attempt,
+                                &mut py_spawn_err_reported,
+                                &subscribed_symbols,
+                                &mut rust_client,
+                                &mut rust_data_path,
+                                &mut rust_symbols,
+                                &mut rust_positions,
+                                &mut rust_orders,
+                                &mut rust_sym_specs,
+                                &mut rust_m45_cursors,
+                                &mut pending_rust_bars,
+                                &mut last_ticks,
+                                &mut fallback_reported,
+                            );
+                        } else {
+                            let _ = event_tx.send(DriverEvent::IpcStatus {
+                                connected: false,
+                                terminal_path: target_terminal.clone(),
+                                active_bridge: ActiveBridge::None,
+                            });
+                            let _ = event_tx.send(DriverEvent::Error {
+                                request_id: String::new(),
+                                message: format!("Rust pipe disconnected: {err}"),
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+
+            drop(rust_client);
+            if let Some(py) = py_sidecar {
+                py.stop();
+            }
+        });
+
+        Self {
+            cmd_tx,
+            event_rx,
+            shutdown,
+            restart_req,
+            last_selected_terminal,
+        }
+    }
+
+    pub fn request_restart(&self) {
+        self.restart_req.store(true, Ordering::Release);
+    }
+
+    pub fn send(&self, cmd: &DriverCommand) {
+        if let DriverCommand::SelectTerminal { path } = cmd {
+            if let Ok(mut guard) = self.last_selected_terminal.lock() {
+                *guard = Some(path.clone());
+            }
+        }
+        let _ = self.cmd_tx.send(cmd.clone());
+    }
+}
+
+impl Drop for WorkerBridge {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_m15_to_m45_combines_ohlcv_buckets() {
+        let base = 1796640300i64 - (1796640300i64 % 2700);
+        let m15 = vec![
+            BarItem { time: base - 900, open: 1.0, high: 1.1, low: 0.9, close: 1.05, volume: 10 },
+            BarItem { time: base, open: 1.05, high: 1.2, low: 1.0, close: 1.15, volume: 20 },
+            BarItem { time: base + 900, open: 1.15, high: 1.25, low: 1.1, close: 1.12, volume: 30 },
+            BarItem { time: base + 1800, open: 1.12, high: 1.18, low: 1.08, close: 1.16, volume: 40 },
+        ];
+        let (bars, dropped) = aggregate_m15_to_m45(&m15, 5, true);
+        assert_eq!(dropped, 1);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].time, base);
+        assert!((bars[0].open - 1.05).abs() < 1e-6);
+        assert!((bars[0].high - 1.25).abs() < 1e-6);
+        assert!((bars[0].low - 1.0).abs() < 1e-6);
+        assert!((bars[0].close - 1.16).abs() < 1e-6);
+        assert_eq!(bars[0].volume, 90);
+    }
+}

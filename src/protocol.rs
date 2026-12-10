@@ -1,0 +1,538 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BridgeMode {
+    /// Try Rust Native named pipe first (verified via health check); fall back to Python MT5 RPC on error.
+    #[default]
+    Auto,
+    /// Require Rust Native named pipe only.
+    RustOnly,
+    /// Force Python MetaTrader5 bridge only.
+    PythonOnly,
+}
+
+impl BridgeMode {
+    pub const ALL: [BridgeMode; 3] = [
+        BridgeMode::Auto,
+        BridgeMode::RustOnly,
+        BridgeMode::PythonOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BridgeMode::Auto => "Auto (Rust -> Python Fallback)",
+            BridgeMode::RustOnly => "Rust (Native)",
+            BridgeMode::PythonOnly => "Python",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            BridgeMode::Auto => "Auto",
+            BridgeMode::RustOnly => "Rust",
+            BridgeMode::PythonOnly => "Python",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ActiveBridge {
+    #[default]
+    None,
+    Rust,
+    Python,
+    PythonFallback,
+}
+
+impl ActiveBridge {
+    pub fn label(self) -> &'static str {
+        match self {
+            ActiveBridge::None => "Offline",
+            ActiveBridge::Rust => "Rust (Native)",
+            ActiveBridge::Python => "Python",
+            ActiveBridge::PythonFallback => "Python (Fallback)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Timeframe {
+    M1,
+    M5,
+    M15,
+    M30,
+    M45,
+    H1,
+    H4,
+    D1,
+    W1,
+}
+
+impl Timeframe {
+    pub const ALL: [Timeframe; 9] = [
+        Timeframe::M1,
+        Timeframe::M5,
+        Timeframe::M15,
+        Timeframe::M30,
+        Timeframe::M45,
+        Timeframe::H1,
+        Timeframe::H4,
+        Timeframe::D1,
+        Timeframe::W1,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Timeframe::M1 => "M1",
+            Timeframe::M5 => "M5",
+            Timeframe::M15 => "M15",
+            Timeframe::M30 => "M30",
+            Timeframe::M45 => "M45",
+            Timeframe::H1 => "H1",
+            Timeframe::H4 => "H4",
+            Timeframe::D1 => "D1",
+            Timeframe::W1 => "W1",
+        }
+    }
+
+    pub fn seconds(self) -> i64 {
+        match self {
+            Timeframe::M1 => 60,
+            Timeframe::M5 => 300,
+            Timeframe::M15 => 900,
+            Timeframe::M30 => 1800,
+            Timeframe::M45 => 2700,
+            Timeframe::H1 => 3600,
+            Timeframe::H4 => 14400,
+            Timeframe::D1 => 86400,
+            Timeframe::W1 => 604800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct BarItem {
+    pub time: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickItem {
+    pub symbol: String,
+    pub bid: f64,
+    pub ask: f64,
+    pub last: f64,
+    pub volume: u64,
+    pub time_msc: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionItem {
+    pub ticket: u64,
+    pub symbol: String,
+    pub side: String,
+    pub volume: f64,
+    pub open_price: f64,
+    pub current_price: f64,
+    pub sl: f64,
+    pub tp: f64,
+    pub profit: f64,
+    pub swap: f64,
+    pub open_time: i64,
+    pub comment: String,
+    #[serde(default)]
+    pub tick_value: f64,
+    #[serde(default)]
+    pub tick_size: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrderItem {
+    pub ticket: u64,
+    pub symbol: String,
+    pub order_type: String,
+    pub volume: f64,
+    pub price: f64,
+    pub sl: f64,
+    pub tp: f64,
+    pub time_setup: i64,
+    pub comment: String,
+    #[serde(default)]
+    pub tick_value: f64,
+    #[serde(default)]
+    pub tick_size: f64,
+}
+
+/// Estimates projected profit/loss in account currency if a trade closes at `target_price`.
+/// Uses MT5's `trade_tick_value` / `trade_tick_size` when available, falling back to linear
+/// scaling from live `(live_price, live_profit)` on open positions.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_price_pnl(
+    open_price: f64,
+    target_price: f64,
+    is_buy: bool,
+    volume: f64,
+    tick_value: f64,
+    tick_size: f64,
+    live_price: Option<f64>,
+    live_profit: Option<f64>,
+) -> Option<f64> {
+    if open_price <= 0.0 || target_price <= 0.0 || volume <= 0.0 {
+        return None;
+    }
+    let signed_diff = if is_buy {
+        target_price - open_price
+    } else {
+        open_price - target_price
+    };
+    if tick_value > 0.0 && tick_size > 0.0 {
+        let pnl = (signed_diff / tick_size) * tick_value * volume;
+        return Some((pnl * 100.0).round() / 100.0);
+    }
+    if let (Some(lp), Some(l_prof)) = (live_price, live_profit) {
+        let live_move = if is_buy { lp - open_price } else { open_price - lp };
+        if live_move.abs() > 1e-6 && l_prof.abs() > 0.01 {
+            let pnl = l_prof * (signed_diff / live_move);
+            if pnl.is_finite() {
+                return Some((pnl * 100.0).round() / 100.0);
+            }
+        }
+    }
+    None
+}
+
+pub fn format_pnl_badge(pnl: Option<f64>, hide_sensitive: bool) -> String {
+    if hide_sensitive {
+        return " (••••)".to_string();
+    }
+    match pnl {
+        Some(v) => format!(" ({:+.2})", v),
+        None => String::new(),
+    }
+}
+
+/// Computes seconds remaining until the current candle closes for `tf`.
+pub fn candle_countdown_seconds(
+    tf: Timeframe,
+    last_bar_time: Option<i64>,
+    server_now_sec: i64,
+) -> i64 {
+    let tf_sec = tf.seconds().max(1);
+    match last_bar_time {
+        Some(open_ts) => {
+            let elapsed = (server_now_sec - open_ts).rem_euclid(tf_sec);
+            tf_sec - elapsed
+        }
+        None => tf_sec - server_now_sec.rem_euclid(tf_sec),
+    }
+}
+
+/// Formats candle countdown cleanly for the chart timeframe (`MM:SS`, `HH:MM:SS`, or `Nd HH:MM:SS`).
+pub fn format_candle_countdown(tf: Timeframe, remaining_sec: i64) -> String {
+    let secs = remaining_sec.max(0);
+    let days = secs / 86400;
+    let rem_day = secs % 86400;
+    let hours = rem_day / 3600;
+    let mins = (rem_day % 3600) / 60;
+    let s = rem_day % 60;
+    if days > 0 {
+        format!("{days}d {hours:02}:{mins:02}:{s:02}")
+    } else if tf.seconds() >= 3600 || hours > 0 {
+        format!("{hours:02}:{mins:02}:{s:02}")
+    } else {
+        format!("{mins:02}:{s:02}")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExposureItem {
+    pub asset: String,
+    pub volume: f64,
+    pub rate: f64,
+    pub account_value: f64,
+    pub pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryDealItem {
+    pub ticket: u64,
+    pub order: u64,
+    pub time: i64,
+    pub symbol: String,
+    pub deal_type: String,
+    pub entry: String,
+    pub volume: f64,
+    pub price: f64,
+    pub commission: f64,
+    pub swap: f64,
+    pub profit: f64,
+    pub fee: f64,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryOrderItem {
+    pub ticket: u64,
+    pub time_setup: i64,
+    pub time_done: i64,
+    pub symbol: String,
+    pub order_type: String,
+    pub state: String,
+    pub volume: f64,
+    pub price: f64,
+    pub sl: f64,
+    pub tp: f64,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewsItem {
+    pub title: String,
+    pub link: String,
+    pub pub_date: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarItem {
+    pub title: String,
+    pub country: String,
+    pub date: String,
+    pub impact: String,
+    pub forecast: String,
+    pub previous: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodebaseItem {
+    pub name: String,
+    pub category: String,
+    pub kind: String,
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub modified: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalLogLine {
+    pub time: String,
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HelloPayload {
+    pub account: i64,
+    pub broker: String,
+    pub server: String,
+    pub currency: String,
+    pub leverage: i64,
+    pub trade_mode: String,
+    #[serde(default)]
+    pub terminal_path: String,
+    pub symbols: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountPayload {
+    pub balance: f64,
+    pub equity: f64,
+    pub margin: f64,
+    pub free_margin: f64,
+    pub profit: f64,
+    pub currency: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DriverEvent {
+    IpcStatus {
+        connected: bool,
+        #[serde(default)]
+        terminal_path: String,
+        #[serde(default)]
+        active_bridge: ActiveBridge,
+    },
+    Hello(HelloPayload),
+    Account(AccountPayload),
+    Tick(TickItem),
+    Bars {
+        request_id: String,
+        symbol: String,
+        timeframe: String,
+        #[serde(default)]
+        digits: i32,
+        #[serde(default)]
+        start_pos: u32,
+        #[serde(default)]
+        has_more: bool,
+        bars: Vec<BarItem>,
+    },
+    Positions {
+        items: Vec<PositionItem>,
+    },
+    Orders {
+        items: Vec<OrderItem>,
+    },
+    Exposure {
+        items: Vec<ExposureItem>,
+    },
+    History {
+        request_id: String,
+        deals: Vec<HistoryDealItem>,
+        orders: Vec<HistoryOrderItem>,
+    },
+    News {
+        request_id: String,
+        items: Vec<NewsItem>,
+        #[serde(default)]
+        error: String,
+    },
+    Calendar {
+        request_id: String,
+        items: Vec<CalendarItem>,
+        #[serde(default)]
+        error: String,
+    },
+    Codebase {
+        request_id: String,
+        items: Vec<CodebaseItem>,
+    },
+    TerminalLogs {
+        request_id: String,
+        experts: Vec<TerminalLogLine>,
+        journal: Vec<TerminalLogLine>,
+    },
+    TradeResult {
+        request_id: String,
+        ok: bool,
+        retcode: u32,
+        deal: u64,
+        order: u64,
+        price: f64,
+        volume: f64,
+        comment: String,
+    },
+    Error {
+        #[serde(default)]
+        request_id: String,
+        message: String,
+    },
+    Pong {
+        ts: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DriverCommand {
+    SelectTerminal {
+        path: String,
+    },
+    SetBridgeMode {
+        mode: BridgeMode,
+    },
+    Subscribe {
+        symbols: Vec<String>,
+    },
+    GetBars {
+        request_id: String,
+        symbol: String,
+        timeframe: String,
+        count: u32,
+        start_pos: u32,
+    },
+    GetHistory {
+        request_id: String,
+        days: u32,
+    },
+    GetNews {
+        request_id: String,
+    },
+    GetCalendar {
+        request_id: String,
+    },
+    GetCodebase {
+        request_id: String,
+    },
+    GetTerminalLogs {
+        request_id: String,
+        limit: usize,
+    },
+    PlaceOrder {
+        request_id: String,
+        symbol: String,
+        side: String,
+        order_kind: String,
+        volume: f64,
+        price: f64,
+        sl: f64,
+        tp: f64,
+        comment: String,
+    },
+    ModifyPosition {
+        request_id: String,
+        ticket: u64,
+        sl: f64,
+        tp: f64,
+    },
+    ModifyOrder {
+        request_id: String,
+        ticket: u64,
+        price: f64,
+        sl: f64,
+        tp: f64,
+    },
+    ClosePosition {
+        request_id: String,
+        ticket: u64,
+        volume: f64,
+    },
+    CancelOrder {
+        request_id: String,
+        ticket: u64,
+    },
+    SyncState,
+    Ping,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hello_and_m45_bars() {
+        let hello = r#"{"type":"hello","account":26813102,"broker":"Five Percent","server":"Real","currency":"USD","leverage":100,"trade_mode":"DEMO","symbols":["EURUSD","XAUUSD"]}"#;
+        let ev: DriverEvent = serde_json::from_str(hello).unwrap();
+        assert!(matches!(ev, DriverEvent::Hello(_)));
+
+        let bars = r#"{"type":"bars","request_id":"b1","symbol":"EURUSD","timeframe":"M45","digits":5,"start_pos":0,"has_more":true,"bars":[{"time":1796326200,"open":1.08,"high":1.082,"low":1.079,"close":1.081,"volume":120}]}"#;
+        let ev2: DriverEvent = serde_json::from_str(bars).unwrap();
+        assert!(matches!(ev2, DriverEvent::Bars { .. }));
+        assert_eq!(Timeframe::M45.seconds(), 2700);
+    }
+
+    #[test]
+    fn candle_countdown_matches_timeframe_boundaries() {
+        assert_eq!(candle_countdown_seconds(Timeframe::M1, Some(1000), 1045), 15);
+        assert_eq!(format_candle_countdown(Timeframe::M1, 15), "00:15");
+
+        assert_eq!(candle_countdown_seconds(Timeframe::M15, Some(1800), 1800), 900);
+        assert_eq!(format_candle_countdown(Timeframe::M15, 900), "15:00");
+
+        assert_eq!(candle_countdown_seconds(Timeframe::M45, Some(0), 2699), 1);
+        assert_eq!(format_candle_countdown(Timeframe::M45, 2699), "44:59");
+
+        assert_eq!(candle_countdown_seconds(Timeframe::H1, Some(3600), 3601), 3599);
+        assert_eq!(format_candle_countdown(Timeframe::H1, 3599), "00:59:59");
+
+        assert_eq!(candle_countdown_seconds(Timeframe::H4, Some(0), 3600), 10800);
+        assert_eq!(format_candle_countdown(Timeframe::H4, 10800), "03:00:00");
+
+        assert_eq!(format_candle_countdown(Timeframe::W1, 2 * 86400 + 3661), "2d 01:01:01");
+    }
+}
