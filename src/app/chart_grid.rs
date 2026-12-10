@@ -67,6 +67,7 @@ impl AdvancedMetaApp {
         let theme = self.theme;
         let mut cleared = false;
         let mut next_tool = None;
+        let mut magnifier_turned_on = false;
         egui::Panel::left("drawing_tools")
             .resizable(false)
             .exact_size(40.0)
@@ -78,11 +79,13 @@ impl AdvancedMetaApp {
             .show(ui, |ui| {
                 let pane = self.active_pane_mut();
                 let prev_tool = pane.chart_state.drawings.active_tool;
+                let prev_magnifier = pane.chart_state.magnifier_enabled;
                 if let Some(LeftToolbarAction::DeleteSelectedOrClear) = render_left_drawing_toolbar(
                     ui,
                     &mut pane.chart_state.drawings,
                     &active_sym,
                     theme,
+                    &mut pane.chart_state.magnifier_enabled,
                 ) {
                     pane.chart_state.drawings.delete_selected_or_clear(&active_sym);
                     cleared = true;
@@ -90,12 +93,18 @@ impl AdvancedMetaApp {
                 if pane.chart_state.drawings.active_tool != prev_tool {
                     next_tool = Some(pane.chart_state.drawings.active_tool);
                 }
+                if pane.chart_state.magnifier_enabled && !prev_magnifier {
+                    magnifier_turned_on = true;
+                }
             });
         let _ = cleared;
         if let Some(tool) = next_tool {
             for pane in &mut self.panes {
                 pane.chart_state.drawings.select_tool(tool);
             }
+        }
+        if magnifier_turned_on {
+            self.request_magnifier_bars(self.active_pane);
         }
     }
 
@@ -1026,6 +1035,9 @@ fn render_chart_pane_cell(
                     empty_status,
                     can_retry,
                     theme: shared.theme,
+                    magnifier_bars: &pane.magnifier_bars,
+                    magnifier_timeframe: pane.magnifier_timeframe,
+                    magnifier_loading: pane.magnifier_loading,
                 },
             );
 

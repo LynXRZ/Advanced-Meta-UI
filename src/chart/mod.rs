@@ -281,6 +281,9 @@ pub struct ChartState {
     pub last_dataset_key: String,
     pub last_dataset_symbol: String,
     pub prev_bar_count: usize,
+    /// Whether this pane's magnifier (lower-timeframe detail lens, shown near the
+    /// cursor while hovering) is turned on. Per-pane, transient -- not persisted.
+    pub magnifier_enabled: bool,
 }
 
 impl Default for ChartState {
@@ -305,6 +308,7 @@ impl Default for ChartState {
             last_dataset_key: String::new(),
             last_dataset_symbol: String::new(),
             prev_bar_count: 0,
+            magnifier_enabled: false,
         }
     }
 }
@@ -331,4 +335,9 @@ pub struct ChartParams<'a> {
     pub empty_status: Option<&'a str>,
     pub can_retry: bool,
     pub theme: AppTheme,
+    /// Lower-timeframe bars for the magnifier (see `ChartState::magnifier_enabled`).
+    /// Empty when the magnifier is off or its fetch hasn't landed yet.
+    pub magnifier_bars: &'a [BarItem],
+    pub magnifier_timeframe: Option<Timeframe>,
+    pub magnifier_loading: bool,
 }

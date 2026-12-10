@@ -149,6 +149,15 @@ impl AdvancedMetaApp {
                             pane.pending_bars_req = None;
                             pane.bars_error = None;
                         }
+                        // Magnifier fetch for this pane's lower timeframe (a separate
+                        // GetBars request/response, matched the same way as the main
+                        // bars above -- by symbol+timeframe, not request_id).
+                        if pane.symbol == symbol
+                            && pane.magnifier_timeframe.is_some_and(|t| t.as_str() == timeframe)
+                        {
+                            pane.magnifier_bars = bars.clone();
+                            pane.magnifier_loading = false;
+                        }
                     }
                 }
                 DriverEvent::Positions { items } => self.positions = items,

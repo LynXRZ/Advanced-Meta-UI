@@ -240,6 +240,7 @@ pub fn render_left_drawing_toolbar(
     mgr: &mut DrawingManager,
     active_symbol: &str,
     theme: AppTheme,
+    magnifier_enabled: &mut bool,
 ) -> Option<LeftToolbarAction> {
     let pal = ThemePalette::for_theme(theme);
     let mut action = None;
@@ -284,6 +285,21 @@ pub fn render_left_drawing_toolbar(
         });
         if vis_resp.clicked() {
             mgr.show_drawings = !mgr.show_drawings;
+        }
+        ui.add_space(2.0);
+
+        // Magnifier: shows the next timeframe down's candles near the cursor while
+        // hovering. Per-pane, not synced across panes like the tool selection above.
+        let mag_resp = draw_tool_button(ui, *magnifier_enabled, &pal, |painter, rect, stroke_col| {
+            paint_magnifier_icon(painter, rect, stroke_col);
+        })
+        .on_hover_text(if *magnifier_enabled {
+            "Hide Magnifier"
+        } else {
+            "Show Magnifier (lower timeframe detail near cursor)"
+        });
+        if mag_resp.clicked() {
+            *magnifier_enabled = !*magnifier_enabled;
         }
         ui.add_space(2.0);
 
@@ -463,6 +479,17 @@ fn paint_eye_icon(painter: &egui::Painter, r: Rect, visible: bool, col: Color32)
             Stroke::new(1.5, Color32::from_rgb(239, 68, 68)),
         );
     }
+}
+
+fn paint_magnifier_icon(painter: &egui::Painter, r: Rect, col: Color32) {
+    let s = Stroke::new(1.3, col);
+    let lens_r = r.width() * 0.28;
+    let lens_c = Pos2::new(r.center().x - r.width() * 0.08, r.center().y - r.height() * 0.08);
+    painter.circle_stroke(lens_c, lens_r, s);
+    let handle_dir = Vec2::new(1.0, 1.0).normalized();
+    let handle_start = lens_c + handle_dir * (lens_r + 1.0);
+    let handle_end = Pos2::new(r.max.x - 1.5, r.max.y - 1.5);
+    painter.line_segment([handle_start, handle_end], Stroke::new(1.6, col));
 }
 
 fn paint_trash_icon(painter: &egui::Painter, r: Rect, col: Color32) {
