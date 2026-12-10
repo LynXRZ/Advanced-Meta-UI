@@ -1,0 +1,69 @@
+use std::time::{Duration, Instant};
+
+use crate::config::{workspace_file_path, WorkspaceConfig};
+
+use super::pane::ChartPane;
+use super::AdvancedMetaApp;
+
+impl AdvancedMetaApp {
+    pub(super) fn snapshot_config(&self) -> WorkspaceConfig {
+        let mut cfg = WorkspaceConfig {
+            chart_layout: self.chart_layout,
+            chart_row_weights: self.chart_row_weights.clone(),
+            chart_col_weights: self.chart_col_weights.clone(),
+            active_pane: self.active_pane.min(self.panes.len().saturating_sub(1)),
+            panes: self.panes.iter().map(ChartPane::to_config).collect(),
+            chart_style: self.chart_style,
+            show_grid: self.show_grid,
+            show_volume: self.show_volume,
+            show_ema20: self.show_ema20,
+            show_ema50: self.show_ema50,
+            show_trade_lines: self.show_trade_lines,
+            chart_hover_mode: self.chart_hover_mode,
+            chart_hover_style: self.chart_hover_style,
+            hide_sensitive_info: self.hide_sensitive_info,
+            selected_terminal: self.selected_terminal.clone(),
+            bridge_mode: self.bridge_mode,
+            multi_enabled: self.multi_enabled.clone(),
+            broadcast_all_accounts: self.broadcast_all_accounts,
+            sync_linked_sltp_close: self.sync_linked_sltp_close,
+            broadcast_lot_mode: self.broadcast_lot_mode,
+            order_kind: self.order_kind,
+            order_volume: self.order_volume.clone(),
+            theme: self.theme,
+            alarm_sound: self.alarm_sound,
+            show_toolbar: self.show_toolbar,
+            show_drawing_toolbar: self.show_drawing_toolbar,
+            show_status_bar: self.show_status_bar,
+            right_drawer: self.right_drawer,
+            right_drawer_width: self.right_drawer_width,
+            show_toolbox: self.show_toolbox,
+            toolbox_minimized: self.toolbox_minimized,
+            toolbox_height: self.toolbox_height,
+            toolbox_tab: self.toolbox_state.active_tab,
+            toolbox_col_widths: self.toolbox_state.col_widths.clone(),
+            history_days: self.history_days,
+            window_width: self.window_width,
+            window_height: self.window_height,
+            window_x: self.window_x,
+            window_y: self.window_y,
+            window_maximized: self.window_maximized,
+        };
+        cfg.sanitize();
+        cfg
+    }
+
+    pub(super) fn maybe_save_workspace_config(&mut self, force: bool) {
+        if !force && self.last_config_save_at.elapsed() < Duration::from_millis(450) {
+            return;
+        }
+        self.last_config_save_at = Instant::now();
+        let cfg = self.snapshot_config();
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            if force || json != self.last_saved_config_json {
+                WorkspaceConfig::save_json_to_path(&json, &workspace_file_path());
+                self.last_saved_config_json = json;
+            }
+        }
+    }
+}

@@ -1,0 +1,323 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32};
+
+use crate::chart::{normalize_split_weights, ChartLayout, ChartState};
+use crate::config::{PaneConfig, SavedDrawing};
+use crate::drawings::ChartDrawing;
+use crate::indicators::infer_digits;
+use crate::protocol::{BarItem, DriverCommand, Timeframe};
+
+use super::side_panels::DEFAULT_WATCHLIST;
+use super::AdvancedMetaApp;
+
+pub(super) struct ChartPane {
+    pub(super) id: u64,
+    pub(super) symbol: String,
+    pub(super) timeframe: Timeframe,
+    pub(super) digits: usize,
+    pub(super) bars: Vec<BarItem>,
+    pub(super) loading_history: bool,
+    pub(super) has_more_history: bool,
+    pub(super) last_history_req_at: Instant,
+    pub(super) pending_bars_req: Option<(String, Instant)>,
+    pub(super) bars_error: Option<String>,
+    pub(super) symbol_filter: String,
+    pub(super) chart_state: ChartState,
+    pub(super) last_rect: Option<egui::Rect>,
+}
+
+impl ChartPane {
+    pub(super) fn new(id: u64, symbol: String, timeframe: Timeframe) -> Self {
+        let digits = infer_digits(&symbol, None);
+        Self {
+            id,
+            symbol,
+            timeframe,
+            digits,
+            bars: Vec::new(),
+            loading_history: false,
+            has_more_history: true,
+            last_history_req_at: Instant::now() - Duration::from_secs(10),
+            pending_bars_req: None,
+            bars_error: None,
+            symbol_filter: String::new(),
+            chart_state: ChartState::default(),
+            last_rect: None,
+        }
+    }
+
+    pub(super) fn from_config(id: u64, cfg: &PaneConfig) -> Self {
+        let mut pane = Self::new(id, cfg.symbol.clone(), cfg.timeframe);
+        pane.chart_state.bar_spacing = cfg.bar_spacing.clamp(2.5, 42.0);
+        pane.chart_state.right_offset_bars = cfg.right_offset_bars;
+        pane.chart_state.auto_scroll = cfg.auto_scroll;
+        pane.chart_state.chart_shift = cfg.chart_shift;
+        pane.chart_state.auto_price_scale = cfg.auto_price_scale;
+        pane.chart_state.manual_min_price = cfg.manual_min_price;
+        pane.chart_state.manual_max_price = cfg.manual_max_price;
+        pane.chart_state.drawings.lock_tool = cfg.lock_tool;
+        pane.chart_state.drawings.show_drawings = cfg.show_drawings;
+        for (sym, list) in &cfg.drawings_by_symbol {
+            for sd in list {
+                let did = pane.chart_state.drawings.alloc_id();
+                let col = Color32::from_rgba_unmultiplied(
+                    sd.color[0],
+                    sd.color[1],
+                    sd.color[2],
+                    sd.color[3],
+                );
+                pane.chart_state.drawings.add_drawing(
+                    sym,
+                    ChartDrawing {
+                        id: did,
+                        color: col,
+                        geometry: sd.geometry.clone(),
+                    },
+                );
+            }
+        }
+        pane.chart_state.drawings.selected_id = None;
+        pane
+    }
+
+    pub(super) fn to_config(&self) -> PaneConfig {
+        let mut drawings_by_symbol = HashMap::new();
+        for (sym, list) in &self.chart_state.drawings.drawings_by_symbol {
+            if !list.is_empty() {
+                drawings_by_symbol.insert(
+                    sym.clone(),
+                    list.iter()
+                        .map(|d| SavedDrawing {
+                            color: d.color.to_array(),
+                            geometry: d.geometry.clone(),
+                        })
+                        .collect(),
+                );
+            }
+        }
+        PaneConfig {
+            symbol: self.symbol.clone(),
+            timeframe: self.timeframe,
+            bar_spacing: self.chart_state.bar_spacing,
+            right_offset_bars: self.chart_state.right_offset_bars,
+            auto_scroll: self.chart_state.auto_scroll,
+            chart_shift: self.chart_state.chart_shift,
+            auto_price_scale: self.chart_state.auto_price_scale,
+            manual_min_price: self.chart_state.manual_min_price,
+            manual_max_price: self.chart_state.manual_max_price,
+            lock_tool: self.chart_state.drawings.lock_tool,
+            show_drawings: self.chart_state.drawings.show_drawings,
+            drawings_by_symbol,
+        }
+    }
+}
+
+impl AdvancedMetaApp {
+    pub(super) fn sync_subscriptions(&mut self) {
+        let mut syms = self.watchlist.clone();
+        for pane in &self.panes {
+            if !syms.contains(&pane.symbol) {
+                syms.push(pane.symbol.clone());
+            }
+        }
+        self.worker.send(&DriverCommand::Subscribe { symbols: syms });
+    }
+
+    pub(super) fn request_pane_bars(&mut self, pane_idx: usize, start_pos: u32) {
+        if pane_idx >= self.panes.len() {
+            return;
+        }
+        if !self.mt5_connected {
+            if start_pos == 0 {
+                self.panes[pane_idx].bars_error =
+                    Some("Waiting for MT5 IPC connection...".into());
+                self.panes[pane_idx].pending_bars_req = None;
+            }
+            return;
+        }
+        let req_id = self.next_req_id("bars");
+        let sym = self.panes[pane_idx].symbol.clone();
+        let tf = self.panes[pane_idx].timeframe.as_str().to_string();
+        if start_pos == 0 {
+            self.panes[pane_idx].pending_bars_req = Some((req_id.clone(), Instant::now()));
+            self.panes[pane_idx].bars_error = None;
+        }
+        self.worker.send(&DriverCommand::GetBars {
+            request_id: req_id,
+            symbol: sym,
+            timeframe: tf,
+            count: 500,
+            start_pos,
+        });
+    }
+
+    pub(super) fn request_all_pane_bars(&mut self) {
+        if !self.mt5_connected {
+            return;
+        }
+        let mut requested: Vec<(String, String)> = Vec::new();
+        for idx in 0..self.panes.len() {
+            let key = (
+                self.panes[idx].symbol.clone(),
+                self.panes[idx].timeframe.as_str().to_string(),
+            );
+            if !requested.contains(&key) {
+                requested.push(key);
+                self.request_pane_bars(idx, 0);
+            }
+        }
+    }
+
+    pub(super) fn set_pane_symbol_or_tf(&mut self, pane_idx: usize, symbol: String, tf: Timeframe) {
+        if pane_idx >= self.panes.len() {
+            return;
+        }
+        self.active_pane = pane_idx;
+        let same_dataset = self.panes[pane_idx].symbol == symbol
+            && self.panes[pane_idx].timeframe == tf
+            && !self.panes[pane_idx].bars.is_empty();
+        if same_dataset {
+            return;
+        }
+        let changed_sym = self.panes[pane_idx].symbol != symbol;
+        {
+            let pane = &mut self.panes[pane_idx];
+            pane.symbol = symbol.clone();
+            pane.timeframe = tf;
+            pane.digits = infer_digits(&symbol, None);
+            pane.has_more_history = true;
+            pane.loading_history = false;
+            pane.pending_bars_req = None;
+            pane.bars_error = None;
+            pane.bars.clear();
+            if changed_sym {
+                pane.chart_state.auto_price_scale = true;
+            }
+        }
+        if changed_sym {
+            self.order_price.clear();
+            self.order_sl.clear();
+            self.order_tp.clear();
+            self.toolbox_state.alert_symbol = symbol;
+            self.sync_subscriptions();
+        }
+        self.request_pane_bars(pane_idx, 0);
+    }
+
+    pub(super) fn switch_symbol_or_tf(&mut self, symbol: String, tf: Timeframe) {
+        let idx = self.active_pane.min(self.panes.len().saturating_sub(1));
+        self.set_pane_symbol_or_tf(idx, symbol, tf);
+    }
+
+    pub(super) fn ensure_chart_grid_weights(&mut self) {
+        let rows = self.chart_layout.row_counts();
+        if self.chart_row_weights.len() != rows.len() {
+            self.chart_row_weights = normalize_split_weights(&[], rows.len());
+        } else {
+            self.chart_row_weights = normalize_split_weights(&self.chart_row_weights, rows.len());
+        }
+        let mut next_cols = Vec::with_capacity(rows.len());
+        for (ri, &cols) in rows.iter().enumerate() {
+            let cur = self.chart_col_weights.get(ri).map(Vec::as_slice).unwrap_or(&[]);
+            next_cols.push(normalize_split_weights(cur, cols));
+        }
+        self.chart_col_weights = next_cols;
+
+        if self.hover_row_weights.len() != self.chart_row_weights.len() {
+            self.hover_row_weights = self.chart_row_weights.clone();
+        } else {
+            self.hover_row_weights = normalize_split_weights(&self.hover_row_weights, rows.len());
+        }
+        if self.hover_col_weights.len() != self.chart_col_weights.len() {
+            self.hover_col_weights = self.chart_col_weights.clone();
+        } else {
+            for (ri, base_c) in self.chart_col_weights.iter().enumerate() {
+                if self.hover_col_weights[ri].len() != base_c.len() {
+                    self.hover_col_weights[ri] = base_c.clone();
+                } else {
+                    self.hover_col_weights[ri] =
+                        normalize_split_weights(&self.hover_col_weights[ri], base_c.len());
+                }
+            }
+        }
+        if self.panes.len() <= 1 || self.hover_popup_pane.is_some_and(|i| i >= self.panes.len()) {
+            self.hover_popup_pane = None;
+            self.hover_popup_rect = None;
+        }
+    }
+
+    pub(super) fn set_chart_layout(&mut self, layout: ChartLayout) {
+        self.chart_layout = layout;
+        let target = layout.pane_count().clamp(1, 8);
+        if self.panes.len() < target {
+            let mut candidates: Vec<String> = self.watchlist.clone();
+            if let Some(h) = &self.hello {
+                for s in &h.symbols {
+                    if !candidates.contains(s) {
+                        candidates.push(s.clone());
+                    }
+                }
+            }
+            for fallback in DEFAULT_WATCHLIST {
+                let s = fallback.to_string();
+                if !candidates.contains(&s) {
+                    candidates.push(s);
+                }
+            }
+            if candidates.is_empty() {
+                candidates.push("EURUSD".into());
+            }
+
+            let active_tf = self.active_timeframe();
+            let tool = self.active_pane().chart_state.drawings.active_tool;
+            let lock = self.active_pane().chart_state.drawings.lock_tool;
+            let show_drawings = self.active_pane().chart_state.drawings.show_drawings;
+
+            let start_len = self.panes.len();
+            while self.panes.len() < target {
+                let sym = candidates
+                    .iter()
+                    .find(|c| !self.panes.iter().any(|p| p.symbol == **c))
+                    .cloned()
+                    .unwrap_or_else(|| candidates[self.panes.len() % candidates.len()].clone());
+                let id = self.next_id;
+                self.next_id += 1;
+                let mut pane = ChartPane::new(id, sym, active_tf);
+                pane.chart_state.drawings.select_tool(tool);
+                pane.chart_state.drawings.lock_tool = lock;
+                pane.chart_state.drawings.show_drawings = show_drawings;
+                self.panes.push(pane);
+            }
+            self.sync_subscriptions();
+            for idx in start_len..self.panes.len() {
+                self.request_pane_bars(idx, 0);
+            }
+        } else if self.panes.len() > target {
+            self.panes.truncate(target);
+            if self.active_pane >= self.panes.len() {
+                self.active_pane = self.panes.len().saturating_sub(1);
+            }
+        }
+        self.hover_popup_pane = None;
+        self.hover_popup_rect = None;
+        self.ensure_chart_grid_weights();
+    }
+
+    pub(super) fn close_chart_pane(&mut self, pane_idx: usize) {
+        if self.panes.len() <= 1 || pane_idx >= self.panes.len() {
+            return;
+        }
+        self.panes.remove(pane_idx);
+        if self.active_pane >= self.panes.len() {
+            self.active_pane = self.panes.len().saturating_sub(1);
+        } else if pane_idx < self.active_pane {
+            self.active_pane = self.active_pane.saturating_sub(1);
+        }
+        self.hover_popup_pane = None;
+        self.hover_popup_rect = None;
+        self.chart_layout = ChartLayout::for_count(self.panes.len());
+        self.ensure_chart_grid_weights();
+    }
+}

@@ -1,0 +1,1175 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
+
+use crate::chart::{
+    compute_split_sizes, drag_split_pair, normalize_split_weights, render_chart, ChartParams,
+    ChartStyle, SharedCrosshair,
+};
+use crate::config::ChartHoverStyle;
+use crate::drawings::{render_left_drawing_toolbar, LeftToolbarAction};
+use crate::protocol::{OrderItem, PositionItem, TickItem, Timeframe};
+use crate::theme::{AppTheme, ThemePalette};
+use crate::toolbox::{AlertCondition, PriceAlert};
+
+use super::pane::ChartPane;
+use super::AdvancedMetaApp;
+
+pub(super) struct PaneRenderShared<'a> {
+    pub(super) positions: &'a [PositionItem],
+    pub(super) orders: &'a [OrderItem],
+    pub(super) alerts: &'a [PriceAlert],
+    pub(super) synced_crosshair: Option<&'a SharedCrosshair>,
+    pub(super) ticks: &'a HashMap<String, TickItem>,
+    pub(super) server_now_sec: i64,
+    pub(super) watchlist: &'a [String],
+    pub(super) all_symbols: &'a [String],
+    pub(super) chart_style: ChartStyle,
+    pub(super) show_grid: bool,
+    pub(super) show_volume: bool,
+    pub(super) show_ema20: bool,
+    pub(super) show_ema50: bool,
+    pub(super) show_trade_lines: bool,
+    pub(super) hide_sensitive_info: bool,
+    pub(super) mt5_connected: bool,
+    pub(super) theme: AppTheme,
+    pub(super) pal: &'a ThemePalette,
+}
+
+#[derive(Default)]
+pub(super) struct PaneFrameActions {
+    pub(super) clicked_pane: Option<usize>,
+    pub(super) sym_change: Option<(usize, String)>,
+    pub(super) tf_change: Option<(usize, Timeframe)>,
+    pub(super) close_pane: Option<usize>,
+    pub(super) mod_positions: Vec<(u64, f64, f64)>,
+    pub(super) mod_orders: Vec<(u64, f64, f64, f64)>,
+    pub(super) add_alerts: Vec<(String, AlertCondition, f64)>,
+    pub(super) move_alerts: Vec<(u64, f64)>,
+    pub(super) toggle_alerts: Vec<u64>,
+    pub(super) delete_alerts: Vec<u64>,
+    pub(super) frame_crosshair: Option<SharedCrosshair>,
+    pub(super) need_more_panes: Vec<usize>,
+    pub(super) open_settings_pane: Option<usize>,
+    pub(super) open_order_pane: Option<usize>,
+    pub(super) refresh_pane: Option<usize>,
+}
+
+impl AdvancedMetaApp {
+    pub(super) fn render_drawing_toolbar_panel(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        if !self.show_drawing_toolbar {
+            return;
+        }
+        let active_sym = self.active_symbol().to_string();
+        let theme = self.theme;
+        let mut cleared = false;
+        let mut next_tool = None;
+        egui::Panel::left("drawing_tools")
+            .resizable(false)
+            .exact_size(40.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .fill(pal.rail_fill)
+                    .inner_margin(egui::Margin::same(5)),
+            )
+            .show(ui, |ui| {
+                let pane = self.active_pane_mut();
+                let prev_tool = pane.chart_state.drawings.active_tool;
+                if let Some(LeftToolbarAction::DeleteSelectedOrClear) = render_left_drawing_toolbar(
+                    ui,
+                    &mut pane.chart_state.drawings,
+                    &active_sym,
+                    theme,
+                ) {
+                    pane.chart_state.drawings.delete_selected_or_clear(&active_sym);
+                    cleared = true;
+                }
+                if pane.chart_state.drawings.active_tool != prev_tool {
+                    next_tool = Some(pane.chart_state.drawings.active_tool);
+                }
+            });
+        let _ = cleared;
+        if let Some(tool) = next_tool {
+            for pane in &mut self.panes {
+                pane.chart_state.drawings.select_tool(tool);
+            }
+        }
+    }
+
+    pub(super) fn render_chart_grid_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        all_symbols: &[String],
+        pal: &ThemePalette,
+    ) {
+        let total_rect = ui.available_rect_before_wrap();
+        if total_rect.width() < 20.0 || total_rect.height() < 20.0 || self.panes.is_empty() {
+            return;
+        }
+
+        let rows = self.chart_layout.row_counts();
+        let panes_len = self.panes.len();
+        let gap = if panes_len > 1 { 5.0 } else { 0.0 };
+        let row_count = rows.len().max(1);
+        self.ensure_chart_grid_weights();
+
+        // Update active row/column split drags before rendering panes for zero-latency 1:1 resizing.
+        let pointer_pos = ui.ctx().pointer_latest_pos();
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let mut dragging_splitter = false;
+        for row_i in 0..row_count.saturating_sub(1) {
+            let sid = ui.scope_id().with(("grid_row_split", row_i));
+            if ui.ctx().is_being_dragged(sid) && primary_down {
+                dragging_splitter = true;
+                if let Some(pos) = pointer_pos {
+                    drag_split_pair(
+                        &mut self.chart_row_weights,
+                        row_i,
+                        total_rect.height(),
+                        gap,
+                        total_rect.min.y,
+                        pos.y,
+                        90.0,
+                    );
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        for (row_i, &cols) in rows.iter().enumerate() {
+            let col_count = cols.max(1);
+            for col_i in 0..col_count.saturating_sub(1) {
+                let sid = ui.scope_id().with(("grid_col_split", row_i, col_i));
+                if ui.ctx().is_being_dragged(sid) && primary_down {
+                    dragging_splitter = true;
+                    if let Some(pos) = pointer_pos {
+                        if let Some(col_w) = self.chart_col_weights.get_mut(row_i) {
+                            drag_split_pair(
+                                col_w,
+                                col_i,
+                                total_rect.width(),
+                                gap,
+                                total_rect.min.x,
+                                pos.x,
+                                130.0,
+                            );
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_hover_anim_at).as_secs_f32();
+        self.last_hover_anim_at = now;
+        let popup_area_id = ui.scope_id().with("chart_hover_popup_area");
+        let over_other_window = pointer_pos.is_some_and(|p| {
+            ui.ctx()
+                .layer_id_at(p)
+                .is_some_and(|lid| lid.order >= egui::Order::Middle && lid.id != popup_area_id)
+        });
+        let grid_pointer_pos = if over_other_window { None } else { pointer_pos };
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let dragging_any = ui.ctx().dragged_id().is_some();
+        let hover_target_pane = resolve_hovered_pane(
+            self.chart_hover_mode,
+            &self.panes,
+            panes_len,
+            total_rect,
+            grid_pointer_pos,
+            self.last_hovered_pane,
+            dragging_splitter,
+            popup_open,
+            dragging_any,
+        );
+        self.last_hovered_pane = hover_target_pane;
+        if self.chart_hover_mode && panes_len > 1 && !dragging_splitter && !popup_open && !dragging_any {
+            if let Some(idx) = hover_target_pane {
+                self.active_pane = idx;
+            }
+        }
+        let classic_active = self.chart_hover_mode
+            && panes_len > 1
+            && self.chart_hover_style == ChartHoverStyle::Classic;
+        let popup_active = self.chart_hover_mode
+            && panes_len > 1
+            && self.chart_hover_style == ChartHoverStyle::Popup;
+        if dragging_splitter {
+            self.hover_row_weights = self.chart_row_weights.clone();
+            self.hover_col_weights = self.chart_col_weights.clone();
+            self.hover_popup_pane = None;
+            self.hover_popup_rect = None;
+        } else if step_hover_weights(
+            &mut self.hover_row_weights,
+            &mut self.hover_col_weights,
+            &self.chart_row_weights,
+            &self.chart_col_weights,
+            &rows,
+            hover_target_pane,
+            classic_active,
+            dt,
+        ) {
+            ui.ctx().request_repaint();
+        }
+
+        let row_heights = compute_split_sizes(total_rect.height(), gap, &self.hover_row_weights);
+        let mut row_bounds = Vec::with_capacity(row_count);
+        let mut cur_y = total_rect.min.y;
+        for (row_i, &rh) in row_heights.iter().enumerate() {
+            let y1 = if row_i + 1 == row_count {
+                total_rect.max.y
+            } else {
+                (cur_y + rh).min(total_rect.max.y)
+            };
+            row_bounds.push((cur_y, y1));
+            cur_y = y1 + gap;
+        }
+
+        let mut row_col_bounds: Vec<Vec<(f32, f32)>> = Vec::with_capacity(row_count);
+        for (row_i, &cols) in rows.iter().enumerate() {
+            let col_count = cols.max(1);
+            let col_widths = compute_split_sizes(
+                total_rect.width(),
+                gap,
+                &self.hover_col_weights[row_i],
+            );
+            let mut cols_b = Vec::with_capacity(col_count);
+            let mut cur_x = total_rect.min.x;
+            for (col_i, &cw) in col_widths.iter().enumerate() {
+                let x1 = if col_i + 1 == col_count {
+                    total_rect.max.x
+                } else {
+                    (cur_x + cw).min(total_rect.max.x)
+                };
+                cols_b.push((cur_x, x1));
+                cur_x = x1 + gap;
+            }
+            row_col_bounds.push(cols_b);
+        }
+
+        // Register splitter handles before rendering panes so dividers keep priority over chart plots.
+        let mut hovering_splitter = false;
+        let mut reset_rows = false;
+        let mut reset_col_row: Option<usize> = None;
+        let fg_painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.scope_id().with("grid_split_overlay"),
+        ));
+
+        for row_i in 0..row_count.saturating_sub(1) {
+            let split_center_y = row_bounds[row_i].1 + gap * 0.5;
+            let split_rect = egui::Rect::from_min_max(
+                egui::Pos2::new(total_rect.min.x, split_center_y - 4.5),
+                egui::Pos2::new(total_rect.max.x, split_center_y + 4.5),
+            );
+            let sid = ui.scope_id().with(("grid_row_split", row_i));
+            let sresp = ui.interact(split_rect, sid, egui::Sense::click_and_drag());
+            if sresp.hovered() || sresp.dragged() {
+                hovering_splitter = true;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                let col = if sresp.dragged() {
+                    pal.splitter_drag
+                } else {
+                    pal.splitter_hover
+                };
+                fg_painter.line_segment(
+                    [
+                        egui::Pos2::new(total_rect.min.x, split_center_y),
+                        egui::Pos2::new(total_rect.max.x, split_center_y),
+                    ],
+                    Stroke::new(2.0, col),
+                );
+                if sresp.dragged() {
+                    ui.ctx().request_repaint();
+                }
+            }
+            if sresp.double_clicked() {
+                reset_rows = true;
+            }
+        }
+
+        for (row_i, cols_b) in row_col_bounds.iter().enumerate() {
+            let (y0, y1) = row_bounds[row_i];
+            let col_count = cols_b.len();
+            for col_i in 0..col_count.saturating_sub(1) {
+                let split_center_x = cols_b[col_i].1 + gap * 0.5;
+                let split_rect = egui::Rect::from_min_max(
+                    egui::Pos2::new(split_center_x - 4.5, y0),
+                    egui::Pos2::new(split_center_x + 4.5, y1),
+                );
+                let sid = ui.scope_id().with(("grid_col_split", row_i, col_i));
+                let sresp = ui.interact(split_rect, sid, egui::Sense::click_and_drag());
+                if sresp.hovered() || sresp.dragged() {
+                    hovering_splitter = true;
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    let col = if sresp.dragged() {
+                        pal.splitter_drag
+                    } else {
+                        pal.splitter_hover
+                    };
+                    fg_painter.line_segment(
+                        [
+                            egui::Pos2::new(split_center_x, y0),
+                            egui::Pos2::new(split_center_x, y1),
+                        ],
+                        Stroke::new(2.0, col),
+                    );
+                    if sresp.dragged() {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                if sresp.double_clicked() {
+                    reset_col_row = Some(row_i);
+                }
+            }
+        }
+
+        let mut base_rects = Vec::with_capacity(panes_len);
+        for (row_i, cols_b) in row_col_bounds.iter().enumerate() {
+            let (y0, y1) = row_bounds[row_i];
+            for &(x0, x1) in cols_b {
+                if base_rects.len() >= panes_len {
+                    break;
+                }
+                base_rects.push(egui::Rect::from_min_max(
+                    egui::Pos2::new(x0, y0),
+                    egui::Pos2::new(x1, y1),
+                ));
+            }
+        }
+
+        let (active_popup, popup_animating) = if dragging_splitter {
+            (None, false)
+        } else {
+            step_hover_popup(
+                &mut self.hover_popup_pane,
+                &mut self.hover_popup_rect,
+                &base_rects,
+                total_rect,
+                if popup_active { hover_target_pane } else { None },
+                dt,
+            )
+        };
+        if popup_animating {
+            ui.ctx().request_repaint();
+        }
+
+        let active_idx = self.active_pane.min(panes_len - 1);
+        let mt5_connected = self.mt5_connected;
+        let server_now_sec = self.current_server_now_sec();
+        let shared = PaneRenderShared {
+            positions: &self.positions,
+            orders: &self.orders,
+            alerts: &self.alerts,
+            synced_crosshair: self.shared_crosshair.as_ref(),
+            ticks: &self.ticks,
+            server_now_sec,
+            watchlist: &self.watchlist,
+            all_symbols,
+            chart_style: self.chart_style,
+            show_grid: self.show_grid,
+            show_volume: self.show_volume,
+            show_ema20: self.show_ema20,
+            show_ema50: self.show_ema50,
+            show_trade_lines: self.show_trade_lines,
+            hide_sensitive_info: self.hide_sensitive_info,
+            mt5_connected,
+            theme: self.theme,
+            pal,
+        };
+        let mut acts = PaneFrameActions::default();
+
+        for (pane_idx, &cell_rect) in base_rects.iter().enumerate() {
+            if active_popup.is_some_and(|(pi, _)| pi == pane_idx) {
+                // Keep a clean recessed slot in the underlying grid while the popup card floats above it.
+                ui.painter().rect_filled(cell_rect, 0.0, pal.rail_fill);
+                ui.painter().rect_stroke(
+                    cell_rect,
+                    0.0,
+                    Stroke::new(1.0, pal.chart_border),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    cell_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{} • Expanded", self.panes[pane_idx].symbol),
+                    egui::FontId::proportional(12.0),
+                    pal.muted_fg,
+                );
+                continue;
+            }
+
+            self.panes[pane_idx].last_rect = Some(cell_rect);
+            let blocked_by_popup = active_popup.is_some_and(|(_, pr)| {
+                pointer_pos.is_some_and(|p| pr.contains(p))
+            });
+            if !blocked_by_popup
+                && !hovering_splitter
+                && ui.rect_contains_pointer(cell_rect)
+                && ui.input(|i| i.pointer.any_pressed())
+            {
+                acts.clicked_pane = Some(pane_idx);
+            }
+
+            render_chart_pane_cell(
+                ui,
+                cell_rect,
+                pane_idx,
+                panes_len,
+                pane_idx == active_idx,
+                &shared,
+                &mut self.panes[pane_idx],
+                &mut acts,
+            );
+            if panes_len > 1 {
+                let (bw, bcol) = if pane_idx == active_idx {
+                    (1.5, pal.accent)
+                } else {
+                    (1.0, pal.chart_border)
+                };
+                ui.painter().rect_stroke(
+                    cell_rect,
+                    0.0,
+                    Stroke::new(bw, bcol),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+
+        if let Some((pop_idx, pop_rect)) = active_popup {
+            self.panes[pop_idx].last_rect = Some(pop_rect);
+            let is_active = pop_idx == active_idx;
+            let theme = self.theme;
+            let panes_ref = &mut self.panes[pop_idx];
+            egui::Area::new(popup_area_id)
+                .order(egui::Order::Middle)
+                .fixed_pos(pop_rect.min)
+                .interactable(true)
+                .show(ui.ctx(), |ui| {
+                    ui.set_clip_rect(total_rect);
+                    let shadow = egui::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 2,
+                        color: Color32::from_black_alpha(if theme.is_dark() { 145 } else { 75 }),
+                    };
+                    ui.painter()
+                        .add(shadow.as_shape(pop_rect, egui::CornerRadius::ZERO));
+                    ui.painter().rect_filled(pop_rect, 0.0, pal.panel_fill);
+
+                    if !hovering_splitter
+                        && ui.rect_contains_pointer(pop_rect)
+                        && ui.input(|i| i.pointer.any_pressed())
+                    {
+                        acts.clicked_pane = Some(pop_idx);
+                    }
+
+                    render_chart_pane_cell(
+                        ui,
+                        pop_rect,
+                        pop_idx,
+                        panes_len,
+                        is_active,
+                        &shared,
+                        panes_ref,
+                        &mut acts,
+                    );
+
+                    ui.painter().rect_stroke(
+                        pop_rect,
+                        0.0,
+                        Stroke::new(2.0, pal.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.expand_to_include_rect(pop_rect);
+                });
+        }
+
+        let clicked_pane = acts.clicked_pane;
+        let open_settings_pane = acts.open_settings_pane;
+        let open_order_pane = acts.open_order_pane;
+        let refresh_pane = acts.refresh_pane;
+        let frame_crosshair = acts.frame_crosshair;
+        let mod_positions = acts.mod_positions;
+        let mod_orders = acts.mod_orders;
+        let add_alerts = acts.add_alerts;
+        let move_alerts = acts.move_alerts;
+        let toggle_alerts = acts.toggle_alerts;
+        let delete_alerts = acts.delete_alerts;
+        let need_more_panes = acts.need_more_panes;
+        let sym_change = acts.sym_change;
+        let tf_change = acts.tf_change;
+        let close_pane = acts.close_pane;
+
+        if reset_rows {
+            self.chart_row_weights = normalize_split_weights(&[], row_count);
+            if !self.chart_hover_mode {
+                self.hover_row_weights = self.chart_row_weights.clone();
+            }
+        }
+        if let Some(ri) = reset_col_row {
+            if let Some(col_w) = self.chart_col_weights.get_mut(ri) {
+                let cols = col_w.len();
+                *col_w = normalize_split_weights(&[], cols);
+                if !self.chart_hover_mode {
+                    if let Some(hcol) = self.hover_col_weights.get_mut(ri) {
+                        *hcol = col_w.clone();
+                    }
+                }
+            }
+        }
+        if let Some(idx) = clicked_pane {
+            self.active_pane = idx.min(self.panes.len().saturating_sub(1));
+        }
+        if let Some(idx) = open_settings_pane {
+            self.active_pane = idx.min(self.panes.len().saturating_sub(1));
+            self.show_settings_modal = true;
+        }
+        if let Some(idx) = open_order_pane {
+            self.active_pane = idx.min(self.panes.len().saturating_sub(1));
+            self.show_order_window = true;
+        }
+        if let Some(idx) = refresh_pane {
+            self.active_pane = idx.min(self.panes.len().saturating_sub(1));
+            if self.mt5_connected {
+                self.worker.send(&crate::protocol::DriverCommand::SyncState);
+                self.multi_bridge.send(crate::multi_account::MultiCommand::RefreshNow);
+                self.request_pane_bars(self.active_pane, 0);
+            } else {
+                if let Some(pane) = self.panes.get_mut(self.active_pane) {
+                    pane.bars_error = Some("Restarting MT5 IPC connection...".into());
+                    pane.pending_bars_req = None;
+                }
+                self.worker.request_restart();
+            }
+        }
+        if frame_crosshair != self.shared_crosshair {
+            self.shared_crosshair = frame_crosshair;
+            ui.ctx().request_repaint();
+        }
+        for (ticket, sl, tp) in mod_positions {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::ModifyPosition { ticket, sl, tp });
+        }
+        for (ticket, price, sl, tp) in mod_orders {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::ModifyOrder {
+                ticket,
+                price,
+                sl,
+                tp,
+            });
+        }
+        for (symbol, condition, value) in add_alerts {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::AddAlert {
+                symbol,
+                condition,
+                value,
+                note: String::new(),
+            });
+        }
+        for (id, value) in move_alerts {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::MoveAlert { id, value });
+        }
+        for id in toggle_alerts {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::ToggleAlert(id));
+        }
+        for id in delete_alerts {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::DeleteAlert(id));
+        }
+        for idx in need_more_panes {
+            if let Some(pane) = self.panes.get_mut(idx) {
+                if !pane.loading_history
+                    && pane.has_more_history
+                    && !pane.bars.is_empty()
+                    && pane.last_history_req_at.elapsed() >= Duration::from_millis(350)
+                {
+                    pane.last_history_req_at = Instant::now();
+                    pane.loading_history = true;
+                    let start_pos = pane.bars.len().saturating_sub(10) as u32;
+                    self.request_pane_bars(idx, start_pos);
+                }
+            }
+        }
+
+        if let Some((idx, sym)) = sym_change {
+            let tf = self.panes.get(idx).map(|p| p.timeframe).unwrap_or(Timeframe::M15);
+            self.set_pane_symbol_or_tf(idx, sym, tf);
+        } else if let Some((idx, tf)) = tf_change {
+            if let Some(sym) = self.panes.get(idx).map(|p| p.symbol.clone()) {
+                self.set_pane_symbol_or_tf(idx, sym, tf);
+            }
+        } else if let Some(idx) = close_pane {
+            self.close_chart_pane(idx);
+        }
+    }
+}
+
+fn resolve_hovered_pane(
+    chart_hover_mode: bool,
+    panes: &[ChartPane],
+    panes_len: usize,
+    total_rect: egui::Rect,
+    pointer_pos: Option<egui::Pos2>,
+    last_hovered: Option<usize>,
+    dragging_splitter: bool,
+    popup_open: bool,
+    dragging_any: bool,
+) -> Option<usize> {
+    if !chart_hover_mode || panes_len <= 1 || dragging_splitter {
+        return None;
+    }
+    if popup_open || dragging_any {
+        return last_hovered.filter(|&i| i < panes_len);
+    }
+    let pos = pointer_pos?;
+    if !total_rect.contains(pos) {
+        return None;
+    }
+    let kept_prev = last_hovered.filter(|&i| {
+        panes
+            .get(i)
+            .and_then(|p| p.last_rect)
+            .is_some_and(|r| r.contains(pos))
+    });
+    kept_prev
+        .or_else(|| {
+            panes[..panes_len]
+                .iter()
+                .position(|p| p.last_rect.is_some_and(|r| r.contains(pos)))
+        })
+        .or_else(|| last_hovered.filter(|&i| i < panes_len))
+}
+
+fn pane_row_col(row_counts: &[usize], pane_idx: usize) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    for (row_i, &cols) in row_counts.iter().enumerate() {
+        let col_count = cols.max(1);
+        if pane_idx < offset + col_count {
+            return Some((row_i, pane_idx - offset));
+        }
+        offset += col_count;
+    }
+    None
+}
+
+fn build_hover_target_weights(
+    base_rows: &[f32],
+    base_cols: &[Vec<f32>],
+    hovered_rc: Option<(usize, usize)>,
+) -> (Vec<f32>, Vec<Vec<f32>>) {
+    let mut target_rows = normalize_split_weights(base_rows, base_rows.len());
+    let mut target_cols: Vec<Vec<f32>> = base_cols
+        .iter()
+        .map(|row| normalize_split_weights(row, row.len()))
+        .collect();
+
+    if let Some((hr, hc)) = hovered_rc {
+        if target_rows.len() > 1 && hr < target_rows.len() {
+            let row_boost = if target_rows.len() == 2 { 2.05 } else { 2.35 };
+            target_rows[hr] *= row_boost;
+            target_rows = normalize_split_weights(&target_rows, target_rows.len());
+        }
+        if let Some(row_c) = target_cols.get_mut(hr) {
+            let col_count = row_c.len();
+            if col_count > 1 && hc < col_count {
+                let col_boost = 1.85 + 0.25 * (col_count.saturating_sub(2) as f32);
+                row_c[hc] *= col_boost;
+                *row_c = normalize_split_weights(row_c, col_count);
+            }
+        }
+    }
+    (target_rows, target_cols)
+}
+
+fn damp_weight_vec(cur: &mut Vec<f32>, target: &[f32], alpha: f32) -> bool {
+    if cur.len() != target.len() {
+        *cur = target.to_vec();
+        return false;
+    }
+    let mut animating = false;
+    for (c, &t) in cur.iter_mut().zip(target.iter()) {
+        let diff = t - *c;
+        if diff.abs() <= 0.002 {
+            *c = t;
+        } else {
+            *c += diff * alpha;
+            animating = true;
+        }
+    }
+    animating
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_hover_weights(
+    cur_rows: &mut Vec<f32>,
+    cur_cols: &mut Vec<Vec<f32>>,
+    base_rows: &[f32],
+    base_cols: &[Vec<f32>],
+    row_counts: &[usize],
+    hovered_pane: Option<usize>,
+    enabled: bool,
+    dt: f32,
+) -> bool {
+    let hovered_rc = if enabled {
+        hovered_pane.and_then(|idx| pane_row_col(row_counts, idx))
+    } else {
+        None
+    };
+    let (target_rows, target_cols) =
+        build_hover_target_weights(base_rows, base_cols, hovered_rc);
+
+    // Fast, responsive exponential easing (~120-160ms full settle at 20/s).
+    let speed = 20.0_f32;
+    let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
+
+    let mut animating = damp_weight_vec(cur_rows, &target_rows, alpha);
+    if cur_cols.len() != target_cols.len() {
+        *cur_cols = target_cols;
+    } else {
+        for (c_row, t_row) in cur_cols.iter_mut().zip(target_cols.iter()) {
+            if damp_weight_vec(c_row, t_row, alpha) {
+                animating = true;
+            }
+        }
+    }
+    animating
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chart_pane_cell(
+    ui: &mut egui::Ui,
+    cell_rect: egui::Rect,
+    pane_idx: usize,
+    panes_len: usize,
+    is_active: bool,
+    shared: &PaneRenderShared<'_>,
+    pane: &mut ChartPane,
+    acts: &mut PaneFrameActions,
+) {
+    let pal = shared.pal;
+    let pane_id = pane.id;
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(cell_rect)
+            .id_salt(("chart_pane", pane_id)),
+        |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(cell_rect));
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            let header_resp = egui::Frame::NONE
+                .fill(pal.rail_fill)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.set_min_size(Vec2::new((cell_rect.width() - 12.0).max(1.0), 22.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if panes_len > 1 {
+                            let badge = RichText::new(format!("#{}", pane_idx + 1))
+                                .small()
+                                .strong()
+                                .color(if is_active { pal.accent } else { pal.muted_fg });
+                            if ui.selectable_label(is_active, badge).clicked() {
+                                acts.clicked_pane = Some(pane_idx);
+                            }
+                        }
+
+                        let sym_combo = egui::ComboBox::from_id_salt(("pane_sym", pane_id))
+                            .selected_text(RichText::new(&pane.symbol).strong())
+                            .width(88.0)
+                            .show_ui(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut pane.symbol_filter)
+                                        .hint_text("Search ticker...")
+                                        .desired_width(150.0),
+                                );
+                                let q = pane.symbol_filter.trim().to_lowercase();
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("pane_sym_scroll", pane_id))
+                                    .max_height(230.0)
+                                    .show(ui, |ui| {
+                                        let mut had_wl = false;
+                                        for s in shared.watchlist {
+                                            if !q.is_empty() && !s.to_lowercase().contains(&q) {
+                                                continue;
+                                            }
+                                            had_wl = true;
+                                            if ui.selectable_label(pane.symbol == *s, s).clicked() {
+                                                acts.sym_change = Some((pane_idx, s.clone()));
+                                                pane.symbol_filter.clear();
+                                                ui.close();
+                                            }
+                                        }
+                                        let mut sep_drawn = false;
+                                        for s in shared.all_symbols {
+                                            if shared.watchlist.contains(s) {
+                                                continue;
+                                            }
+                                            if !q.is_empty() && !s.to_lowercase().contains(&q) {
+                                                continue;
+                                            }
+                                            if had_wl && !sep_drawn {
+                                                ui.separator();
+                                                sep_drawn = true;
+                                            }
+                                            if ui.selectable_label(pane.symbol == *s, s).clicked() {
+                                                acts.sym_change = Some((pane_idx, s.clone()));
+                                                pane.symbol_filter.clear();
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            });
+                        if sym_combo.response.clicked() {
+                            acts.clicked_pane = Some(pane_idx);
+                        }
+
+                        let tf_combo = egui::ComboBox::from_id_salt(("pane_tf", pane_id))
+                            .selected_text(pane.timeframe.as_str())
+                            .width(50.0)
+                            .show_ui(ui, |ui| {
+                                for tf in Timeframe::ALL {
+                                    if ui
+                                        .selectable_label(pane.timeframe == tf, tf.as_str())
+                                        .clicked()
+                                    {
+                                        acts.tf_change = Some((pane_idx, tf));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        if tf_combo.response.clicked() {
+                            acts.clicked_pane = Some(pane_idx);
+                        }
+
+                        if cell_rect.width() > 260.0 {
+                            if let Some(tk) = shared.ticks.get(&pane.symbol) {
+                                let d = pane.digits;
+                                ui.monospace(
+                                    RichText::new(format!("{:.d$} / {:.d$}", tk.bid, tk.ask))
+                                        .small()
+                                        .color(pal.muted_fg),
+                                );
+                            }
+                        }
+
+                        if panes_len > 1 {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Close chart section")
+                                        .clicked()
+                                    {
+                                        acts.close_pane = Some(pane_idx);
+                                    }
+                                },
+                            );
+                        }
+                    });
+                })
+                .response;
+
+            ui.painter().line_segment(
+                [
+                    egui::Pos2::new(cell_rect.min.x, header_resp.rect.max.y),
+                    egui::Pos2::new(cell_rect.max.x, header_resp.rect.max.y),
+                ],
+                Stroke::new(1.0, pal.chart_border),
+            );
+
+            let timed_out_empty = pane.bars.is_empty()
+                && pane
+                    .pending_bars_req
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(6));
+            let timeout_msg;
+            let empty_status = if let Some(err) = pane.bars_error.as_deref() {
+                Some(err)
+            } else if timed_out_empty {
+                timeout_msg = format!(
+                    "Timed out loading {} ({}) candles.\nClick Retry Load or check MetaTrader 5.",
+                    pane.symbol,
+                    pane.timeframe.as_str()
+                );
+                Some(timeout_msg.as_str())
+            } else {
+                None
+            };
+            let can_retry = pane.bars_error.is_some() || timed_out_empty || !shared.mt5_connected;
+
+            let chart_out = render_chart(
+                ui,
+                &mut pane.chart_state,
+                ChartParams {
+                    pane_id,
+                    symbol: &pane.symbol,
+                    timeframe: pane.timeframe,
+                    digits: pane.digits,
+                    bars: &pane.bars,
+                    latest_tick: shared.ticks.get(&pane.symbol),
+                    server_now_sec: shared.server_now_sec,
+                    positions: shared.positions,
+                    orders: shared.orders,
+                    alerts: shared.alerts,
+                    synced_crosshair: shared.synced_crosshair,
+                    chart_style: shared.chart_style,
+                    show_grid: shared.show_grid,
+                    show_volume: shared.show_volume,
+                    show_ema20: shared.show_ema20,
+                    show_ema50: shared.show_ema50,
+                    show_trade_lines: shared.show_trade_lines,
+                    hide_sensitive_info: shared.hide_sensitive_info,
+                    loading_history: pane.loading_history,
+                    empty_status,
+                    can_retry,
+                    theme: shared.theme,
+                },
+            );
+
+            if let Some((ticket, sl, tp)) = chart_out.modify_position {
+                acts.mod_positions.push((ticket, sl, tp));
+            }
+            if let Some((ticket, price, sl, tp)) = chart_out.modify_order {
+                acts.mod_orders.push((ticket, price, sl, tp));
+            }
+            if let Some(ch) = chart_out.hovered_crosshair {
+                acts.frame_crosshair = Some(ch);
+            }
+            if let Some((price, condition)) = chart_out.add_alert {
+                acts.add_alerts.push((pane.symbol.clone(), condition, price));
+            }
+            if let Some((id, value)) = chart_out.move_alert {
+                acts.move_alerts.push((id, value));
+            }
+            if let Some(id) = chart_out.toggle_alert {
+                acts.toggle_alerts.push(id);
+            }
+            if let Some(id) = chart_out.delete_alert {
+                acts.delete_alerts.push(id);
+            }
+            if chart_out.open_settings {
+                acts.open_settings_pane = Some(pane_idx);
+            }
+            if chart_out.open_order_ticket {
+                acts.open_order_pane = Some(pane_idx);
+            }
+            if chart_out.refresh_chart {
+                acts.refresh_pane = Some(pane_idx);
+            }
+            if chart_out.need_more {
+                acts.need_more_panes.push(pane_idx);
+            }
+        },
+    );
+}
+
+fn target_popup_rect(base_rect: egui::Rect, total_rect: egui::Rect) -> egui::Rect {
+    let bounds = if total_rect.width() > 16.0 && total_rect.height() > 16.0 {
+        total_rect.shrink(4.0)
+    } else {
+        total_rect
+    };
+    let bw = bounds.width().max(40.0);
+    let bh = bounds.height().max(40.0);
+
+    let target_w = (base_rect.width() * 1.70)
+        .clamp((bw * 0.62).min(bw), (bw * 0.80).max(base_rect.width()))
+        .min(bw);
+    let target_h = (base_rect.height() * 1.55)
+        .clamp((bh * 0.72).min(bh), (bh * 0.86).max(base_rect.height()))
+        .min(bh);
+
+    let cx = base_rect.center().x;
+    let cy = base_rect.center().y;
+    let min_x = (cx - target_w * 0.5).clamp(bounds.min.x, (bounds.max.x - target_w).max(bounds.min.x));
+    let min_y = (cy - target_h * 0.5).clamp(bounds.min.y, (bounds.max.y - target_h).max(bounds.min.y));
+
+    egui::Rect::from_min_size(
+        egui::Pos2::new(min_x, min_y),
+        egui::Vec2::new(target_w, target_h),
+    )
+}
+
+fn damp_rect_toward(cur: &mut egui::Rect, target: egui::Rect, alpha: f32) -> bool {
+    let edges = [
+        (&mut cur.min.x, target.min.x),
+        (&mut cur.min.y, target.min.y),
+        (&mut cur.max.x, target.max.x),
+        (&mut cur.max.y, target.max.y),
+    ];
+    let mut animating = false;
+    for (c, t) in edges {
+        let diff = t - *c;
+        if diff.abs() <= 0.75 {
+            *c = t;
+        } else {
+            *c += diff * alpha;
+            animating = true;
+        }
+    }
+    animating
+}
+
+fn step_hover_popup(
+    popup_pane: &mut Option<usize>,
+    popup_rect: &mut Option<egui::Rect>,
+    base_rects: &[egui::Rect],
+    total_rect: egui::Rect,
+    target_pane: Option<usize>,
+    dt: f32,
+) -> (Option<(usize, egui::Rect)>, bool) {
+    let speed = 22.0_f32;
+    let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
+
+    if let Some(target_idx) = target_pane.filter(|&i| i < base_rects.len()) {
+        let base_r = base_rects[target_idx];
+        let target_r = target_popup_rect(base_r, total_rect);
+        let mut cur_r = if *popup_pane == Some(target_idx) {
+            popup_rect.unwrap_or(base_r)
+        } else {
+            base_r
+        };
+        let animating = damp_rect_toward(&mut cur_r, target_r, alpha);
+        *popup_pane = Some(target_idx);
+        *popup_rect = Some(cur_r);
+        return (Some((target_idx, cur_r)), animating);
+    }
+
+    if let Some(prev_idx) = *popup_pane {
+        if prev_idx < base_rects.len() {
+            if let Some(mut cur_r) = *popup_rect {
+                let base_r = base_rects[prev_idx];
+                if damp_rect_toward(&mut cur_r, base_r, alpha) {
+                    *popup_rect = Some(cur_r);
+                    return (Some((prev_idx, cur_r)), true);
+                }
+            }
+        }
+    }
+
+    *popup_pane = None;
+    *popup_rect = None;
+    (None, false)
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    #[test]
+    fn pane_row_col_maps_asymmetrical_layouts() {
+        let rows = [1, 2]; // ThreeLeftTwo / ThreeTopTwo style
+        assert_eq!(pane_row_col(&rows, 0), Some((0, 0)));
+        assert_eq!(pane_row_col(&rows, 1), Some((1, 0)));
+        assert_eq!(pane_row_col(&rows, 2), Some((1, 1)));
+        assert_eq!(pane_row_col(&rows, 3), None);
+    }
+
+    #[test]
+    fn hover_weights_expand_active_pane_quickly_and_restore_when_unhovered() {
+        let base_rows = vec![0.5, 0.5];
+        let base_cols = vec![vec![0.5, 0.5], vec![0.5, 0.5]];
+        let row_counts = [2, 2];
+
+        let mut cur_rows = base_rows.clone();
+        let mut cur_cols = base_cols.clone();
+
+        // Step a few 16ms frames hovering pane 2 (row 1, col 0)
+        let mut still_moving = false;
+        for _ in 0..8 {
+            still_moving = step_hover_weights(
+                &mut cur_rows,
+                &mut cur_cols,
+                &base_rows,
+                &base_cols,
+                &row_counts,
+                Some(2),
+                true,
+                0.016,
+            );
+        }
+        assert!(still_moving || cur_rows[1] > 0.6);
+        assert!(cur_rows[1] > cur_rows[0] * 1.6);
+        assert!(cur_cols[1][0] > cur_cols[1][1] * 1.5);
+        // Unhovered row keeps balanced column proportions
+        assert!((cur_cols[0][0] - cur_cols[0][1]).abs() < 1e-4);
+
+        // Settle completely inside ~250ms
+        for _ in 0..15 {
+            still_moving = step_hover_weights(
+                &mut cur_rows,
+                &mut cur_cols,
+                &base_rows,
+                &base_cols,
+                &row_counts,
+                Some(2),
+                true,
+                0.016,
+            );
+        }
+        assert!(!still_moving);
+
+        // Moving mouse off charts smoothly restores base equal weights
+        for _ in 0..25 {
+            still_moving = step_hover_weights(
+                &mut cur_rows,
+                &mut cur_cols,
+                &base_rows,
+                &base_cols,
+                &row_counts,
+                None,
+                true,
+                0.016,
+            );
+        }
+        assert!(!still_moving);
+        assert!((cur_rows[0] - 0.5).abs() < 1e-4);
+        assert!((cur_rows[1] - 0.5).abs() < 1e-4);
+        assert!((cur_cols[1][0] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn popup_hover_mode_grows_card_without_modifying_grid_and_clamps_in_bounds() {
+        let total = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1200.0, 600.0));
+        let base_rects = vec![
+            egui::Rect::from_min_max(egui::Pos2::new(0.0, 0.0), egui::Pos2::new(296.0, 297.0)),
+            egui::Rect::from_min_max(egui::Pos2::new(301.0, 0.0), egui::Pos2::new(597.0, 297.0)),
+        ];
+
+        let mut popup_pane = None;
+        let mut popup_rect = None;
+
+        for _ in 0..8 {
+            let (active, _) = step_hover_popup(
+                &mut popup_pane,
+                &mut popup_rect,
+                &base_rects,
+                total,
+                Some(0),
+                0.016,
+            );
+            let (idx, r) = active.expect("popup pane should be active");
+            assert_eq!(idx, 0);
+            assert!(r.width() > base_rects[0].width());
+            assert!(r.height() > base_rects[0].height());
+            assert!(r.min.x >= total.min.x && r.max.x <= total.max.x);
+            assert!(r.min.y >= total.min.y && r.max.y <= total.max.y);
+        }
+
+        for _ in 0..20 {
+            step_hover_popup(&mut popup_pane, &mut popup_rect, &base_rects, total, Some(0), 0.016);
+        }
+        let settled = popup_rect.expect("settled popup rect");
+        assert!(settled.min.x >= total.min.x + 3.9 && settled.max.x <= total.max.x - 3.9);
+        assert!(settled.min.y >= total.min.y + 3.9 && settled.max.y <= total.max.y - 3.9);
+
+        // Moving cursor off returns smoothly back to grid slot and clears overlay
+        for _ in 0..25 {
+            step_hover_popup(&mut popup_pane, &mut popup_rect, &base_rects, total, None, 0.016);
+        }
+        assert!(popup_pane.is_none());
+        assert!(popup_rect.is_none());
+    }
+}
