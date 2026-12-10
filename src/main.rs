@@ -41,7 +41,11 @@ fn main() -> eframe::Result<()> {
         .with_title("Advanced Meta UI")
         .with_inner_size([win_w, win_h])
         .with_min_inner_size([1024.0, 680.0])
-        .with_icon(app_icon);
+        .with_icon(app_icon)
+        // No native OS titlebar -- the app draws its own (icon + File/View/Insert/...
+        // menu + drag region + minimize/maximize/close) as part of the top menu bar.
+        .with_decorations(false)
+        .with_resizable(true);
     if !cfg.window_maximized {
         if let (Some(x), Some(y)) = (cfg.window_x, cfg.window_y) {
             if x.is_finite()

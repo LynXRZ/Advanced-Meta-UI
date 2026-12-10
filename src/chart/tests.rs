@@ -4,6 +4,7 @@ use crate::protocol::{BarItem, OrderItem, PositionItem, Timeframe};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
 use super::geometry::{alert_condition_for_price, bar_time_signed, bar_x_signed, should_show_synced_horizontal, sync_chart_dataset_state};
+use super::draw::micro_line_width_for_spacing;
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line, find_hovered_trade_line};
 use super::trade_lines::{candle_overlap_opacity, format_order_line_label, format_position_line_label, format_stop_line_label, resolve_right_label_rect, TradeLineSpec};
 use super::{compute_split_sizes, drag_split_pair, normalize_split_weights, ChartLayout, ChartState, SharedCrosshair, TradeDragKind, TradeDragState};
@@ -178,6 +179,18 @@ fn chart_layout_counts_cover_one_through_eight() {
     for count in 1..=8 {
         assert_eq!(ChartLayout::for_count(count).pane_count(), count);
     }
+}
+
+#[test]
+fn micro_line_width_tiers_up_as_spacing_grows_then_hands_off_to_normal_rendering() {
+    assert_eq!(micro_line_width_for_spacing(2.5), Some(1.0));
+    assert_eq!(micro_line_width_for_spacing(3.99), Some(1.0));
+    assert_eq!(micro_line_width_for_spacing(4.0), Some(3.0));
+    assert_eq!(micro_line_width_for_spacing(6.99), Some(3.0));
+    assert_eq!(micro_line_width_for_spacing(7.0), Some(5.0));
+    assert_eq!(micro_line_width_for_spacing(10.99), Some(5.0));
+    assert_eq!(micro_line_width_for_spacing(11.0), None);
+    assert_eq!(micro_line_width_for_spacing(42.0), None);
 }
 
 #[test]

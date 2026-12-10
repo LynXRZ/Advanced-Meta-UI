@@ -20,7 +20,15 @@ use super::trade_lines::{
     candle_overlap_opacity, format_order_line_label, format_position_line_label,
     format_stop_line_label, resolve_right_label_rect, TradeLineSpec,
 };
-use super::{ChartOutput, ChartParams, ChartState, DragMode, SharedCrosshair, TradeDragKind, TradeDragState};
+use super::{
+    ChartOutput, ChartParams, ChartState, ChartStyle, DragMode, SharedCrosshair, TradeDragKind,
+    TradeDragState,
+};
+
+/// Small inward inset applied only to the crosshair/hover-activation check so it
+/// doesn't snap on right at a pane's border when moving the mouse across a multi-chart
+/// grid. Trade-line/alarm-line/drawing hit-testing stay precise and are unaffected.
+const HOVER_DEAD_ZONE_PX: f32 = 4.0;
 
 /// Renders the interactive candlestick chart and returns pagination & SL/TP modification events.
 pub fn render_chart(
@@ -84,12 +92,19 @@ pub fn render_chart(
         .x;
     let axis_right_w = (price_text_w.max(cd_text_w) + 10.0).clamp(58.0, 86.0);
     let axis_bottom_h = 24.0;
+    // Reserve a dedicated strip at the top for the OHLCV/spread HUD so it never
+    // overlaps candles (previously it floated as a badge inside the plot area).
+    let hud_strip_h = draw::HUD_STRIP_HEIGHT.min((full_rect.height() - 80.0).max(0.0));
     let plot_rect = Rect::from_min_max(
-        full_rect.min,
+        Pos2::new(full_rect.min.x, full_rect.min.y + hud_strip_h),
         Pos2::new(
             (full_rect.max.x - axis_right_w).max(full_rect.min.x + 80.0),
-            (full_rect.max.y - axis_bottom_h).max(full_rect.min.y + 80.0),
+            (full_rect.max.y - axis_bottom_h).max(full_rect.min.y + hud_strip_h + 80.0),
         ),
+    );
+    let hud_strip_rect = Rect::from_min_max(
+        full_rect.min,
+        Pos2::new(plot_rect.max.x, plot_rect.min.y),
     );
     let price_axis_rect = Rect::from_min_max(
         Pos2::new(plot_rect.max.x, plot_rect.min.y),
@@ -970,19 +985,38 @@ pub fn render_chart(
         );
     }
 
-    let candle_shapes = draw::draw_price_series(
-        &plot_painter,
-        params.bars,
-        start_idx,
-        end_idx,
-        bar_x,
-        price_to_y,
-        params.chart_style,
-        up_color,
-        down_color,
-        pal.line_series,
-        body_w,
-    );
+    let micro_line_w = if params.chart_style == ChartStyle::Candlesticks {
+        draw::micro_line_width_for_spacing(state.bar_spacing)
+    } else {
+        None
+    };
+    let candle_shapes = if let Some(line_w) = micro_line_w {
+        draw::draw_price_series_micro(
+            &plot_painter,
+            params.bars,
+            start_idx,
+            end_idx,
+            bar_x,
+            price_to_y,
+            up_color,
+            down_color,
+            line_w,
+        )
+    } else {
+        draw::draw_price_series(
+            &plot_painter,
+            params.bars,
+            start_idx,
+            end_idx,
+            bar_x,
+            price_to_y,
+            params.chart_style,
+            up_color,
+            down_color,
+            pal.line_series,
+            body_w,
+        )
+    };
 
     draw::draw_ema_overlays(
         &plot_painter,
@@ -1286,7 +1320,7 @@ pub fn render_chart(
     let mut own_plot_hover = false;
     if state.drag_mode != DragMode::TradeLine && state.drag_mode != DragMode::AlarmLine {
         if let Some(pos) = hover_pos {
-            let in_plot = plot_rect.contains(pos);
+            let in_plot = plot_rect.shrink(HOVER_DEAD_ZONE_PX).contains(pos);
             let in_price_axis = state.drag_mode == DragMode::None && price_axis_rect.contains(pos);
             if in_plot || in_price_axis {
                 let ch_stroke = Stroke::new(1.0, pal.crosshair_stroke);
@@ -1443,7 +1477,7 @@ pub fn render_chart(
 
     draw::draw_hud(
         &painter,
-        plot_rect,
+        hud_strip_rect,
         params.symbol,
         params.timeframe,
         params.latest_tick,
