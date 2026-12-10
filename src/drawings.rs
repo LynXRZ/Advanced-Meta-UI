@@ -73,7 +73,7 @@ pub struct ChartPoint {
     pub price: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DrawingGeometry {
     TrendLine { p1: ChartPoint, p2: ChartPoint },
     Ray { p1: ChartPoint, p2: ChartPoint },
@@ -85,7 +85,7 @@ pub enum DrawingGeometry {
     Brush { points: Vec<ChartPoint> },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChartDrawing {
     pub id: u64,
     pub color: Color32,
@@ -168,6 +168,15 @@ impl DrawingManager {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// Bumps this manager's id counter so it never reissues an id already used by a
+    /// drawing it didn't itself allocate (e.g. one mirrored in from another pane
+    /// showing the same symbol).
+    pub fn observe_external_id(&mut self, id: u64) {
+        if id >= self.next_id {
+            self.next_id = id + 1;
+        }
     }
 
     pub fn select_tool(&mut self, tool: DrawingTool) {

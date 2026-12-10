@@ -217,6 +217,11 @@ struct CopyTraderApp {
     hidden_to_tray: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
     menu_on_left_click: bool,
+    /// On some Windows/winit combinations, `ViewportBuilder::with_visible(false)` at
+    /// creation isn't enough on its own and the window still flashes visible for the
+    /// first frame or two. Re-send `Visible(false)` for the first several frames after
+    /// a `--start-minimized` launch as a belt-and-braces fix.
+    startup_hide_frames: u8,
 }
 
 fn install_windows_fonts(ctx: &egui::Context) {
@@ -401,6 +406,7 @@ impl CopyTraderApp {
             hidden_to_tray,
             hwnd,
             menu_on_left_click: true,
+            startup_hide_frames: if start_minimized { 15 } else { 0 },
         };
         // Auto-launched (e.g. by Advanced Meta UI) -> start copying immediately instead
         // of waiting for the user to open the hidden window and click Start Copier.
@@ -642,6 +648,15 @@ impl Drop for CopyTraderApp {
 
 impl eframe::App for CopyTraderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Belt-and-braces: keep forcing the window hidden for the first several frames
+        // after a --start-minimized launch, in case with_visible(false) at creation
+        // didn't fully suppress the initial show on this platform.
+        if self.startup_hide_frames > 0 {
+            self.startup_hide_frames -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+
         // Minimize to system tray when pressing the window 'X' button
         if ctx.input(|i| i.viewport().close_requested())
             && !self.allow_exit.load(Ordering::SeqCst)
