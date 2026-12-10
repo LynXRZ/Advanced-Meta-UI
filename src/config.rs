@@ -18,6 +18,85 @@ pub enum RightDrawerTab {
     Watchlist,
     Alarms,
     Accounts,
+    Guardian,
+}
+
+/// Overall Guardian behavior when a limit is breached: Warning just flags it,
+/// Block refuses to submit new orders (see `AdvancedMetaApp::guardian_block_reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GuardianMode {
+    #[default]
+    Warning,
+    Block,
+}
+
+/// A fresh, small enum deliberately kept separate from `drawings::RiskMode` so
+/// Guardian (account-protection) doesn't couple to the chart-drawing module.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum GuardianLimitMode {
+    Percent(f64),
+    Dollar(f64),
+}
+
+impl GuardianLimitMode {
+    pub fn is_percent(self) -> bool {
+        matches!(self, GuardianLimitMode::Percent(_))
+    }
+
+    pub fn value(self) -> f64 {
+        match self {
+            GuardianLimitMode::Percent(v) | GuardianLimitMode::Dollar(v) => v,
+        }
+    }
+
+    pub fn with_value(self, v: f64) -> Self {
+        match self {
+            GuardianLimitMode::Percent(_) => GuardianLimitMode::Percent(v),
+            GuardianLimitMode::Dollar(_) => GuardianLimitMode::Dollar(v),
+        }
+    }
+}
+
+impl Default for GuardianLimitMode {
+    fn default() -> Self {
+        GuardianLimitMode::Percent(5.0)
+    }
+}
+
+/// Persisted Guardian settings: a daily realized-loss limit, a daily floating-
+/// drawdown limit, and a post-win cooldown timer -- each independently enabled,
+/// in either Warning or Block mode. Everything is off by default, so the feature
+/// stays inert until the user opts in.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GuardianConfig {
+    pub enabled: bool,
+    pub mode: GuardianMode,
+    pub daily_loss_enabled: bool,
+    pub daily_loss_mode: GuardianLimitMode,
+    pub daily_loss_value: f64,
+    pub daily_drawdown_enabled: bool,
+    pub daily_drawdown_mode: GuardianLimitMode,
+    pub daily_drawdown_value: f64,
+    pub cooldown_enabled: bool,
+    pub cooldown_minutes: u32,
+}
+
+impl Default for GuardianConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: GuardianMode::Warning,
+            daily_loss_enabled: false,
+            daily_loss_mode: GuardianLimitMode::Percent(5.0),
+            daily_loss_value: 5.0,
+            daily_drawdown_enabled: false,
+            daily_drawdown_mode: GuardianLimitMode::Percent(5.0),
+            daily_drawdown_value: 5.0,
+            cooldown_enabled: false,
+            cooldown_minutes: 15,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -167,6 +246,9 @@ pub struct WorkspaceConfig {
     /// Whether the detached Copy Trader plugin process should be running; when true,
     /// it's relaunched minimized-to-tray every time Advanced Meta UI starts.
     pub copy_trader_activated: bool,
+
+    /// Guardian account loss-protection settings (daily loss/drawdown limits, cooldown).
+    pub guardian_config: GuardianConfig,
 }
 
 impl Default for WorkspaceConfig {
@@ -216,6 +298,7 @@ impl Default for WorkspaceConfig {
             window_y: None,
             window_maximized: false,
             copy_trader_activated: false,
+            guardian_config: GuardianConfig::default(),
         }
     }
 }
@@ -300,6 +383,18 @@ impl WorkspaceConfig {
             self.toolbox_height = 240.0;
         }
         self.toolbox_height = self.toolbox_height.clamp(90.0, 900.0);
+
+        if !self.guardian_config.daily_loss_value.is_finite()
+            || self.guardian_config.daily_loss_value < 0.0
+        {
+            self.guardian_config.daily_loss_value = 5.0;
+        }
+        if !self.guardian_config.daily_drawdown_value.is_finite()
+            || self.guardian_config.daily_drawdown_value < 0.0
+        {
+            self.guardian_config.daily_drawdown_value = 5.0;
+        }
+        self.guardian_config.cooldown_minutes = self.guardian_config.cooldown_minutes.clamp(1, 1440);
     }
 
     pub fn load_from_path(path: &Path) -> Self {
@@ -448,6 +543,18 @@ mod tests {
             window_y: Some(25.0),
             window_maximized: false,
             copy_trader_activated: true,
+            guardian_config: GuardianConfig {
+                enabled: true,
+                mode: GuardianMode::Block,
+                daily_loss_enabled: true,
+                daily_loss_mode: GuardianLimitMode::Dollar(250.0),
+                daily_loss_value: 250.0,
+                daily_drawdown_enabled: true,
+                daily_drawdown_mode: GuardianLimitMode::Percent(8.0),
+                daily_drawdown_value: 8.0,
+                cooldown_enabled: true,
+                cooldown_minutes: 20,
+            },
         };
 
         let tmp_dir = std::env::temp_dir().join("advanced_meta_ui_cfg_test");
@@ -505,6 +612,21 @@ mod tests {
         assert!(loaded.hide_sensitive_info);
         assert_eq!(loaded.history_days, 90);
         assert!(loaded.copy_trader_activated);
+        assert!(loaded.guardian_config.enabled);
+        assert_eq!(loaded.guardian_config.mode, GuardianMode::Block);
+        assert!(loaded.guardian_config.daily_loss_enabled);
+        assert_eq!(
+            loaded.guardian_config.daily_loss_mode,
+            GuardianLimitMode::Dollar(250.0)
+        );
+        assert!((loaded.guardian_config.daily_loss_value - 250.0).abs() < 1e-4);
+        assert!(loaded.guardian_config.daily_drawdown_enabled);
+        assert_eq!(
+            loaded.guardian_config.daily_drawdown_mode,
+            GuardianLimitMode::Percent(8.0)
+        );
+        assert!(loaded.guardian_config.cooldown_enabled);
+        assert_eq!(loaded.guardian_config.cooldown_minutes, 20);
     }
 
     #[test]

@@ -2,6 +2,7 @@ mod accounts;
 mod chart_grid;
 mod copy_trader;
 mod events;
+mod guardian;
 mod menu_commands;
 mod order_ticket;
 mod pane;
@@ -17,7 +18,7 @@ use chrono::{Local, Utc};
 use eframe::egui;
 
 use crate::chart::{ChartLayout, ChartStyle, SharedCrosshair};
-use crate::config::{ChartHoverStyle, OrderKind, PaneConfig, RightDrawerTab, WorkspaceConfig};
+use crate::config::{ChartHoverStyle, GuardianConfig, OrderKind, PaneConfig, RightDrawerTab, WorkspaceConfig};
 use crate::multi_account::{AccountSlotState, BroadcastLotMode, MultiAccountBridge};
 use crate::protocol::{
     AccountPayload, ActiveBridge, BridgeMode, CalendarItem, CodebaseItem, DriverCommand,
@@ -28,6 +29,7 @@ use crate::theme::{apply_native_window_theme, apply_theme, AppTheme};
 use crate::toolbox::{LogEntry, MailboxMessage, PriceAlert, ToolboxUiState};
 use crate::worker::{discover_mt5_terminals, Mt5TerminalInfo, WorkerBridge};
 
+use guardian::GuardianRuntimeState;
 use pane::ChartPane;
 use side_panels::{load_alerts, load_watchlist};
 
@@ -168,6 +170,9 @@ pub struct AdvancedMetaApp {
     copy_trader_activated: bool,
     copy_trader_status: Option<copy_trader::CopyTraderStatusView>,
     last_copy_trader_poll_at: Instant,
+
+    guardian_config: GuardianConfig,
+    guardian_state: GuardianRuntimeState,
 
     /// Lazily-created egui texture for the custom titlebar's app icon (there's no
     /// native OS titlebar anymore, so the icon is drawn as part of the menu bar).
@@ -323,6 +328,8 @@ impl AdvancedMetaApp {
             copy_trader_activated: cfg.copy_trader_activated,
             copy_trader_status: None,
             last_copy_trader_poll_at: Instant::now() - Duration::from_secs(5),
+            guardian_config: cfg.guardian_config,
+            guardian_state: GuardianRuntimeState::default(),
             titlebar_icon: None,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
@@ -429,6 +436,7 @@ impl eframe::App for AdvancedMetaApp {
         self.drain_multi_events();
         self.sync_multi_config_if_changed();
         self.poll_copy_trader_status();
+        self.poll_guardian();
         self.handle_shortcuts(&ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
 
