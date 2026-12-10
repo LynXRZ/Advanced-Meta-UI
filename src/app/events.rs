@@ -163,10 +163,14 @@ impl AdvancedMetaApp {
                 DriverEvent::Positions { items } => self.positions = items,
                 DriverEvent::Orders { items } => self.orders = items,
                 DriverEvent::Exposure { items } => self.exposure = items,
-                DriverEvent::History { deals, orders, .. } => {
-                    self.history_deals = deals;
-                    self.history_orders = orders;
-                    self.history_loading = false;
+                DriverEvent::History { request_id, deals, orders } => {
+                    if request_id.starts_with("guardian-") {
+                        self.handle_guardian_history(deals);
+                    } else {
+                        self.history_deals = deals;
+                        self.history_orders = orders;
+                        self.history_loading = false;
+                    }
                 }
                 DriverEvent::News { items, error, .. } => {
                     self.news = items;

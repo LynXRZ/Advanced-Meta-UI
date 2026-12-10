@@ -8,6 +8,10 @@ use super::AdvancedMetaApp;
 
 impl AdvancedMetaApp {
     pub(super) fn submit_order(&mut self, side: &str) {
+        if let Some(reason) = self.guardian_block_reason() {
+            self.push_log("Guardian", reason, false, true);
+            return;
+        }
         let vol = self.order_volume.trim().parse::<f64>().unwrap_or(0.01).max(0.01);
         let price = if self.order_kind == OrderKind::Market {
             0.0

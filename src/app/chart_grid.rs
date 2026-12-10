@@ -686,19 +686,25 @@ impl AdvancedMetaApp {
         for id in delete_alerts {
             self.handle_toolbox_action(crate::toolbox::ToolboxAction::DeleteAlert(id));
         }
-        for planned in place_setup_orders {
-            let req_id = self.next_req_id("setup");
-            self.worker.send(&crate::protocol::DriverCommand::PlaceOrder {
-                request_id: req_id,
-                symbol: planned.symbol,
-                side: planned.side.to_string(),
-                order_kind: planned.order_kind.to_string(),
-                volume: planned.volume,
-                price: planned.price,
-                sl: planned.sl,
-                tp: planned.tp,
-                comment: "Setup Tool".into(),
-            });
+        if !place_setup_orders.is_empty() {
+            if let Some(reason) = self.guardian_block_reason() {
+                self.push_log("Guardian", reason, false, true);
+            } else {
+                for planned in place_setup_orders {
+                    let req_id = self.next_req_id("setup");
+                    self.worker.send(&crate::protocol::DriverCommand::PlaceOrder {
+                        request_id: req_id,
+                        symbol: planned.symbol,
+                        side: planned.side.to_string(),
+                        order_kind: planned.order_kind.to_string(),
+                        volume: planned.volume,
+                        price: planned.price,
+                        sl: planned.sl,
+                        tp: planned.tp,
+                        comment: "Setup Tool".into(),
+                    });
+                }
+            }
         }
         for idx in need_more_panes {
             if let Some(pane) = self.panes.get_mut(idx) {

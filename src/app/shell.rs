@@ -161,6 +161,22 @@ impl AdvancedMetaApp {
                             RightDrawerTab::Accounts
                         };
                     }
+
+                    ui.add_space(4.0);
+
+                    let guardian_active = self.right_drawer == RightDrawerTab::Guardian;
+                    let has_guardian_breach =
+                        self.guardian_config.enabled && !self.guardian_state.breaches.is_empty();
+                    if draw_right_rail_button(ui, guardian_active, has_guardian_breach, pal, paint_guardian_icon)
+                        .on_hover_text("Guardian (Account Loss Protection)")
+                        .clicked()
+                    {
+                        self.right_drawer = if guardian_active {
+                            RightDrawerTab::None
+                        } else {
+                            RightDrawerTab::Guardian
+                        };
+                    }
                 });
             });
 
@@ -197,6 +213,7 @@ impl AdvancedMetaApp {
                             RightDrawerTab::Watchlist => "WATCHLIST",
                             RightDrawerTab::Alarms => "ALARMS",
                             RightDrawerTab::Accounts => "MULTI-ACCOUNTS",
+                            RightDrawerTab::Guardian => "GUARDIAN",
                             RightDrawerTab::None => "",
                         };
                         ui.strong(title);
@@ -214,6 +231,7 @@ impl AdvancedMetaApp {
                             alarm_actions = self.render_right_alarms(ui, all_symbols);
                         }
                         RightDrawerTab::Accounts => self.render_right_accounts(ui),
+                        RightDrawerTab::Guardian => self.render_right_guardian(ui),
                         RightDrawerTab::None => {}
                     }
                 });
@@ -649,4 +667,33 @@ fn paint_accounts_icon(painter: &egui::Painter, r: egui::Rect, col: Color32) {
     painter.circle_filled(top, 2.2, col);
     painter.circle_filled(bot_l, 2.2, col);
     painter.circle_filled(bot_r, 2.2, col);
+}
+
+fn paint_guardian_icon(painter: &egui::Painter, r: egui::Rect, col: Color32) {
+    let stroke = Stroke::new(1.4, col);
+    let cx = r.center().x;
+    let top_y = r.min.y + 1.0;
+    let mid_y = r.min.y + r.height() * 0.55;
+    let bot_y = r.max.y - 1.0;
+    let half_w = r.width() * 0.46;
+    // Simple shield outline: shoulders at top, tapering to a point at the bottom.
+    let pts = [
+        egui::Pos2::new(cx - half_w, top_y + 1.0),
+        egui::Pos2::new(cx, top_y),
+        egui::Pos2::new(cx + half_w, top_y + 1.0),
+        egui::Pos2::new(cx + half_w, mid_y),
+        egui::Pos2::new(cx, bot_y),
+        egui::Pos2::new(cx - half_w, mid_y),
+    ];
+    for i in 0..pts.len() {
+        painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+    }
+    // Checkmark in the middle.
+    let check = [
+        egui::Pos2::new(cx - half_w * 0.45, mid_y - 0.5),
+        egui::Pos2::new(cx - half_w * 0.05, mid_y + 2.0),
+        egui::Pos2::new(cx + half_w * 0.5, mid_y - 2.0),
+    ];
+    painter.line_segment([check[0], check[1]], stroke);
+    painter.line_segment([check[1], check[2]], stroke);
 }
