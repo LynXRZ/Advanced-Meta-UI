@@ -248,9 +248,65 @@ impl AdvancedMetaApp {
         }
     }
 
+    /// Saves the current pane set (tickers/timeframes/view) under `self.chart_layout`
+    /// so switching away from it and back later restores it instead of resetting.
+    fn cache_current_layout_panes(&mut self) {
+        let cfgs: Vec<PaneConfig> = self.panes.iter().map(ChartPane::to_config).collect();
+        if let Some(entry) = self
+            .layout_pane_cache
+            .iter_mut()
+            .find(|(l, _)| *l == self.chart_layout)
+        {
+            entry.1 = cfgs;
+        } else {
+            self.layout_pane_cache.push((self.chart_layout, cfgs));
+            if self.layout_pane_cache.len() > 9 {
+                self.layout_pane_cache.remove(0);
+            }
+        }
+    }
+
+    fn take_cached_layout_panes(&self, layout: ChartLayout) -> Option<Vec<PaneConfig>> {
+        self.layout_pane_cache
+            .iter()
+            .find(|(l, _)| *l == layout)
+            .map(|(_, panes)| panes.clone())
+    }
+
     pub(super) fn set_chart_layout(&mut self, layout: ChartLayout) {
+        if layout == self.chart_layout {
+            return;
+        }
+        self.cache_current_layout_panes();
         self.chart_layout = layout;
         let target = layout.pane_count().clamp(1, 8);
+
+        if let Some(saved) = self
+            .take_cached_layout_panes(layout)
+            .filter(|p| p.len() == target)
+        {
+            let panes: Vec<ChartPane> = saved
+                .iter()
+                .map(|p| {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    ChartPane::from_config(id, p)
+                })
+                .collect();
+            self.panes = panes;
+            if self.active_pane >= self.panes.len() {
+                self.active_pane = self.panes.len().saturating_sub(1);
+            }
+            self.sync_subscriptions();
+            for idx in 0..self.panes.len() {
+                self.request_pane_bars(idx, 0);
+            }
+            self.hover_popup_pane = None;
+            self.hover_popup_rect = None;
+            self.ensure_chart_grid_weights();
+            return;
+        }
+
         if self.panes.len() < target {
             let mut candidates: Vec<String> = self.watchlist.clone();
             if let Some(h) = &self.hello {

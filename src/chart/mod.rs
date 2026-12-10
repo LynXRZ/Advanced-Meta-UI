@@ -272,6 +272,7 @@ pub struct ChartState {
     pub context_menu_alarm: Option<AlarmDragState>,
     pub drawings: DrawingManager,
     pub last_dataset_key: String,
+    pub last_dataset_symbol: String,
     pub prev_bar_count: usize,
 }
 
@@ -295,6 +296,7 @@ impl Default for ChartState {
             context_menu_alarm: None,
             drawings: DrawingManager::default(),
             last_dataset_key: String::new(),
+            last_dataset_symbol: String::new(),
             prev_bar_count: 0,
         }
     }

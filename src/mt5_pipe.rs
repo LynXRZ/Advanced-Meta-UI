@@ -566,7 +566,10 @@ pub fn decode_position(buf: &[u8]) -> Result<PipePosition, String> {
         sl: read_f64_le(buf, 0x50),
         tp: read_f64_le(buf, 0x58),
         current_price: read_f64_le(buf, 0x60),
-        swap: read_f64_le(buf, 0x68),
+        // NOTE: there is an 8-byte reserved/internal field at 0x68 between
+        // current_price and swap in MT5's internal position struct (confirmed live:
+        // reading 0x68 for swap always returned 0.00). swap is actually at 0x70.
+        swap: read_f64_le(buf, 0x70),
         profit: read_f64_le(buf, 0x78),
         symbol: decode_utf16_fixed(&buf[0x80..0xc0]),
         comment: decode_utf16_fixed(&buf[0xc0..0x100]),
@@ -2309,7 +2312,8 @@ mod tests {
         pbuf[0x00..0x08].copy_from_slice(&642944757u64.to_le_bytes());
         pbuf[0x48..0x50].copy_from_slice(&1.08453f64.to_le_bytes());
         pbuf[0x60..0x68].copy_from_slice(&1.08596f64.to_le_bytes());
-        pbuf[0x68..0x70].copy_from_slice(&(-0.55f64).to_le_bytes());
+        // 0x68..0x70 is the reserved field between current_price and swap - left zeroed.
+        pbuf[0x70..0x78].copy_from_slice(&(-0.55f64).to_le_bytes());
         pbuf[0x78..0x80].copy_from_slice(&(-14.30f64).to_le_bytes());
         write_utf16_fixed(&mut pbuf[0x80..0xc0], "EURUSD");
         let pos = decode_position(&pbuf).unwrap();

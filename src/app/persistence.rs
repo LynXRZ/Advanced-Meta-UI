@@ -13,6 +13,7 @@ impl AdvancedMetaApp {
             chart_col_weights: self.chart_col_weights.clone(),
             active_pane: self.active_pane.min(self.panes.len().saturating_sub(1)),
             panes: self.panes.iter().map(ChartPane::to_config).collect(),
+            layout_panes: self.layout_pane_cache.clone(),
             chart_style: self.chart_style,
             show_grid: self.show_grid,
             show_volume: self.show_volume,

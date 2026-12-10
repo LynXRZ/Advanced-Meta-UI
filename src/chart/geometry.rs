@@ -128,12 +128,19 @@ pub fn sync_chart_dataset_state(
 ) {
     let dataset_key = format!("{}:{}", symbol, timeframe.as_str());
     let is_switch = state.last_dataset_key != dataset_key;
+    // A symbol change needs a full reset (totally different price range), but a pure
+    // timeframe change on the same symbol should not force the price axis back into
+    // auto-scale mode if the user had set it manually.
+    let is_symbol_switch = state.last_dataset_symbol != symbol;
     let default_shift = if state.chart_shift { -4.0 } else { 0.0 };
     if is_switch && bar_count > 0 {
         state.last_dataset_key = dataset_key;
+        state.last_dataset_symbol = symbol.to_string();
         state.right_offset_bars = default_shift;
         state.bar_spacing = 9.0;
-        state.auto_price_scale = true;
+        if is_symbol_switch {
+            state.auto_price_scale = true;
+        }
         state.drag_mode = DragMode::None;
         state.trade_drag = None;
         state.alarm_drag = None;

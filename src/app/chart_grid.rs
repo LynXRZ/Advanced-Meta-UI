@@ -8,7 +8,7 @@ use crate::chart::{
     ChartStyle, SharedCrosshair,
 };
 use crate::config::ChartHoverStyle;
-use crate::drawings::{render_left_drawing_toolbar, LeftToolbarAction};
+use crate::drawings::{render_left_drawing_toolbar, DrawingTool, LeftToolbarAction};
 use crate::protocol::{OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
@@ -379,6 +379,12 @@ impl AdvancedMetaApp {
             pal,
         };
         let mut acts = PaneFrameActions::default();
+        // When a drawing tool finishes a shape (or is cancelled) on one pane, its own
+        // DrawingManager reverts to Cursor, but every other pane still has the tool
+        // armed from the last toolbar-driven propagation. Track that and re-propagate
+        // below so clicking on a different chart doesn't immediately start a new
+        // drawing with a tool the user already finished using.
+        let mut tool_sync: Option<DrawingTool> = None;
 
         for (pane_idx, &cell_rect) in base_rects.iter().enumerate() {
             if active_popup.is_some_and(|(pi, _)| pi == pane_idx) {
@@ -412,6 +418,7 @@ impl AdvancedMetaApp {
                 acts.clicked_pane = Some(pane_idx);
             }
 
+            let prev_tool = self.panes[pane_idx].chart_state.drawings.active_tool;
             render_chart_pane_cell(
                 ui,
                 cell_rect,
@@ -422,6 +429,9 @@ impl AdvancedMetaApp {
                 &mut self.panes[pane_idx],
                 &mut acts,
             );
+            if self.panes[pane_idx].chart_state.drawings.active_tool != prev_tool {
+                tool_sync = Some(self.panes[pane_idx].chart_state.drawings.active_tool);
+            }
             if panes_len > 1 {
                 let (bw, bcol) = if pane_idx == active_idx {
                     (1.5, pal.accent)
@@ -441,6 +451,7 @@ impl AdvancedMetaApp {
             self.panes[pop_idx].last_rect = Some(pop_rect);
             let is_active = pop_idx == active_idx;
             let theme = self.theme;
+            let prev_pop_tool = self.panes[pop_idx].chart_state.drawings.active_tool;
             let panes_ref = &mut self.panes[pop_idx];
             egui::Area::new(popup_area_id)
                 .order(egui::Order::Middle)
@@ -484,6 +495,15 @@ impl AdvancedMetaApp {
                     );
                     ui.expand_to_include_rect(pop_rect);
                 });
+            if self.panes[pop_idx].chart_state.drawings.active_tool != prev_pop_tool {
+                tool_sync = Some(self.panes[pop_idx].chart_state.drawings.active_tool);
+            }
+        }
+
+        if let Some(tool) = tool_sync {
+            for pane in &mut self.panes {
+                pane.chart_state.drawings.select_tool(tool);
+            }
         }
 
         let clicked_pane = acts.clicked_pane;
