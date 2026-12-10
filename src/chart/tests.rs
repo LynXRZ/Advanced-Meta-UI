@@ -1,0 +1,399 @@
+use eframe::egui::{Pos2, Rect, Vec2};
+
+use crate::protocol::{BarItem, OrderItem, PositionItem, Timeframe};
+use crate::toolbox::{AlertCondition, PriceAlert};
+
+use super::geometry::{alert_condition_for_price, bar_time_signed, bar_x_signed, should_show_synced_horizontal, sync_chart_dataset_state};
+use super::hit_test::{commit_trade_drag, find_hovered_alarm_line, find_hovered_trade_line};
+use super::trade_lines::{candle_overlap_opacity, format_order_line_label, format_position_line_label, format_stop_line_label, resolve_right_label_rect, TradeLineSpec};
+use super::{compute_split_sizes, drag_split_pair, normalize_split_weights, ChartLayout, ChartState, SharedCrosshair, TradeDragKind, TradeDragState};
+
+fn sample_position(side: &str, open_price: f64, sl: f64, tp: f64) -> PositionItem {
+    PositionItem {
+        ticket: 42,
+        symbol: "EURUSD".into(),
+        side: side.into(),
+        volume: 0.1,
+        open_price,
+        current_price: open_price,
+        sl,
+        tp,
+        profit: 0.0,
+        swap: 0.0,
+        open_time: 1_700_000_000,
+        comment: String::new(),
+        tick_value: 1.0,
+        tick_size: 1e-5,
+    }
+}
+
+#[test]
+fn commit_trade_drag_maps_sl_tp_and_from_entry() {
+    let buy_from_entry_tp = TradeDragState {
+        ticket: 42,
+        is_order: false,
+        is_buy: true,
+        open_price: 1.10000,
+        orig_sl: 1.09500,
+        orig_tp: 0.0,
+        kind: TradeDragKind::FromEntry,
+        preview_price: 1.10504,
+    };
+    assert_eq!(commit_trade_drag(&buy_from_entry_tp, 5), Some((42, 1.09500, 1.10504)));
+
+    let buy_from_entry_sl = TradeDragState {
+        preview_price: 1.09800,
+        ..buy_from_entry_tp
+    };
+    assert_eq!(commit_trade_drag(&buy_from_entry_sl, 5), Some((42, 1.09800, 0.0)));
+
+    let sell_from_entry_tp = TradeDragState {
+        ticket: 99,
+        is_order: false,
+        is_buy: false,
+        open_price: 1.10000,
+        orig_sl: 1.10500,
+        orig_tp: 0.0,
+        kind: TradeDragKind::FromEntry,
+        preview_price: 1.09400,
+    };
+    assert_eq!(commit_trade_drag(&sell_from_entry_tp, 5), Some((99, 1.10500, 1.09400)));
+
+    let move_sl = TradeDragState {
+        kind: TradeDragKind::Sl,
+        orig_sl: 1.09500,
+        orig_tp: 1.10800,
+        preview_price: 1.09650,
+        ..buy_from_entry_tp
+    };
+    assert_eq!(commit_trade_drag(&move_sl, 5), Some((42, 1.09650, 1.10800)));
+
+    let unchanged = TradeDragState {
+        preview_price: 1.10000,
+        ..buy_from_entry_tp
+    };
+    assert_eq!(commit_trade_drag(&unchanged, 5), None);
+}
+
+#[test]
+fn hovered_trade_line_prefers_sl_tp_over_entry_and_detects_orders() {
+    let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 400.0));
+    let positions = vec![sample_position("BUY", 1.10000, 1.09990, 1.10500)];
+    let orders = vec![OrderItem {
+        ticket: 77,
+        symbol: "EURUSD".into(),
+        order_type: "BUY_LIMIT".into(),
+        volume: 0.2,
+        price: 1.09500,
+        sl: 1.09200,
+        tp: 1.10200,
+        time_setup: 1_700_000_000,
+        comment: String::new(),
+        tick_value: 1.0,
+        tick_size: 1e-5,
+    }];
+    let span = 0.02000;
+    let min_p = 1.09000;
+    let max_p = min_p + span;
+    let y_sl = plot_rect.max.y - (((1.09990 - min_p) / span) as f32) * plot_rect.height();
+
+    let hit = find_hovered_trade_line(
+        Pos2::new(200.0, y_sl),
+        plot_rect,
+        min_p,
+        max_p,
+        &positions,
+        &orders,
+        "EURUSD",
+    )
+    .expect("should hit trade line");
+    assert_eq!(hit.kind, TradeDragKind::Sl);
+    assert_eq!(hit.ticket, 42);
+    assert!(!hit.is_order);
+
+    let y_ord_sl = plot_rect.max.y - (((1.09200 - min_p) / span) as f32) * plot_rect.height();
+    let ord_hit = find_hovered_trade_line(
+        Pos2::new(200.0, y_ord_sl),
+        plot_rect,
+        min_p,
+        max_p,
+        &positions,
+        &orders,
+        "EURUSD",
+    )
+    .expect("should hit pending order SL line");
+    assert_eq!(ord_hit.kind, TradeDragKind::Sl);
+    assert_eq!(ord_hit.ticket, 77);
+    assert!(ord_hit.is_order);
+}
+
+#[test]
+fn future_grid_and_crosshair_time_extrapolate_beyond_last_bar() {
+    let bars = vec![
+        BarItem {
+            time: 1_700_000_000,
+            open: 1.10,
+            high: 1.11,
+            low: 1.09,
+            close: 1.105,
+            volume: 10,
+        },
+        BarItem {
+            time: 1_700_000_300,
+            open: 1.105,
+            high: 1.115,
+            low: 1.10,
+            close: 1.11,
+            volume: 12,
+        },
+    ];
+    assert_eq!(bar_time_signed(&bars, Timeframe::M5, 0), Some(1_700_000_000));
+    assert_eq!(bar_time_signed(&bars, Timeframe::M5, 1), Some(1_700_000_300));
+    // 5 bars into the future past index 1 (6 * 300 = +1800s from index 1 -> index 7 = 6 bars after 1)
+    assert_eq!(bar_time_signed(&bars, Timeframe::M5, 7), Some(1_700_000_300 + 6 * 300));
+    assert_eq!(bar_time_signed(&bars, Timeframe::M5, -1), Some(1_700_000_000 - 300));
+
+    let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 400.0));
+    let x1 = bar_x_signed(plot_rect, 11.0, 10.0, 1);
+    let x7 = bar_x_signed(plot_rect, 11.0, 10.0, 7);
+    assert!((x7 - x1 - 60.0).abs() < 1e-3);
+    assert!(x7 > x1 && x7 < plot_rect.max.x);
+}
+
+#[test]
+fn chart_layout_counts_cover_one_through_eight() {
+    for (layout, expected) in [
+        (ChartLayout::Single, 1usize),
+        (ChartLayout::TwoColumns, 2),
+        (ChartLayout::TwoRows, 2),
+        (ChartLayout::Three, 3),
+        (ChartLayout::FourGrid, 4),
+        (ChartLayout::Five, 5),
+        (ChartLayout::SixGrid, 6),
+        (ChartLayout::Seven, 7),
+        (ChartLayout::EightGrid, 8),
+    ] {
+        assert_eq!(layout.pane_count(), expected);
+    }
+    for count in 1..=8 {
+        assert_eq!(ChartLayout::for_count(count).pane_count(), count);
+    }
+}
+
+#[test]
+fn synced_crosshair_shows_horizontal_only_for_same_symbol() {
+    let ch = SharedCrosshair {
+        source_pane_id: 1,
+        symbol: "EURUSD".into(),
+        time: 1_700_000_300,
+        price: 1.10250,
+    };
+    assert!(should_show_synced_horizontal(&ch, "EURUSD"));
+    assert!(should_show_synced_horizontal(&ch, "eurusd"));
+    assert!(!should_show_synced_horizontal(&ch, "GBPUSD"));
+}
+
+#[test]
+fn chart_alarm_hit_test_and_condition_direction_work() {
+    assert_eq!(alert_condition_for_price(1.1050, Some(1.1000)), AlertCondition::BidGte);
+    assert_eq!(alert_condition_for_price(1.0950, Some(1.1000)), AlertCondition::BidLte);
+    assert_eq!(alert_condition_for_price(1.0950, None), AlertCondition::BidGte);
+
+    let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 400.0));
+    let alerts = vec![
+        PriceAlert {
+            id: 10,
+            symbol: "EURUSD".into(),
+            condition: AlertCondition::BidGte,
+            value: 1.10500,
+            note: String::new(),
+            enabled: true,
+            hits: 0,
+            last_triggered: String::new(),
+        },
+        PriceAlert {
+            id: 11,
+            symbol: "EURUSD".into(),
+            condition: AlertCondition::SpreadGte,
+            value: 1.10500,
+            note: String::new(),
+            enabled: true,
+            hits: 0,
+            last_triggered: String::new(),
+        },
+        PriceAlert {
+            id: 12,
+            symbol: "GBPUSD".into(),
+            condition: AlertCondition::BidLte,
+            value: 1.10500,
+            note: String::new(),
+            enabled: true,
+            hits: 0,
+            last_triggered: String::new(),
+        },
+    ];
+    let min_p = 1.09000;
+    let max_p = 1.11000;
+    let y = plot_rect.max.y - (((1.10500 - min_p) / (max_p - min_p)) as f32) * plot_rect.height();
+    let hit = find_hovered_alarm_line(
+        Pos2::new(300.0, y + 2.0),
+        plot_rect,
+        min_p,
+        max_p,
+        &alerts,
+        "EURUSD",
+    )
+    .expect("should hit EURUSD price alert");
+    assert_eq!(hit.alert_id, 10);
+    assert!((hit.orig_price - 1.10500).abs() < 1e-6);
+}
+
+#[test]
+fn grid_split_weights_normalize_and_drag_preserves_total() {
+    let mut weights = normalize_split_weights(&[], 3);
+    assert_eq!(weights.len(), 3);
+    assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+
+    let sizes = compute_split_sizes(910.0, 5.0, &weights);
+    assert_eq!(sizes.len(), 3);
+    assert!((sizes.iter().sum::<f32>() - 900.0).abs() < 1e-3);
+
+    drag_split_pair(&mut weights, 0, 910.0, 5.0, 0.0, 450.0, 100.0);
+    assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    let new_sizes = compute_split_sizes(910.0, 5.0, &weights);
+    assert!((new_sizes[0] - 447.5).abs() < 1.5);
+    assert!((new_sizes[2] - 300.0).abs() < 1.5);
+}
+
+#[test]
+fn privacy_mode_masks_chart_trade_line_labels() {
+    let pos = PositionItem {
+        ticket: 101,
+        symbol: "EURUSD".into(),
+        side: "BUY".into(),
+        volume: 0.75,
+        open_price: 1.1000,
+        current_price: 1.1050,
+        sl: 0.0,
+        tp: 0.0,
+        profit: 375.0,
+        swap: -2.0,
+        open_time: 1_700_000_000,
+        comment: String::new(),
+        tick_value: 1.0,
+        tick_size: 1e-5,
+    };
+    assert_eq!(format_position_line_label(&pos, false), "BUY 0.75 (+375.00)");
+    let masked_pos = format_position_line_label(&pos, true);
+    assert_eq!(masked_pos, "BUY •••• (••••)");
+    assert!(!masked_pos.contains("0.75"));
+    assert!(!masked_pos.contains("375"));
+
+    let ord = OrderItem {
+        ticket: 202,
+        symbol: "EURUSD".into(),
+        order_type: "BUY_LIMIT".into(),
+        volume: 1.50,
+        price: 1.0950,
+        sl: 0.0,
+        tp: 0.0,
+        time_setup: 1_700_000_000,
+        comment: String::new(),
+        tick_value: 1.0,
+        tick_size: 1e-5,
+    };
+    assert_eq!(format_order_line_label(&ord, false), "BUY_LIMIT 1.5 #202");
+    let masked_ord = format_order_line_label(&ord, true);
+    assert_eq!(masked_ord, "BUY_LIMIT •••• #202");
+    assert!(!masked_ord.contains("1.5"));
+
+    let spec = TradeLineSpec {
+        open_price: 1.08453,
+        is_buy: false,
+        volume: 0.10,
+        tick_value: 1.0,
+        tick_size: 1e-5,
+        live_price: Some(1.08596),
+        live_profit: Some(-14.30),
+    };
+    assert_eq!(
+        format_stop_line_label("SL", 1.08656, false, 5, spec, false),
+        "SL (-20.30)"
+    );
+    assert_eq!(
+        format_stop_line_label("TP", 1.07897, false, 5, spec, false),
+        "TP (+55.60)"
+    );
+    assert_eq!(
+        format_stop_line_label("SL", 1.08656, true, 5, spec, true),
+        "SL -> 1.08656 (••••)"
+    );
+}
+
+#[test]
+fn new_candles_preserve_manual_price_scale_and_offset() {
+    let mut st = ChartState::default();
+    sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::M15, 500);
+    assert!(st.auto_price_scale);
+
+    // User switches to manual scale and custom offset
+    st.auto_price_scale = false;
+    st.manual_min_price = 1.0700;
+    st.manual_max_price = 1.0950;
+    st.right_offset_bars = -11.5;
+    st.bar_spacing = 14.0;
+
+    // New candle arrives on the same symbol & timeframe
+    sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::M15, 501);
+    assert!(!st.auto_price_scale);
+    assert_eq!(st.right_offset_bars, -11.5);
+    assert_eq!(st.bar_spacing, 14.0);
+    assert_eq!(st.manual_min_price, 1.0700);
+    assert_eq!(st.manual_max_price, 1.0950);
+}
+
+#[test]
+fn same_level_sl_tp_labels_do_not_overlap() {
+    let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 400.0));
+    let mut placed = Vec::new();
+    let sz = Vec2::new(90.0, 15.0);
+
+    let r1 = resolve_right_label_rect(plot_rect, 200.0, sz, &mut placed);
+    let r2 = resolve_right_label_rect(plot_rect, 200.0, sz, &mut placed);
+    let r3 = resolve_right_label_rect(plot_rect, 204.0, sz, &mut placed);
+
+    assert!(!r1.intersects(r2));
+    assert!(!r1.intersects(r3));
+    assert!(!r2.intersects(r3));
+    assert_eq!(r1.max.y, r2.max.y);
+    assert!(r2.max.x < r1.min.x);
+    for r in [r1, r2, r3] {
+        assert!(plot_rect.contains_rect(r));
+    }
+}
+
+#[test]
+fn label_transparency_increases_with_candle_overlap() {
+    let pill = Rect::from_min_max(Pos2::new(400.0, 180.0), Pos2::new(500.0, 200.0));
+    let empty = candle_overlap_opacity(pill, &[]);
+    assert!((empty - 1.0).abs() < 1e-6);
+
+    let far = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(110.0, 220.0));
+    assert!((candle_overlap_opacity(pill, &[(far, 1.0)]) - 1.0).abs() < 1e-6);
+
+    let one_candle = vec![(Rect::from_min_max(Pos2::new(440.0, 170.0), Pos2::new(446.0, 210.0)), 1.0)];
+    let a1 = candle_overlap_opacity(pill, &one_candle);
+
+    let three_candles = vec![
+        (Rect::from_min_max(Pos2::new(430.0, 170.0), Pos2::new(438.0, 210.0)), 1.0),
+        (Rect::from_min_max(Pos2::new(442.0, 170.0), Pos2::new(450.0, 210.0)), 1.0),
+        (Rect::from_min_max(Pos2::new(454.0, 170.0), Pos2::new(462.0, 210.0)), 1.0),
+    ];
+    let a3 = candle_overlap_opacity(pill, &three_candles);
+
+    let heavy = vec![(Rect::from_min_max(Pos2::new(410.0, 175.0), Pos2::new(490.0, 205.0)), 1.0)];
+    let a_heavy = candle_overlap_opacity(pill, &heavy);
+
+    assert!(a1 < 1.0 && a1 > a3);
+    assert!(a3 > a_heavy && a_heavy >= 0.03);
+}

@@ -1,0 +1,326 @@
+mod context_menu;
+mod draw;
+mod geometry;
+mod hit_test;
+mod render;
+mod trade_lines;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
+
+pub use render::render_chart;
+
+use serde::{Deserialize, Serialize};
+
+use crate::drawings::DrawingManager;
+use crate::protocol::{BarItem, OrderItem, PositionItem, TickItem, Timeframe};
+use crate::theme::AppTheme;
+use crate::toolbox::{AlertCondition, PriceAlert};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChartStyle {
+    Bars,
+    #[default]
+    Candlesticks,
+    Line,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ChartLayout {
+    #[default]
+    Single,
+    TwoColumns,
+    TwoRows,
+    Three,
+    FourGrid,
+    Five,
+    SixGrid,
+    Seven,
+    EightGrid,
+}
+
+impl ChartLayout {
+    pub const ALL: [ChartLayout; 9] = [
+        ChartLayout::Single,
+        ChartLayout::TwoColumns,
+        ChartLayout::TwoRows,
+        ChartLayout::Three,
+        ChartLayout::FourGrid,
+        ChartLayout::Five,
+        ChartLayout::SixGrid,
+        ChartLayout::Seven,
+        ChartLayout::EightGrid,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChartLayout::Single => "1 Chart",
+            ChartLayout::TwoColumns => "2 Charts (Side by Side)",
+            ChartLayout::TwoRows => "2 Charts (Stacked)",
+            ChartLayout::Three => "3 Charts (2+1)",
+            ChartLayout::FourGrid => "4 Charts (2x2)",
+            ChartLayout::Five => "5 Charts (3+2)",
+            ChartLayout::SixGrid => "6 Charts (2x3)",
+            ChartLayout::Seven => "7 Charts (4+3)",
+            ChartLayout::EightGrid => "8 Charts (2x4)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ChartLayout::Single => "1",
+            ChartLayout::TwoColumns => "2 Cols",
+            ChartLayout::TwoRows => "2 Rows",
+            ChartLayout::Three => "3",
+            ChartLayout::FourGrid => "4 (2x2)",
+            ChartLayout::Five => "5",
+            ChartLayout::SixGrid => "6 (2x3)",
+            ChartLayout::Seven => "7",
+            ChartLayout::EightGrid => "8 (2x4)",
+        }
+    }
+
+    pub fn row_counts(self) -> &'static [usize] {
+        match self {
+            ChartLayout::Single => &[1],
+            ChartLayout::TwoColumns => &[2],
+            ChartLayout::TwoRows => &[1, 1],
+            ChartLayout::Three => &[2, 1],
+            ChartLayout::FourGrid => &[2, 2],
+            ChartLayout::Five => &[3, 2],
+            ChartLayout::SixGrid => &[3, 3],
+            ChartLayout::Seven => &[4, 3],
+            ChartLayout::EightGrid => &[4, 4],
+        }
+    }
+
+    pub fn pane_count(self) -> usize {
+        self.row_counts().iter().sum()
+    }
+
+    pub fn for_count(count: usize) -> Self {
+        match count {
+            0 | 1 => ChartLayout::Single,
+            2 => ChartLayout::TwoColumns,
+            3 => ChartLayout::Three,
+            4 => ChartLayout::FourGrid,
+            5 => ChartLayout::Five,
+            6 => ChartLayout::SixGrid,
+            7 => ChartLayout::Seven,
+            _ => ChartLayout::EightGrid,
+        }
+    }
+}
+
+pub fn normalize_split_weights(weights: &[f32], count: usize) -> Vec<f32> {
+    if count == 0 {
+        return Vec::new();
+    }
+    if weights.len() != count || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return vec![1.0 / count as f32; count];
+    }
+    let sum: f32 = weights.iter().sum();
+    if !sum.is_finite() || sum <= 1e-6 {
+        return vec![1.0 / count as f32; count];
+    }
+    let min_w = (0.06_f32).min(0.8 / count as f32);
+    let mut out: Vec<f32> = weights.iter().map(|w| (*w / sum).max(min_w)).collect();
+    let norm_sum: f32 = out.iter().sum();
+    if norm_sum > 1e-6 {
+        for w in &mut out {
+            *w /= norm_sum;
+        }
+    }
+    out
+}
+
+pub fn compute_split_sizes(total_px: f32, gap_px: f32, weights: &[f32]) -> Vec<f32> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let avail = (total_px - gap_px * (n - 1) as f32).max(n as f32 * 20.0);
+    let norm = normalize_split_weights(weights, n);
+    let mut sizes = Vec::with_capacity(n);
+    let mut used = 0.0_f32;
+    for (i, w) in norm.iter().enumerate() {
+        let sz = if i + 1 == n {
+            (avail - used).max(20.0)
+        } else {
+            (avail * *w).max(20.0)
+        };
+        used += sz;
+        sizes.push(sz);
+    }
+    sizes
+}
+
+pub fn drag_split_pair(
+    weights: &mut Vec<f32>,
+    pair_idx: usize,
+    total_px: f32,
+    gap_px: f32,
+    origin_px: f32,
+    pointer_px: f32,
+    min_pane_px: f32,
+) {
+    let n = weights.len();
+    if pair_idx + 1 >= n {
+        return;
+    }
+    let sizes = compute_split_sizes(total_px, gap_px, weights);
+    let avail = (total_px - gap_px * (n - 1) as f32).max(n as f32 * 20.0);
+    let min_px = min_pane_px.min((avail / n as f32) * 0.65).max(20.0);
+
+    let mut start_px = origin_px;
+    for sz in sizes.iter().take(pair_idx) {
+        start_px += *sz + gap_px;
+    }
+    let pair_px = sizes[pair_idx] + sizes[pair_idx + 1];
+    let first_px = (pointer_px - start_px - gap_px * 0.5)
+        .clamp(min_px, (pair_px - min_px).max(min_px));
+    let second_px = (pair_px - first_px).max(min_px);
+
+    let mut next_sizes = sizes;
+    next_sizes[pair_idx] = first_px;
+    next_sizes[pair_idx + 1] = second_px;
+    let sum: f32 = next_sizes.iter().sum::<f32>().max(1.0);
+    *weights = next_sizes.into_iter().map(|s| s / sum).collect();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DragMode {
+    #[default]
+    None,
+    Plot,
+    PriceAxis,
+    TimeAxis,
+    TradeLine,
+    AlarmLine,
+    Drawing,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedCrosshair {
+    pub source_pane_id: u64,
+    pub symbol: String,
+    pub time: i64,
+    pub price: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AlarmDragState {
+    pub alert_id: u64,
+    pub orig_price: f64,
+    pub preview_price: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradeDragKind {
+    Sl,
+    Tp,
+    FromEntry,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TradeDragState {
+    pub ticket: u64,
+    pub is_order: bool,
+    pub is_buy: bool,
+    pub open_price: f64,
+    pub orig_sl: f64,
+    pub orig_tp: f64,
+    pub kind: TradeDragKind,
+    pub preview_price: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct ChartOutput {
+    pub need_more: bool,
+    /// `(ticket, new_sl, new_tp)` emitted on drag release when position SL or TP changed.
+    pub modify_position: Option<(u64, f64, f64)>,
+    /// `(ticket, price, new_sl, new_tp)` emitted on drag release when pending order SL or TP changed.
+    pub modify_order: Option<(u64, f64, f64, f64)>,
+    pub hovered_crosshair: Option<SharedCrosshair>,
+    pub add_alert: Option<(f64, AlertCondition)>,
+    pub move_alert: Option<(u64, f64)>,
+    pub toggle_alert: Option<u64>,
+    pub delete_alert: Option<u64>,
+    pub open_settings: bool,
+    pub open_order_ticket: bool,
+    pub refresh_chart: bool,
+}
+
+pub struct ChartState {
+    /// How many bars from the right edge are scrolled off-screen to the right (can be negative for right padding).
+    pub right_offset_bars: f32,
+    /// Pixels per bar horizontally.
+    pub bar_spacing: f32,
+    pub auto_price_scale: bool,
+    pub auto_scroll: bool,
+    pub chart_shift: bool,
+    pub manual_min_price: f64,
+    pub manual_max_price: f64,
+    pub last_min_price: f64,
+    pub last_max_price: f64,
+    pub last_right_idx_f: f32,
+    pub drag_mode: DragMode,
+    pub trade_drag: Option<TradeDragState>,
+    pub alarm_drag: Option<AlarmDragState>,
+    pub context_menu_price: Option<f64>,
+    pub context_menu_alarm: Option<AlarmDragState>,
+    pub drawings: DrawingManager,
+    pub last_dataset_key: String,
+    pub prev_bar_count: usize,
+}
+
+impl Default for ChartState {
+    fn default() -> Self {
+        Self {
+            right_offset_bars: -4.0,
+            bar_spacing: 9.0,
+            auto_price_scale: true,
+            auto_scroll: true,
+            chart_shift: true,
+            manual_min_price: 0.0,
+            manual_max_price: 0.0,
+            last_min_price: 0.0,
+            last_max_price: 0.0,
+            last_right_idx_f: 0.0,
+            drag_mode: DragMode::None,
+            trade_drag: None,
+            alarm_drag: None,
+            context_menu_price: None,
+            context_menu_alarm: None,
+            drawings: DrawingManager::default(),
+            last_dataset_key: String::new(),
+            prev_bar_count: 0,
+        }
+    }
+}
+
+pub struct ChartParams<'a> {
+    pub pane_id: u64,
+    pub symbol: &'a str,
+    pub timeframe: Timeframe,
+    pub digits: usize,
+    pub bars: &'a [BarItem],
+    pub latest_tick: Option<&'a TickItem>,
+    pub server_now_sec: i64,
+    pub positions: &'a [PositionItem],
+    pub orders: &'a [OrderItem],
+    pub alerts: &'a [PriceAlert],
+    pub synced_crosshair: Option<&'a SharedCrosshair>,
+    pub chart_style: ChartStyle,
+    pub show_grid: bool,
+    pub show_volume: bool,
+    pub show_ema20: bool,
+    pub show_ema50: bool,
+    pub show_trade_lines: bool,
+    pub hide_sensitive_info: bool,
+    pub loading_history: bool,
+    pub empty_status: Option<&'a str>,
+    pub can_retry: bool,
+    pub theme: AppTheme,
+}
