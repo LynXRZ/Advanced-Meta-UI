@@ -22,7 +22,7 @@ use super::trade_lines::{
 };
 use super::{
     ChartOutput, ChartParams, ChartState, ChartStyle, DragMode, SharedCrosshair, TradeDragKind,
-    TradeDragState,
+    TradeDragState, MAX_BAR_SPACING, MIN_BAR_SPACING,
 };
 
 /// Small inward inset applied only to the crosshair/hover-activation check so it
@@ -92,19 +92,15 @@ pub fn render_chart(
         .x;
     let axis_right_w = (price_text_w.max(cd_text_w) + 10.0).clamp(58.0, 86.0);
     let axis_bottom_h = 24.0;
-    // Reserve a dedicated strip at the top for the OHLCV/spread HUD so it never
-    // overlaps candles (previously it floated as a badge inside the plot area).
-    let hud_strip_h = draw::HUD_STRIP_HEIGHT.min((full_rect.height() - 80.0).max(0.0));
+    // OHLCV/spread now lives in the pane header (next to the ticker/timeframe
+    // selectors, in app/chart_grid.rs), not as a strip or badge inside the plot --
+    // no top space reserved here.
     let plot_rect = Rect::from_min_max(
-        Pos2::new(full_rect.min.x, full_rect.min.y + hud_strip_h),
+        full_rect.min,
         Pos2::new(
             (full_rect.max.x - axis_right_w).max(full_rect.min.x + 80.0),
-            (full_rect.max.y - axis_bottom_h).max(full_rect.min.y + hud_strip_h + 80.0),
+            (full_rect.max.y - axis_bottom_h).max(full_rect.min.y + 80.0),
         ),
-    );
-    let hud_strip_rect = Rect::from_min_max(
-        full_rect.min,
-        Pos2::new(plot_rect.max.x, plot_rect.min.y),
     );
     let price_axis_rect = Rect::from_min_max(
         Pos2::new(plot_rect.max.x, plot_rect.min.y),
@@ -725,7 +721,7 @@ pub fn render_chart(
             }
             DragMode::TimeAxis => {
                 let factor = (1.0 + delta.x * 0.008).clamp(0.6, 1.6);
-                state.bar_spacing = (state.bar_spacing * factor).clamp(2.5, 42.0);
+                state.bar_spacing = (state.bar_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
             }
             DragMode::PriceAxis
             | DragMode::TradeLine
@@ -757,7 +753,7 @@ pub fn render_chart(
             if scroll_y.abs() > 0.1 {
                 let old_spacing = state.bar_spacing;
                 let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
-                let new_spacing = (old_spacing * factor).clamp(2.5, 42.0);
+                let new_spacing = (old_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
                 if (new_spacing - old_spacing).abs() > 0.001 {
                     let dist_from_right_px = plot_rect.max.x - pos.x;
                     let bars_from_right_old = dist_from_right_px / old_spacing;
@@ -968,7 +964,16 @@ pub fn render_chart(
 
     let up_color = pal.up_candle;
     let down_color = pal.down_candle;
-    let body_w = (state.bar_spacing * 0.68).clamp(1.5, 24.0);
+    // Candlesticks get fixed 1px/3px/5px body-width tiers while zoomed out (still with
+    // a real wick -- only below 4px of bar spacing does body vs. wick stop being
+    // visually distinguishable at all, see micro_line_width_for_spacing below).
+    // Bars/Line keep the plain continuously-scaled width; they don't have this
+    // merged/gapped artifact.
+    let body_w = if params.chart_style == ChartStyle::Candlesticks {
+        draw::candle_body_width_for_spacing(state.bar_spacing)
+    } else {
+        (state.bar_spacing * 0.68).clamp(1.5, 24.0)
+    };
 
     if params.show_volume {
         draw::draw_volume_histogram(
@@ -1316,7 +1321,6 @@ pub fn render_chart(
     );
 
     // Crosshair + synced crosshair + hovered candle lookup + '+' alarm button left of price
-    let mut hud_bar = params.bars.last().copied();
     let mut own_plot_hover = false;
     if state.drag_mode != DragMode::TradeLine && state.drag_mode != DragMode::AlarmLine {
         if let Some(pos) = hover_pos {
@@ -1327,9 +1331,6 @@ pub fn render_chart(
                 if in_plot {
                     own_plot_hover = true;
                     let rel_idx = ((pos.x - plot_rect.max.x) / state.bar_spacing + right_idx_f + 0.5).round() as isize;
-                    if rel_idx >= 0 && (rel_idx as usize) < n {
-                        hud_bar = Some(params.bars[rel_idx as usize]);
-                    }
                     let snap_x = bar_x_signed(plot_rect, right_idx_f, state.bar_spacing, rel_idx)
                         .clamp(plot_rect.min.x, plot_rect.max.x);
                     plot_painter.line_segment(
@@ -1474,18 +1475,6 @@ pub fn render_chart(
             }
         }
     }
-
-    draw::draw_hud(
-        &painter,
-        hud_strip_rect,
-        params.symbol,
-        params.timeframe,
-        params.latest_tick,
-        params.loading_history,
-        hud_bar,
-        params.digits,
-        &pal,
-    );
 
     draw::draw_auto_pill(&painter, corner_rect, state.auto_price_scale, &pal);
 

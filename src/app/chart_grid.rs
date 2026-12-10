@@ -31,6 +31,8 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) show_ema20: bool,
     pub(super) show_ema50: bool,
     pub(super) show_trade_lines: bool,
+    pub(super) show_chart_ohlc: bool,
+    pub(super) show_chart_bid_ask: bool,
     pub(super) hide_sensitive_info: bool,
     pub(super) mt5_connected: bool,
     pub(super) theme: AppTheme,
@@ -373,6 +375,8 @@ impl AdvancedMetaApp {
             show_ema20: self.show_ema20,
             show_ema50: self.show_ema50,
             show_trade_lines: self.show_trade_lines,
+            show_chart_ohlc: self.show_chart_ohlc,
+            show_chart_bid_ask: self.show_chart_bid_ask,
             hide_sensitive_info: self.hide_sensitive_info,
             mt5_connected,
             theme: self.theme,
@@ -919,15 +923,36 @@ fn render_chart_pane_cell(
                             acts.clicked_pane = Some(pane_idx);
                         }
 
-                        if cell_rect.width() > 260.0 {
-                            if let Some(tk) = shared.ticks.get(&pane.symbol) {
-                                let d = pane.digits;
-                                ui.monospace(
-                                    RichText::new(format!("{:.d$} / {:.d$}", tk.bid, tk.ask))
-                                        .small()
-                                        .color(pal.muted_fg),
-                                );
+                        // OHLCV + bid/ask/spread, right next to the ticker/timeframe
+                        // selectors (same row) instead of floating separately over
+                        // the candles.
+                        let d = pane.digits;
+                        let mut info = String::new();
+                        if shared.show_chart_ohlc {
+                            if let Some(b) = pane.bars.last() {
+                                info.push_str(&format!(
+                                    "O {:.d$}  H {:.d$}  L {:.d$}  C {:.d$}  V {}",
+                                    b.open, b.high, b.low, b.close, b.volume
+                                ));
                             }
+                        }
+                        if shared.show_chart_bid_ask {
+                            if let Some(t) = shared.ticks.get(&pane.symbol).filter(|t| t.ask > 0.0 && t.bid > 0.0) {
+                                let pts = ((t.ask - t.bid) * 10.0_f64.powi(d as i32)).round() as i64;
+                                if !info.is_empty() {
+                                    info.push_str("   ");
+                                }
+                                info.push_str(&format!("Bid {:.d$}  Ask {:.d$}  Spread {pts} pts", t.bid, t.ask));
+                            }
+                        }
+                        if pane.loading_history {
+                            if !info.is_empty() {
+                                info.push_str("   ");
+                            }
+                            info.push_str("[Loading history...]");
+                        }
+                        if !info.is_empty() {
+                            ui.monospace(RichText::new(info).small().color(pal.muted_fg));
                         }
 
                         if panes_len > 1 {
@@ -998,7 +1023,6 @@ fn render_chart_pane_cell(
                     show_ema50: shared.show_ema50,
                     show_trade_lines: shared.show_trade_lines,
                     hide_sensitive_info: shared.hide_sensitive_info,
-                    loading_history: pane.loading_history,
                     empty_status,
                     can_retry,
                     theme: shared.theme,

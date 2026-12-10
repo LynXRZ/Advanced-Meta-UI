@@ -467,6 +467,8 @@ impl AdvancedMetaApp {
                 ui.checkbox(&mut self.show_ema20, "Show EMA 20");
                 ui.checkbox(&mut self.show_ema50, "Show EMA 50");
                 ui.checkbox(&mut self.show_trade_lines, "Show Order / Position Lines");
+                ui.checkbox(&mut self.show_chart_ohlc, "Show OHLCV in Chart Header");
+                ui.checkbox(&mut self.show_chart_bid_ask, "Show Bid/Ask/Spread in Chart Header");
                 ui.checkbox(&mut self.chart_hover_mode, "Chart Hover Mode (Expand on Hover)")
                     .on_hover_text(
                         "In multi-chart layouts, hovering across charts highlights and expands the active chart.",

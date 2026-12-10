@@ -242,21 +242,36 @@ pub(crate) fn draw_price_series<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     candle_shapes
 }
 
-/// Returns the fixed pixel width micro-candles should use at this zoom level, or
-/// `None` when there's enough room (`bar_spacing`) for normal candlestick body+wick
-/// rendering to look clean. Below the threshold, sub-pixel body-width rounding during
-/// rasterization causes candles to look inconsistently merged or gapped, so instead we
-/// switch to single vertical lines at a small set of fixed widths that scale up as the
-/// view zooms in.
+/// Returns the micro-candle (single vertical line) width for this zoom level -- a
+/// fixed 1px, never varying -- or `None` once there's enough room (>= 4px) for a real
+/// body+wick candle, however small (see `candle_body_width_for_spacing`). The gap
+/// between adjacent lines is simply `bar_spacing - 1.0`, shrinking naturally as the
+/// view zooms out and reaching exactly 0 (fully merged, touching) at the zoom floor
+/// (`MIN_BAR_SPACING`) -- deliberately NOT held at intermediate fixed gap values by
+/// varying the line width instead, since that produced its own wobble (the line width
+/// visibly growing and snapping back at each gap-tier boundary) right before the jump
+/// to a real 3px candle. One clean jump -- 1px line straight to 3px candle -- is the
+/// whole point.
 pub(crate) fn micro_line_width_for_spacing(bar_spacing: f32) -> Option<f32> {
     if bar_spacing < 4.0 {
         Some(1.0)
-    } else if bar_spacing < 7.0 {
-        Some(3.0)
-    } else if bar_spacing < 11.0 {
-        Some(5.0)
     } else {
         None
+    }
+}
+
+/// Fixed body-width tiers (1px / 3px / 5px, per the product spec) for zoomed-out
+/// candlesticks that still draw a real wick, handing off to the continuously-scaled
+/// width (`bar_spacing * 0.68`) once there's enough room (>= 11px of bar spacing) for
+/// that to look clean on its own. Below 4px this isn't used at all -- see
+/// `micro_line_width_for_spacing`, which switches to a single line instead.
+pub(crate) fn candle_body_width_for_spacing(bar_spacing: f32) -> f32 {
+    if bar_spacing < 7.0 {
+        3.0
+    } else if bar_spacing < 11.0 {
+        5.0
+    } else {
+        (bar_spacing * 0.68).clamp(1.5, 24.0)
     }
 }
 
@@ -441,71 +456,6 @@ pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
                 );
             }
         }
-    }
-}
-
-/// Height of the dedicated HUD strip reserved above the plot area (see
-/// `render_chart`'s geometry block, which shrinks `plot_rect`'s top edge by this much
-/// so the HUD never overlaps candles).
-pub const HUD_STRIP_HEIGHT: f32 = 34.0;
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_hud(
-    painter: &egui::Painter,
-    hud_strip_rect: Rect,
-    symbol: &str,
-    timeframe: Timeframe,
-    latest_tick: Option<&TickItem>,
-    loading_history: bool,
-    hud_bar: Option<BarItem>,
-    digits: usize,
-    pal: &ThemePalette,
-) {
-    painter.rect_filled(hud_strip_rect, 0.0, pal.hud_bg);
-    painter.line_segment(
-        [
-            Pos2::new(hud_strip_rect.min.x, hud_strip_rect.max.y),
-            Pos2::new(hud_strip_rect.max.x, hud_strip_rect.max.y),
-        ],
-        Stroke::new(1.0, pal.hud_border),
-    );
-
-    let spread_txt = latest_tick
-        .filter(|t| t.ask > 0.0 && t.bid > 0.0)
-        .map(|t| {
-            let pts = ((t.ask - t.bid) * 10.0_f64.powi(digits as i32)).round() as i64;
-            format!(
-                "  Bid {}  Ask {}  Spread {} pts",
-                fmt_price(t.bid, digits),
-                fmt_price(t.ask, digits),
-                pts
-            )
-        })
-        .unwrap_or_default();
-    let loading_txt = if loading_history { "  [Loading history...]" } else { "" };
-    painter.text(
-        Pos2::new(hud_strip_rect.min.x + 8.0, hud_strip_rect.min.y + 10.0),
-        Align2::LEFT_CENTER,
-        format!("{}  {}{}{}", symbol, timeframe.as_str(), spread_txt, loading_txt),
-        FontId::proportional(12.0),
-        pal.hud_title,
-    );
-
-    if let Some(b) = hud_bar {
-        painter.text(
-            Pos2::new(hud_strip_rect.min.x + 8.0, hud_strip_rect.min.y + 24.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "O {}   H {}   L {}   C {}   V {}",
-                fmt_price(b.open, digits),
-                fmt_price(b.high, digits),
-                fmt_price(b.low, digits),
-                fmt_price(b.close, digits),
-                b.volume
-            ),
-            FontId::monospace(11.0),
-            pal.hud_subtitle,
-        );
     }
 }
 

@@ -274,11 +274,13 @@ impl AdvancedMetaApp {
             MenuCommand::ToggleTradeLines => self.show_trade_lines = !self.show_trade_lines,
             MenuCommand::ZoomIn => {
                 let pane = self.active_pane_mut();
-                pane.chart_state.bar_spacing = (pane.chart_state.bar_spacing * 1.25).clamp(2.5, 42.0);
+                pane.chart_state.bar_spacing = (pane.chart_state.bar_spacing * 1.25)
+                    .clamp(crate::chart::MIN_BAR_SPACING, crate::chart::MAX_BAR_SPACING);
             }
             MenuCommand::ZoomOut => {
                 let pane = self.active_pane_mut();
-                pane.chart_state.bar_spacing = (pane.chart_state.bar_spacing / 1.25).clamp(2.5, 42.0);
+                pane.chart_state.bar_spacing = (pane.chart_state.bar_spacing / 1.25)
+                    .clamp(crate::chart::MIN_BAR_SPACING, crate::chart::MAX_BAR_SPACING);
             }
             MenuCommand::ResetView => {
                 let pane = self.active_pane_mut();
