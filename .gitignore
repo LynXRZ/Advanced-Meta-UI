@@ -1,0 +1,6 @@
+target/
+python/__pycache__/
+mql5/*.log
+mql5/*.ex5
+.DS_Store
+Thumbs.db

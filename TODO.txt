@@ -1,0 +1,33 @@
+Bugs
+
+Swap fee is not reading from meta trader (toolbox)
+Changing chart layouts is resetting the ticker, I want every layout is saving not resetting everytime
+changing timeframe makes the chart to auto mode
+Copy trader is not working, I want to seperate is as module and even if I close copy trader continues to work, there is already a copy trader is there it can use as module after checking the compabilities.
+If I click a drawing tool and draw in a graph and the other graphs has not this drawing.
+And after drawing, if I click to the another chart it is drawing again.
+
+Changing feature
+-When candles are minimized to around 1-2 pixels it looks weird, some of the candles merged, some of them have gaps between candles.
+I want to convert candles into vertical lines in a certain level. 1 pixel vertical line - gap - 1 pixel vertical line.
+If minimize more: 1 pixel vertical line- 1 pixel vertical line
+The candles pixels gets bigger with the 1 pixel --> 3 pixel --> 5 pixel
+
+- I want use max screen available. There is a header of the program "Advanced Meta UI" remove it. Just keep icon. Next to icon there is "file, view, insert ..."
+And this is staying expandable menu with windows buttons like minimize, maximize and close buttons so I can save space.
+- In the graph there is a ticker selector, next to is time frame, next to it ask bid prices, under that there is a ticker name ask bid spread ohlc data, I want to move these datas to top of the graph.
+
+
+-  adding a dead zone to chart hoover is good.
+
+
+
+Add feature
+
+-Holding right click initialize a circle menu that can choosable and changeable shortcut menus.
+These menus can be changeable to settings.
+
+-Magnifier, magnifier looks choosen lower timeframe's candles inside of the current graph, the magnifier can be added to right click wheel.
+
+- Transparency - Graph can be shown over every app, including fullscreen games. Adjusting transparency level is possible.
+Transparency is a setting that can be used whole screen transparency or PNL(Big writings middle of the screen) or Equidity + PNL(Big writings middle of the screen)
