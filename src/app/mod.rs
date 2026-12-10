@@ -16,7 +16,7 @@ use chrono::{Local, Utc};
 use eframe::egui;
 
 use crate::chart::{ChartLayout, ChartStyle, SharedCrosshair};
-use crate::config::{ChartHoverStyle, OrderKind, RightDrawerTab, WorkspaceConfig};
+use crate::config::{ChartHoverStyle, OrderKind, PaneConfig, RightDrawerTab, WorkspaceConfig};
 use crate::multi_account::{AccountSlotState, BroadcastLotMode, MultiAccountBridge};
 use crate::protocol::{
     AccountPayload, ActiveBridge, BridgeMode, CalendarItem, CodebaseItem, ExposureItem,
@@ -66,6 +66,10 @@ pub struct AdvancedMetaApp {
     hover_popup_rect: Option<egui::Rect>,
     panes: Vec<ChartPane>,
     active_pane: usize,
+    /// Per-layout saved pane configs (symbol/timeframe/view), restored when switching
+    /// back to a layout that was already set up before, so layout switches don't
+    /// reset the user's chosen tickers.
+    layout_pane_cache: Vec<(ChartLayout, Vec<PaneConfig>)>,
     ticks: HashMap<String, TickItem>,
 
     positions: Vec<PositionItem>,
@@ -217,6 +221,7 @@ impl AdvancedMetaApp {
             hover_popup_rect: None,
             panes,
             active_pane: cfg.active_pane,
+            layout_pane_cache: cfg.layout_panes,
             ticks: HashMap::new(),
             positions: Vec::new(),
             orders: Vec::new(),

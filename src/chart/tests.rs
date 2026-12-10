@@ -353,6 +353,27 @@ fn new_candles_preserve_manual_price_scale_and_offset() {
 }
 
 #[test]
+fn timeframe_change_on_same_symbol_keeps_manual_price_scale() {
+    let mut st = ChartState::default();
+    sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::M15, 500);
+
+    // User manually sets a price range on M15.
+    st.auto_price_scale = false;
+    st.manual_min_price = 1.0700;
+    st.manual_max_price = 1.0950;
+
+    // Switching timeframe (same symbol) must not force auto-scale back on.
+    sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::H1, 500);
+    assert!(!st.auto_price_scale);
+    assert_eq!(st.manual_min_price, 1.0700);
+    assert_eq!(st.manual_max_price, 1.0950);
+
+    // Switching to a different symbol must still reset to auto-scale.
+    sync_chart_dataset_state(&mut st, "XAUUSD", Timeframe::H1, 500);
+    assert!(st.auto_price_scale);
+}
+
+#[test]
 fn same_level_sl_tp_labels_do_not_overlap() {
     let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 400.0));
     let mut placed = Vec::new();

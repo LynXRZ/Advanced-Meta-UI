@@ -116,6 +116,9 @@ pub struct WorkspaceConfig {
     pub chart_col_weights: Vec<Vec<f32>>,
     pub active_pane: usize,
     pub panes: Vec<PaneConfig>,
+    /// Per-layout pane memory: each layout the user has used keeps its own saved
+    /// tickers/timeframes/view, so switching layouts doesn't reset them.
+    pub layout_panes: Vec<(ChartLayout, Vec<PaneConfig>)>,
 
     pub chart_style: ChartStyle,
     pub show_grid: bool,
@@ -166,6 +169,7 @@ impl Default for WorkspaceConfig {
             chart_col_weights: vec![vec![1.0]],
             active_pane: 0,
             panes: vec![PaneConfig::default()],
+            layout_panes: Vec::new(),
             chart_style: ChartStyle::Candlesticks,
             show_grid: true,
             show_volume: true,
@@ -250,6 +254,28 @@ impl WorkspaceConfig {
             {
                 pane.auto_price_scale = true;
             }
+        }
+        // Keep at most one cached pane set per layout, with a pane count matching
+        // that layout, and drop anything stale/corrupt.
+        let mut seen_layouts: Vec<ChartLayout> = Vec::new();
+        self.layout_panes.retain_mut(|(layout, panes)| {
+            if panes.is_empty() || panes.len() != layout.pane_count() || seen_layouts.contains(layout) {
+                return false;
+            }
+            seen_layouts.push(*layout);
+            if panes.len() > 8 {
+                panes.truncate(8);
+            }
+            for pane in panes.iter_mut() {
+                if pane.symbol.trim().is_empty() {
+                    pane.symbol = "EURUSD".into();
+                }
+                pane.bar_spacing = pane.bar_spacing.clamp(2.5, 42.0);
+            }
+            true
+        });
+        if self.layout_panes.len() > 9 {
+            self.layout_panes.truncate(9);
         }
         self.active_pane = self.active_pane.min(self.panes.len() - 1);
         if self.order_volume.trim().is_empty() {
@@ -365,6 +391,14 @@ mod tests {
                     drawings_by_symbol: drawings,
                 },
             ],
+            layout_panes: vec![(
+                ChartLayout::Single,
+                vec![PaneConfig {
+                    symbol: "BTCUSD".into(),
+                    timeframe: Timeframe::D1,
+                    ..PaneConfig::default()
+                }],
+            )],
             chart_style: ChartStyle::Bars,
             show_grid: false,
             show_volume: false,
@@ -420,6 +454,10 @@ mod tests {
         assert_eq!(loaded.panes[1].symbol, "XAUUSD");
         assert_eq!(loaded.panes[1].timeframe, Timeframe::M5);
         assert!(!loaded.panes[1].auto_price_scale);
+        assert_eq!(loaded.layout_panes.len(), 1);
+        assert_eq!(loaded.layout_panes[0].0, ChartLayout::Single);
+        assert_eq!(loaded.layout_panes[0].1[0].symbol, "BTCUSD");
+        assert_eq!(loaded.layout_panes[0].1[0].timeframe, Timeframe::D1);
         assert_eq!(
             loaded.panes[1]
                 .drawings_by_symbol
@@ -472,5 +510,36 @@ mod tests {
         assert_eq!(loaded.panes[0].timeframe, Timeframe::H4);
         assert!((loaded.panes[0].bar_spacing - 42.0).abs() < 1e-4);
         assert!(loaded.show_toolbar);
+    }
+
+    #[test]
+    fn sanitize_drops_mismatched_and_duplicate_layout_pane_entries() {
+        let mut cfg = WorkspaceConfig {
+            layout_panes: vec![
+                // Wrong pane count for TwoColumns (needs 2) -> dropped.
+                (ChartLayout::TwoColumns, vec![PaneConfig::default()]),
+                // Valid entry for Single.
+                (
+                    ChartLayout::Single,
+                    vec![PaneConfig {
+                        symbol: "BTCUSD".into(),
+                        ..PaneConfig::default()
+                    }],
+                ),
+                // Duplicate Single entry -> dropped (first one wins).
+                (
+                    ChartLayout::Single,
+                    vec![PaneConfig {
+                        symbol: "ETHUSD".into(),
+                        ..PaneConfig::default()
+                    }],
+                ),
+            ],
+            ..WorkspaceConfig::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.layout_panes.len(), 1);
+        assert_eq!(cfg.layout_panes[0].0, ChartLayout::Single);
+        assert_eq!(cfg.layout_panes[0].1[0].symbol, "BTCUSD");
     }
 }
