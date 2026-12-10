@@ -49,6 +49,7 @@ impl AdvancedMetaApp {
             window_x: self.window_x,
             window_y: self.window_y,
             window_maximized: self.window_maximized,
+            copy_trader_activated: self.copy_trader_activated,
         };
         cfg.sanitize();
         cfg

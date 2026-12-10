@@ -1,5 +1,6 @@
 mod accounts;
 mod chart_grid;
+mod copy_trader;
 mod events;
 mod menu_commands;
 mod order_ticket;
@@ -141,6 +142,10 @@ pub struct AdvancedMetaApp {
     last_config_save_at: Instant,
     last_sent_sync_sig: String,
     server_clock_ref: Option<(i64, Instant)>,
+
+    copy_trader_activated: bool,
+    copy_trader_status: Option<copy_trader::CopyTraderStatusView>,
+    last_copy_trader_poll_at: Instant,
 }
 
 impl AdvancedMetaApp {
@@ -192,7 +197,7 @@ impl AdvancedMetaApp {
         let next_id = next_id.max(alerts.iter().map(|a| a.id).max().unwrap_or(0) + 1);
         let initial_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
 
-        Self {
+        let mut app = Self {
             worker,
             multi_bridge,
             terminals,
@@ -285,7 +290,16 @@ impl AdvancedMetaApp {
             last_config_save_at: Instant::now(),
             last_sent_sync_sig: String::new(),
             server_clock_ref: None,
+            copy_trader_activated: cfg.copy_trader_activated,
+            copy_trader_status: None,
+            last_copy_trader_poll_at: Instant::now() - Duration::from_secs(5),
+        };
+        // Config says Copy Trader should be running -> relaunch it minimized to tray
+        // (it's an independent process so this app closing never takes it down).
+        if app.copy_trader_activated {
+            app.activate_copy_trader();
         }
+        app
     }
 
     fn current_server_now_sec(&self) -> i64 {
@@ -360,6 +374,7 @@ impl eframe::App for AdvancedMetaApp {
         self.drain_worker_events();
         self.drain_multi_events();
         self.sync_multi_config_if_changed();
+        self.poll_copy_trader_status();
         self.handle_shortcuts(&ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
 

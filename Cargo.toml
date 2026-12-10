@@ -1,3 +1,7 @@
+[workspace]
+members = ["copy_trader"]
+default-members = ["."]
+
 [package]
 name = "advanced-meta-ui"
 version = "0.1.0"

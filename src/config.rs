@@ -159,6 +159,10 @@ pub struct WorkspaceConfig {
     pub window_x: Option<f32>,
     pub window_y: Option<f32>,
     pub window_maximized: bool,
+
+    /// Whether the detached Copy Trader plugin process should be running; when true,
+    /// it's relaunched minimized-to-tray every time Advanced Meta UI starts.
+    pub copy_trader_activated: bool,
 }
 
 impl Default for WorkspaceConfig {
@@ -205,6 +209,7 @@ impl Default for WorkspaceConfig {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            copy_trader_activated: false,
         }
     }
 }
@@ -434,6 +439,7 @@ mod tests {
             window_x: Some(40.0),
             window_y: Some(25.0),
             window_maximized: false,
+            copy_trader_activated: true,
         };
 
         let tmp_dir = std::env::temp_dir().join("advanced_meta_ui_cfg_test");
@@ -488,6 +494,7 @@ mod tests {
         assert_eq!(loaded.chart_hover_style, ChartHoverStyle::Popup);
         assert!(loaded.hide_sensitive_info);
         assert_eq!(loaded.history_days, 90);
+        assert!(loaded.copy_trader_activated);
     }
 
     #[test]
