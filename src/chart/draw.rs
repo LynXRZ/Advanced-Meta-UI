@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke};
 
 use crate::protocol::{candle_countdown_seconds, format_candle_countdown, BarItem, TickItem, Timeframe};
 use crate::theme::{contrast_text, ThemePalette};
@@ -242,6 +242,57 @@ pub(crate) fn draw_price_series<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     candle_shapes
 }
 
+/// Returns the fixed pixel width micro-candles should use at this zoom level, or
+/// `None` when there's enough room (`bar_spacing`) for normal candlestick body+wick
+/// rendering to look clean. Below the threshold, sub-pixel body-width rounding during
+/// rasterization causes candles to look inconsistently merged or gapped, so instead we
+/// switch to single vertical lines at a small set of fixed widths that scale up as the
+/// view zooms in.
+pub(crate) fn micro_line_width_for_spacing(bar_spacing: f32) -> Option<f32> {
+    if bar_spacing < 4.0 {
+        Some(1.0)
+    } else if bar_spacing < 7.0 {
+        Some(3.0)
+    } else if bar_spacing < 11.0 {
+        Some(5.0)
+    } else {
+        None
+    }
+}
+
+/// Deliberate tiered micro-candle rendering for zoomed-out views (see
+/// `micro_line_width_for_spacing`): one filled vertical line per bar, from high to low,
+/// colored by direction, at a fixed pixel width -- avoids the merged/gapped artifacts
+/// `draw_price_series`'s normal candlestick body+wick rendering gets at sub-pixel widths.
+pub(crate) fn draw_price_series_micro<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
+    plot_painter: &egui::Painter,
+    bars: &[BarItem],
+    start_idx: usize,
+    end_idx: usize,
+    bar_x: FX,
+    price_to_y: FY,
+    up_color: Color32,
+    down_color: Color32,
+    line_width: f32,
+) -> Vec<(Rect, f32)> {
+    let mut candle_shapes: Vec<(Rect, f32)> = Vec::with_capacity(end_idx.saturating_sub(start_idx));
+    let half_w = line_width * 0.5;
+    for i in start_idx..end_idx {
+        let b = &bars[i];
+        let x = bar_x(i);
+        let color = if b.close >= b.open { up_color } else { down_color };
+        let y_high = price_to_y(b.high);
+        let y_low = price_to_y(b.low);
+        let rect = Rect::from_min_max(
+            Pos2::new(x - half_w, y_high.min(y_low)),
+            Pos2::new(x + half_w, y_high.max(y_low).max(y_high.min(y_low) + 1.0)),
+        );
+        plot_painter.rect_filled(rect, 0.0, color);
+        candle_shapes.push((rect, 1.0));
+    }
+    candle_shapes
+}
+
 pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
     ema20: Option<&[Option<f64>]>,
@@ -393,10 +444,15 @@ pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
     }
 }
 
+/// Height of the dedicated HUD strip reserved above the plot area (see
+/// `render_chart`'s geometry block, which shrinks `plot_rect`'s top edge by this much
+/// so the HUD never overlaps candles).
+pub const HUD_STRIP_HEIGHT: f32 = 34.0;
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_hud(
     painter: &egui::Painter,
-    plot_rect: Rect,
+    hud_strip_rect: Rect,
     symbol: &str,
     timeframe: Timeframe,
     latest_tick: Option<&TickItem>,
@@ -405,16 +461,13 @@ pub(crate) fn draw_hud(
     digits: usize,
     pal: &ThemePalette,
 ) {
-    let hud_rect = Rect::from_min_size(
-        Pos2::new(plot_rect.min.x + 10.0, plot_rect.min.y + 10.0),
-        Vec2::new(470.0_f32.min(plot_rect.width() - 20.0), 42.0),
-    );
-    painter.rect_filled(hud_rect, CornerRadius::same(6), pal.hud_bg);
-    painter.rect_stroke(
-        hud_rect,
-        CornerRadius::same(6),
+    painter.rect_filled(hud_strip_rect, 0.0, pal.hud_bg);
+    painter.line_segment(
+        [
+            Pos2::new(hud_strip_rect.min.x, hud_strip_rect.max.y),
+            Pos2::new(hud_strip_rect.max.x, hud_strip_rect.max.y),
+        ],
         Stroke::new(1.0, pal.hud_border),
-        egui::StrokeKind::Inside,
     );
 
     let spread_txt = latest_tick
@@ -431,7 +484,7 @@ pub(crate) fn draw_hud(
         .unwrap_or_default();
     let loading_txt = if loading_history { "  [Loading history...]" } else { "" };
     painter.text(
-        Pos2::new(hud_rect.min.x + 10.0, hud_rect.min.y + 12.0),
+        Pos2::new(hud_strip_rect.min.x + 8.0, hud_strip_rect.min.y + 10.0),
         Align2::LEFT_CENTER,
         format!("{}  {}{}{}", symbol, timeframe.as_str(), spread_txt, loading_txt),
         FontId::proportional(12.0),
@@ -440,7 +493,7 @@ pub(crate) fn draw_hud(
 
     if let Some(b) = hud_bar {
         painter.text(
-            Pos2::new(hud_rect.min.x + 10.0, hud_rect.min.y + 30.0),
+            Pos2::new(hud_strip_rect.min.x + 8.0, hud_strip_rect.min.y + 24.0),
             Align2::LEFT_CENTER,
             format!(
                 "O {}   H {}   L {}   C {}   V {}",

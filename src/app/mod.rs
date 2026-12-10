@@ -146,6 +146,10 @@ pub struct AdvancedMetaApp {
     copy_trader_activated: bool,
     copy_trader_status: Option<copy_trader::CopyTraderStatusView>,
     last_copy_trader_poll_at: Instant,
+
+    /// Lazily-created egui texture for the custom titlebar's app icon (there's no
+    /// native OS titlebar anymore, so the icon is drawn as part of the menu bar).
+    titlebar_icon: Option<egui::TextureHandle>,
 }
 
 impl AdvancedMetaApp {
@@ -293,6 +297,7 @@ impl AdvancedMetaApp {
             copy_trader_activated: cfg.copy_trader_activated,
             copy_trader_status: None,
             last_copy_trader_poll_at: Instant::now() - Duration::from_secs(5),
+            titlebar_icon: None,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
         // (it's an independent process so this app closing never takes it down).

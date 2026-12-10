@@ -7,7 +7,27 @@ use crate::protocol::Timeframe;
 
 use super::AdvancedMetaApp;
 
+const TITLEBAR_RESIZE_BORDER_PX: f32 = 6.0;
+
 impl AdvancedMetaApp {
+    /// Lazily uploads the app icon as an egui texture for the custom titlebar (there's
+    /// no native OS titlebar to show it anymore).
+    fn titlebar_icon_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        if let Some(tex) = &self.titlebar_icon {
+            return tex.clone();
+        }
+        let (rgba, w, h) = crate::icon::render_green_m_rgba(32);
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let tex = ctx.load_texture("titlebar_icon", image, egui::TextureOptions::LINEAR);
+        self.titlebar_icon = Some(tex.clone());
+        tex
+    }
+
+    /// Custom window chrome: since the native OS titlebar is disabled
+    /// (`with_decorations(false)` in `main.rs`), this draws the app icon, the
+    /// existing File/View/Insert/... menu, a drag-to-move region over the remaining
+    /// empty space, and minimize/maximize/close buttons -- all inside the same top
+    /// strip that used to just hold the menu.
     pub(super) fn render_menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
         let primary_terminal_exe = self.active_terminal_exe();
         let panes_summary: Vec<(String, Timeframe)> = self
@@ -21,41 +41,144 @@ impl AdvancedMetaApp {
         let active_auto_scroll = self.active_pane().chart_state.auto_scroll;
         let active_chart_shift = self.active_pane().chart_state.chart_shift;
         let mut pending_menu_cmd: Option<MenuCommand> = None;
+        let icon_tex = self.titlebar_icon_texture(ctx);
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         egui::Panel::top("menubar").show(ui, |ui| {
-            let menu_state = MenuBarState {
-                active_symbol: &active_sym,
-                timeframe: active_tf,
-                watchlist: &self.watchlist,
-                all_symbols,
-                terminals: &self.terminals,
-                selected_terminal: &self.selected_terminal,
-                primary_terminal: &primary_terminal_exe,
-                multi_slots: &self.multi_slots,
-                show_toolbar: self.show_toolbar,
-                show_drawing_toolbar: self.show_drawing_toolbar,
-                show_status_bar: self.show_status_bar,
-                show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
-                show_accounts: self.right_drawer == RightDrawerTab::Accounts,
-                show_toolbox: self.show_toolbox,
-                theme: self.theme,
-                fullscreen: self.fullscreen,
-                chart_layout: self.chart_layout,
-                panes_summary: &panes_summary,
-                active_pane: active_pane_idx,
-                chart_style: self.chart_style,
-                show_grid: self.show_grid,
-                auto_scroll: active_auto_scroll,
-                chart_shift: active_chart_shift,
-                show_volume: self.show_volume,
-                show_ema20: self.show_ema20,
-                show_ema50: self.show_ema50,
-                show_trade_lines: self.show_trade_lines,
-                hide_sensitive_info: self.hide_sensitive_info,
-            };
-            pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(18.0, 18.0)));
+                ui.add_space(4.0);
+
+                let menu_state = MenuBarState {
+                    active_symbol: &active_sym,
+                    timeframe: active_tf,
+                    watchlist: &self.watchlist,
+                    all_symbols,
+                    terminals: &self.terminals,
+                    selected_terminal: &self.selected_terminal,
+                    primary_terminal: &primary_terminal_exe,
+                    multi_slots: &self.multi_slots,
+                    show_toolbar: self.show_toolbar,
+                    show_drawing_toolbar: self.show_drawing_toolbar,
+                    show_status_bar: self.show_status_bar,
+                    show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
+                    show_accounts: self.right_drawer == RightDrawerTab::Accounts,
+                    show_toolbox: self.show_toolbox,
+                    theme: self.theme,
+                    fullscreen: self.fullscreen,
+                    chart_layout: self.chart_layout,
+                    panes_summary: &panes_summary,
+                    active_pane: active_pane_idx,
+                    chart_style: self.chart_style,
+                    show_grid: self.show_grid,
+                    auto_scroll: active_auto_scroll,
+                    chart_shift: active_chart_shift,
+                    show_volume: self.show_volume,
+                    show_ema20: self.show_ema20,
+                    show_ema50: self.show_ema50,
+                    show_trade_lines: self.show_trade_lines,
+                    hide_sensitive_info: self.hide_sensitive_info,
+                };
+                pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
+
+                // Window buttons (right-aligned) + drag-to-move region filling
+                // whatever empty space is left between the menu and the buttons.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(4.0);
+                    if ui
+                        .button(egui::RichText::new("✕").size(13.0))
+                        .on_hover_text("Close")
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    let max_label = if is_maximized { "🗗" } else { "🗖" };
+                    if ui
+                        .button(egui::RichText::new(max_label).size(13.0))
+                        .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
+                    if ui
+                        .button(egui::RichText::new("🗕").size(13.0))
+                        .on_hover_text("Minimize")
+                        .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+
+                    let drag_rect = ui.available_rect_before_wrap();
+                    let drag_resp = ui.interact(
+                        drag_rect,
+                        ui.scope_id().with("titlebar_drag_region"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    } else if drag_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                });
+            });
         });
+        self.handle_titlebar_edge_resize(ctx);
         if let Some(cmd) = pending_menu_cmd {
             self.handle_menu_command(cmd, ctx);
+        }
+    }
+
+    /// Since the native OS titlebar/decorations are off, winit no longer gives us
+    /// window-edge resize handles for free. Re-implement them with a thin invisible
+    /// border around the whole viewport that starts an OS-driven resize
+    /// (`ViewportCommand::BeginResize`) when pressed near an edge or corner -- the
+    /// same technique egui's own `custom_window_frame` example uses.
+    fn handle_titlebar_edge_resize(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) else {
+            return;
+        };
+        let rect = ctx.viewport_rect();
+        let b = TITLEBAR_RESIZE_BORDER_PX;
+        let north = pos.y <= rect.min.y + b;
+        let south = pos.y >= rect.max.y - b;
+        let west = pos.x <= rect.min.x + b;
+        let east = pos.x >= rect.max.x - b;
+
+        let direction = match (north, south, west, east) {
+            (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+            (true, _, _, true) => Some(egui::ResizeDirection::NorthEast),
+            (_, true, true, _) => Some(egui::ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(egui::ResizeDirection::North),
+            (_, true, _, _) => Some(egui::ResizeDirection::South),
+            (_, _, true, _) => Some(egui::ResizeDirection::West),
+            (_, _, _, true) => Some(egui::ResizeDirection::East),
+            _ => None,
+        };
+        let Some(direction) = direction else {
+            return;
+        };
+
+        let cursor = match direction {
+            egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                egui::CursorIcon::ResizeVertical
+            }
+            egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                egui::CursorIcon::ResizeHorizontal
+            }
+            egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                egui::CursorIcon::ResizeNeSw
+            }
+            egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                egui::CursorIcon::ResizeNwSe
+            }
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
         }
     }
 
