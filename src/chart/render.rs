@@ -1361,6 +1361,38 @@ pub fn render_chart(
                             time: ts,
                             price: p_hover_exact,
                         });
+
+                        if state.magnifier_enabled {
+                            if let Some(lower_tf) = params.magnifier_timeframe {
+                                const MAG_WINDOW: usize = 24;
+                                let mbars = params.magnifier_bars;
+                                let center_idx = if mbars.is_empty() {
+                                    0
+                                } else {
+                                    mbars
+                                        .iter()
+                                        .enumerate()
+                                        .min_by_key(|(_, b)| (b.time - ts).abs())
+                                        .map(|(i, _)| i)
+                                        .unwrap_or(0)
+                                };
+                                let half = MAG_WINDOW / 2;
+                                let start = center_idx.saturating_sub(half);
+                                let end = (center_idx + half).min(mbars.len());
+                                draw::draw_magnifier(
+                                    &painter,
+                                    pos,
+                                    full_rect,
+                                    &mbars[start..end],
+                                    lower_tf,
+                                    params.magnifier_loading,
+                                    params.digits,
+                                    up_color,
+                                    down_color,
+                                    &pal,
+                                );
+                            }
+                        }
                     }
                 }
 

@@ -108,6 +108,18 @@ impl Timeframe {
             Timeframe::W1 => 604800,
         }
     }
+
+    /// The next timeframe down from this one (the previous entry in `ALL`), or `None`
+    /// at the floor (M1). Used by the chart magnifier to pick which lower-timeframe
+    /// candles to show for the time under the cursor.
+    pub fn one_step_lower(self) -> Option<Timeframe> {
+        let idx = Timeframe::ALL.iter().position(|&t| t == self)?;
+        if idx == 0 {
+            None
+        } else {
+            Some(Timeframe::ALL[idx - 1])
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -534,5 +546,19 @@ mod tests {
         assert_eq!(format_candle_countdown(Timeframe::H4, 10800), "03:00:00");
 
         assert_eq!(format_candle_countdown(Timeframe::W1, 2 * 86400 + 3661), "2d 01:01:01");
+    }
+
+    #[test]
+    fn one_step_lower_walks_the_all_chain_and_floors_at_m1() {
+        assert_eq!(Timeframe::W1.one_step_lower(), Some(Timeframe::D1));
+        assert_eq!(Timeframe::D1.one_step_lower(), Some(Timeframe::H4));
+        assert_eq!(Timeframe::H4.one_step_lower(), Some(Timeframe::H1));
+        // H1's lower step lands on the synthetic M45 timeframe, not M30.
+        assert_eq!(Timeframe::H1.one_step_lower(), Some(Timeframe::M45));
+        assert_eq!(Timeframe::M45.one_step_lower(), Some(Timeframe::M30));
+        assert_eq!(Timeframe::M30.one_step_lower(), Some(Timeframe::M15));
+        assert_eq!(Timeframe::M15.one_step_lower(), Some(Timeframe::M5));
+        assert_eq!(Timeframe::M5.one_step_lower(), Some(Timeframe::M1));
+        assert_eq!(Timeframe::M1.one_step_lower(), None);
     }
 }

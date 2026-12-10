@@ -466,3 +466,131 @@ pub(crate) fn draw_auto_pill(painter: &egui::Painter, corner_rect: Rect, auto_pr
     painter.rect_filled(pill_rect, CornerRadius::same(3), auto_bg);
     painter.text(pill_rect.center(), Align2::CENTER_CENTER, "AUTO", FontId::monospace(9.5), auto_fg);
 }
+
+/// Magnifier: a small, non-interactive inset showing a window of `bars` (already the
+/// next timeframe down, pre-selected by the caller) near `anchor` (the hover point),
+/// clamped to stay fully inside `full_rect`. Draws its own local price range and
+/// candlesticks -- not a reuse of `draw_price_series`, since this needs its own
+/// closures/scale scoped to the small inset rather than the main plot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_magnifier(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    full_rect: Rect,
+    bars: &[BarItem],
+    lower_tf: Timeframe,
+    loading: bool,
+    digits: usize,
+    up_color: Color32,
+    down_color: Color32,
+    pal: &ThemePalette,
+) {
+    const W: f32 = 200.0;
+    const H: f32 = 130.0;
+    const GAP: f32 = 16.0;
+    const LABEL_H: f32 = 16.0;
+
+    // Prefer above-right of the cursor; flip to whichever side keeps the whole inset
+    // inside full_rect instead of letting it spill off the pane.
+    let mut min_x = anchor.x + GAP;
+    if min_x + W > full_rect.max.x {
+        min_x = anchor.x - GAP - W;
+    }
+    min_x = min_x.clamp(full_rect.min.x, (full_rect.max.x - W).max(full_rect.min.x));
+
+    let mut min_y = anchor.y - GAP - H;
+    if min_y < full_rect.min.y {
+        min_y = anchor.y + GAP;
+    }
+    min_y = min_y.clamp(full_rect.min.y, (full_rect.max.y - H).max(full_rect.min.y));
+
+    let inset = Rect::from_min_size(Pos2::new(min_x, min_y), egui::Vec2::new(W, H));
+
+    painter.rect_filled(inset, CornerRadius::same(5), pal.hud_bg);
+    painter.rect_stroke(
+        inset,
+        CornerRadius::same(5),
+        Stroke::new(1.2, pal.chart_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let label_rect = Rect::from_min_size(inset.min, egui::Vec2::new(W, LABEL_H));
+    painter.text(
+        Pos2::new(label_rect.min.x + 6.0, label_rect.center().y),
+        Align2::LEFT_CENTER,
+        lower_tf.as_str(),
+        FontId::monospace(10.5),
+        pal.axis_text,
+    );
+
+    let plot = Rect::from_min_max(
+        Pos2::new(inset.min.x + 4.0, label_rect.max.y + 2.0),
+        Pos2::new(inset.max.x - 4.0, inset.max.y - 4.0),
+    );
+
+    if bars.is_empty() {
+        let msg = if loading {
+            format!("Loading {}...", lower_tf.as_str())
+        } else {
+            format!("No {} data", lower_tf.as_str())
+        };
+        painter.text(
+            plot.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(11.0),
+            pal.empty_text,
+        );
+        return;
+    }
+
+    let mut min_p = f64::MAX;
+    let mut max_p = f64::MIN;
+    for b in bars {
+        min_p = min_p.min(b.low);
+        max_p = max_p.max(b.high);
+    }
+    if !(max_p > min_p) {
+        max_p = min_p + 1.0;
+    }
+    let pad = (max_p - min_p) * 0.08;
+    min_p -= pad;
+    max_p += pad;
+    let span = (max_p - min_p).max(1e-9);
+
+    let n = bars.len().max(1);
+    let col_w = plot.width() / n as f32;
+    let body_w = (col_w * 0.6).clamp(1.0, 10.0);
+    let bar_x = |i: usize| -> f32 { plot.min.x + (i as f32 + 0.5) * col_w };
+    let price_to_y = |p: f64| -> f32 {
+        let ratio = ((p - min_p) / span) as f32;
+        plot.max.y - ratio * plot.height()
+    };
+
+    for (i, b) in bars.iter().enumerate() {
+        let x = bar_x(i);
+        let color = if b.close >= b.open { up_color } else { down_color };
+        let y_high = price_to_y(b.high);
+        let y_low = price_to_y(b.low);
+        let y_open = price_to_y(b.open);
+        let y_close = price_to_y(b.close);
+        painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, y_low)], Stroke::new(1.0, color));
+        let top = y_open.min(y_close);
+        let bot = y_open.max(y_close).max(top + 1.0);
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(x - body_w * 0.5, top), Pos2::new(x + body_w * 0.5, bot)),
+            0.0,
+            color,
+        );
+    }
+
+    if let Some(last) = bars.last() {
+        painter.text(
+            Pos2::new(inset.max.x - 4.0, label_rect.center().y),
+            Align2::RIGHT_CENTER,
+            fmt_price(last.close, digits),
+            FontId::monospace(10.0),
+            pal.axis_text,
+        );
+    }
+}

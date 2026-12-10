@@ -26,6 +26,12 @@ pub(super) struct ChartPane {
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,
     pub(super) last_rect: Option<egui::Rect>,
+    /// Lower-timeframe bars fetched for the magnifier (see
+    /// `ChartState::magnifier_enabled`). Fetched once per toggle-on or
+    /// symbol/timeframe change, not continuously live.
+    pub(super) magnifier_bars: Vec<BarItem>,
+    pub(super) magnifier_timeframe: Option<Timeframe>,
+    pub(super) magnifier_loading: bool,
 }
 
 impl ChartPane {
@@ -45,6 +51,9 @@ impl ChartPane {
             symbol_filter: String::new(),
             chart_state: ChartState::default(),
             last_rect: None,
+            magnifier_bars: Vec::new(),
+            magnifier_timeframe: None,
+            magnifier_loading: false,
         }
     }
 
@@ -153,6 +162,32 @@ impl AdvancedMetaApp {
         });
     }
 
+    /// Fetches the next-timeframe-down bars for this pane's magnifier (see
+    /// `ChartState::magnifier_enabled`). No-op if the pane is already at the floor
+    /// timeframe (M1) or not connected. Call once per toggle-on or symbol/timeframe
+    /// change -- the magnifier isn't continuously live-updated.
+    pub(super) fn request_magnifier_bars(&mut self, pane_idx: usize) {
+        if pane_idx >= self.panes.len() || !self.mt5_connected {
+            return;
+        }
+        let Some(lower_tf) = self.panes[pane_idx].timeframe.one_step_lower() else {
+            self.panes[pane_idx].magnifier_timeframe = None;
+            self.panes[pane_idx].magnifier_bars.clear();
+            return;
+        };
+        let req_id = self.next_req_id("mag-bars");
+        let sym = self.panes[pane_idx].symbol.clone();
+        self.panes[pane_idx].magnifier_timeframe = Some(lower_tf);
+        self.panes[pane_idx].magnifier_loading = true;
+        self.worker.send(&DriverCommand::GetBars {
+            request_id: req_id,
+            symbol: sym,
+            timeframe: lower_tf.as_str().to_string(),
+            count: 300,
+            start_pos: 0,
+        });
+    }
+
     pub(super) fn request_all_pane_bars(&mut self) {
         if !self.mt5_connected {
             return;
@@ -204,6 +239,9 @@ impl AdvancedMetaApp {
             self.sync_subscriptions();
         }
         self.request_pane_bars(pane_idx, 0);
+        if self.panes[pane_idx].chart_state.magnifier_enabled {
+            self.request_magnifier_bars(pane_idx);
+        }
     }
 
     pub(super) fn switch_symbol_or_tf(&mut self, symbol: String, tf: Timeframe) {
