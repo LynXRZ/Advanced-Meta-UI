@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 
-use crate::chart::{normalize_split_weights, ChartLayout, ChartState};
+use crate::chart::{normalize_split_weights, ChartLayout, ChartState, MAX_BAR_SPACING, MIN_BAR_SPACING};
 use crate::config::{PaneConfig, SavedDrawing};
 use crate::drawings::ChartDrawing;
 use crate::indicators::infer_digits;
@@ -50,7 +50,7 @@ impl ChartPane {
 
     pub(super) fn from_config(id: u64, cfg: &PaneConfig) -> Self {
         let mut pane = Self::new(id, cfg.symbol.clone(), cfg.timeframe);
-        pane.chart_state.bar_spacing = cfg.bar_spacing.clamp(2.5, 42.0);
+        pane.chart_state.bar_spacing = cfg.bar_spacing.clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
         pane.chart_state.right_offset_bars = cfg.right_offset_bars;
         pane.chart_state.auto_scroll = cfg.auto_scroll;
         pane.chart_state.chart_shift = cfg.chart_shift;

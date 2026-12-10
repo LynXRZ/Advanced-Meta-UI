@@ -4,10 +4,10 @@ use crate::protocol::{BarItem, OrderItem, PositionItem, Timeframe};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
 use super::geometry::{alert_condition_for_price, bar_time_signed, bar_x_signed, should_show_synced_horizontal, sync_chart_dataset_state};
-use super::draw::micro_line_width_for_spacing;
+use super::draw::{candle_body_width_for_spacing, micro_line_width_for_spacing};
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line, find_hovered_trade_line};
 use super::trade_lines::{candle_overlap_opacity, format_order_line_label, format_position_line_label, format_stop_line_label, resolve_right_label_rect, TradeLineSpec};
-use super::{compute_split_sizes, drag_split_pair, normalize_split_weights, ChartLayout, ChartState, SharedCrosshair, TradeDragKind, TradeDragState};
+use super::{compute_split_sizes, drag_split_pair, normalize_split_weights, ChartLayout, ChartState, SharedCrosshair, TradeDragKind, TradeDragState, MIN_BAR_SPACING};
 
 fn sample_position(side: &str, open_price: f64, sl: f64, tp: f64) -> PositionItem {
     PositionItem {
@@ -182,15 +182,40 @@ fn chart_layout_counts_cover_one_through_eight() {
 }
 
 #[test]
-fn micro_line_width_tiers_up_as_spacing_grows_then_hands_off_to_normal_rendering() {
+fn micro_line_width_is_always_fixed_at_1px_then_jumps_straight_to_a_real_candle() {
+    // Below 4px, body vs. wick can't be told apart anyway -- draw a single, always-1px
+    // line (never varying -- see candle_body_width_for_spacing for why it jumps
+    // straight to a real 3px candle instead of stepping through intermediate widths).
+    assert_eq!(micro_line_width_for_spacing(MIN_BAR_SPACING), Some(1.0));
     assert_eq!(micro_line_width_for_spacing(2.5), Some(1.0));
     assert_eq!(micro_line_width_for_spacing(3.99), Some(1.0));
-    assert_eq!(micro_line_width_for_spacing(4.0), Some(3.0));
-    assert_eq!(micro_line_width_for_spacing(6.99), Some(3.0));
-    assert_eq!(micro_line_width_for_spacing(7.0), Some(5.0));
-    assert_eq!(micro_line_width_for_spacing(10.99), Some(5.0));
+    // At and above 4px there's enough room for a real (if small) body+wick candle.
+    assert_eq!(micro_line_width_for_spacing(4.0), None);
     assert_eq!(micro_line_width_for_spacing(11.0), None);
     assert_eq!(micro_line_width_for_spacing(42.0), None);
+}
+
+#[test]
+fn zoomed_all_the_way_out_micro_lines_touch_with_no_gap() {
+    // At the minimum zoom, bar spacing exactly equals the 1px micro-line width, so
+    // adjacent bars touch (gap = spacing - line_width = 0) -- "fully merged" vertical
+    // lines. Above that floor the gap simply grows with bar_spacing (gap = spacing -
+    // 1.0); since the line itself is always exactly 1px, that growth doesn't have the
+    // sub-pixel rounding instability that motivated this whole tier in the first
+    // place (there's never a competing body+wick to misalign against).
+    assert_eq!(MIN_BAR_SPACING, 1.0);
+    assert_eq!(micro_line_width_for_spacing(MIN_BAR_SPACING), Some(1.0));
+}
+
+#[test]
+fn candle_body_width_tiers_up_as_spacing_grows_then_scales_continuously() {
+    assert_eq!(candle_body_width_for_spacing(4.0), 3.0);
+    assert_eq!(candle_body_width_for_spacing(6.99), 3.0);
+    assert_eq!(candle_body_width_for_spacing(7.0), 5.0);
+    assert_eq!(candle_body_width_for_spacing(10.99), 5.0);
+    // From 11px up, it's the plain continuously-scaled width again.
+    assert!((candle_body_width_for_spacing(11.0) - 7.48).abs() < 1e-3);
+    assert!((candle_body_width_for_spacing(42.0) - 24.0).abs() < 1e-3);
 }
 
 #[test]

@@ -53,10 +53,9 @@ pub struct ThemePalette {
     pub axis_text: Color32,
     pub empty_text: Color32,
 
+    /// Pill/badge background for floating price labels (SL/TP/alarm tags over the
+    /// chart). Deliberately distinct from `chart_bg` so these stay readable.
     pub hud_bg: Color32,
-    pub hud_border: Color32,
-    pub hud_title: Color32,
-    pub hud_subtitle: Color32,
 
     pub crosshair_stroke: Color32,
     pub crosshair_badge_bg: Color32,
@@ -128,10 +127,9 @@ impl ThemePalette {
             axis_text: Color32::from_rgb(148, 163, 168),
             empty_text: Color32::from_rgb(139, 152, 171),
 
-            hud_bg: Color32::from_rgba_unmultiplied(11, 14, 20, 220),
-            hud_border: Color32::from_rgba_unmultiplied(148, 163, 184, 36),
-            hud_title: Color32::from_rgb(230, 237, 243),
-            hud_subtitle: Color32::from_rgb(148, 163, 184),
+            // Deliberately distinct from chart_bg (11,14,20) so price-label pills
+            // stay readable against the candles behind them.
+            hud_bg: Color32::from_rgb(22, 28, 42),
 
             crosshair_stroke: Color32::from_rgba_unmultiplied(56, 189, 248, 120),
             crosshair_badge_bg: Color32::from_rgb(30, 41, 59),
@@ -196,10 +194,9 @@ impl ThemePalette {
             axis_text: Color32::from_rgb(71, 85, 105),
             empty_text: Color32::from_rgb(100, 116, 139),
 
-            hud_bg: Color32::from_rgba_unmultiplied(248, 250, 252, 236),
-            hud_border: Color32::from_rgba_unmultiplied(100, 116, 139, 64),
-            hud_title: Color32::from_rgb(15, 23, 42),
-            hud_subtitle: Color32::from_rgb(71, 85, 105),
+            // Deliberately distinct from chart_bg (pure white) -- see the dark-theme
+            // comment above.
+            hud_bg: Color32::from_rgb(230, 236, 245),
 
             crosshair_stroke: Color32::from_rgba_unmultiplied(2, 132, 199, 135),
             crosshair_badge_bg: Color32::from_rgb(30, 41, 59),

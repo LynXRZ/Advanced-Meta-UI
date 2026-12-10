@@ -20,6 +20,8 @@ impl AdvancedMetaApp {
             show_ema20: self.show_ema20,
             show_ema50: self.show_ema50,
             show_trade_lines: self.show_trade_lines,
+            show_chart_ohlc: self.show_chart_ohlc,
+            show_chart_bid_ask: self.show_chart_bid_ask,
             chart_hover_mode: self.chart_hover_mode,
             chart_hover_style: self.chart_hover_style,
             hide_sensitive_info: self.hide_sensitive_info,

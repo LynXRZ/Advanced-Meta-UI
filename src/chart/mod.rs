@@ -18,6 +18,13 @@ use crate::protocol::{BarItem, OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::AppTheme;
 use crate::toolbox::{AlertCondition, PriceAlert};
 
+/// Zoomed all the way out, bars sit exactly as wide as the smallest micro-candle line
+/// (see `draw::micro_line_width_for_spacing`), so adjacent bars touch with no gap --
+/// the "fully merged" look one more zoom-out step past a visible 1px gap.
+pub const MIN_BAR_SPACING: f32 = 1.0;
+/// Zoomed all the way in.
+pub const MAX_BAR_SPACING: f32 = 42.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ChartStyle {
     Bars,
@@ -321,7 +328,6 @@ pub struct ChartParams<'a> {
     pub show_ema50: bool,
     pub show_trade_lines: bool,
     pub hide_sensitive_info: bool,
-    pub loading_history: bool,
     pub empty_status: Option<&'a str>,
     pub can_retry: bool,
     pub theme: AppTheme,

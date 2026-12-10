@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::chart::{normalize_split_weights, ChartLayout, ChartStyle};
+use crate::chart::{normalize_split_weights, ChartLayout, ChartStyle, MAX_BAR_SPACING, MIN_BAR_SPACING};
 use crate::drawings::DrawingGeometry;
 use crate::multi_account::BroadcastLotMode;
 use crate::protocol::{BridgeMode, Timeframe};
@@ -126,6 +126,10 @@ pub struct WorkspaceConfig {
     pub show_ema20: bool,
     pub show_ema50: bool,
     pub show_trade_lines: bool,
+    /// Whether the pane header shows O/H/L/C/V for the latest bar.
+    pub show_chart_ohlc: bool,
+    /// Whether the pane header shows live Bid/Ask/Spread.
+    pub show_chart_bid_ask: bool,
     pub chart_hover_mode: bool,
     pub chart_hover_style: ChartHoverStyle,
     pub hide_sensitive_info: bool,
@@ -180,6 +184,8 @@ impl Default for WorkspaceConfig {
             show_ema20: true,
             show_ema50: false,
             show_trade_lines: true,
+            show_chart_ohlc: true,
+            show_chart_bid_ask: false,
             chart_hover_mode: false,
             chart_hover_style: ChartHoverStyle::Classic,
             hide_sensitive_info: false,
@@ -249,7 +255,7 @@ impl WorkspaceConfig {
             if !pane.bar_spacing.is_finite() {
                 pane.bar_spacing = 9.0;
             }
-            pane.bar_spacing = pane.bar_spacing.clamp(2.5, 42.0);
+            pane.bar_spacing = pane.bar_spacing.clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
             if !pane.right_offset_bars.is_finite() {
                 pane.right_offset_bars = -4.0;
             }
@@ -275,7 +281,7 @@ impl WorkspaceConfig {
                 if pane.symbol.trim().is_empty() {
                     pane.symbol = "EURUSD".into();
                 }
-                pane.bar_spacing = pane.bar_spacing.clamp(2.5, 42.0);
+                pane.bar_spacing = pane.bar_spacing.clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
             }
             true
         });
@@ -410,6 +416,8 @@ mod tests {
             show_ema20: false,
             show_ema50: true,
             show_trade_lines: true,
+            show_chart_ohlc: false,
+            show_chart_bid_ask: true,
             chart_hover_mode: true,
             chart_hover_style: ChartHoverStyle::Popup,
             hide_sensitive_info: true,
@@ -490,6 +498,8 @@ mod tests {
         assert!((loaded.right_drawer_width - 310.0).abs() < 1e-4);
         assert!(loaded.toolbox_minimized);
         assert_eq!(loaded.toolbox_tab, ToolboxTab::History);
+        assert!(!loaded.show_chart_ohlc);
+        assert!(loaded.show_chart_bid_ask);
         assert!(loaded.chart_hover_mode);
         assert_eq!(loaded.chart_hover_style, ChartHoverStyle::Popup);
         assert!(loaded.hide_sensitive_info);
