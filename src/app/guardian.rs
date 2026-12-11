@@ -95,6 +95,58 @@ fn check_breach(current: f64, limit: f64) -> bool {
     limit > 0.0 && current >= limit
 }
 
+/// Pure breach-computation core of `recompute_guardian_breaches`: given the
+/// account's current equity (if known), today's realized P&L, and any active
+/// cooldown, decides which breaches are currently active -- independently, so
+/// more than one can be true at once (e.g. Daily Loss AND Daily Drawdown
+/// together). Doesn't touch `self`, so it's directly testable with fabricated
+/// inputs and an injected clock.
+fn compute_breaches(
+    cfg: &GuardianConfig,
+    account_equity: Option<f64>,
+    reference_balance: f64,
+    realized_pnl_today: f64,
+    cooldown_until: Option<Instant>,
+    now: Instant,
+) -> Vec<GuardianBreach> {
+    let mut breaches = Vec::new();
+    if let Some(equity) = account_equity {
+        if cfg.daily_loss_enabled {
+            let limit = resolve_limit_dollar(cfg.daily_loss_mode, reference_balance);
+            let current = -realized_pnl_today;
+            if check_breach(current, limit) {
+                breaches.push(GuardianBreach::DailyLoss { limit, current });
+            }
+        }
+        if cfg.daily_drawdown_enabled {
+            let limit = resolve_limit_dollar(cfg.daily_drawdown_mode, reference_balance);
+            let current = reference_balance - equity;
+            if check_breach(current, limit) {
+                breaches.push(GuardianBreach::DailyDrawdown { limit, current });
+            }
+        }
+    }
+    if cfg.cooldown_enabled {
+        if let Some(until) = cooldown_until {
+            if until > now {
+                let remaining_secs = until.saturating_duration_since(now).as_secs() as i64;
+                breaches.push(GuardianBreach::Cooldown { remaining_secs });
+            }
+        }
+    }
+    breaches
+}
+
+/// Whether the current breach list is severe enough to trigger active
+/// enforcement (closing positions) in Block mode. A Cooldown-only breach still
+/// blocks new orders via `guardian_block_reason`, but doesn't by itself close
+/// anything that's already open.
+fn breach_triggers_closure(breaches: &[GuardianBreach]) -> bool {
+    breaches
+        .iter()
+        .any(|b| matches!(b, GuardianBreach::DailyLoss { .. } | GuardianBreach::DailyDrawdown { .. }))
+}
+
 /// Whether a position's stop-loss got riskier: removed entirely (`0.0`), or moved
 /// further from entry in the direction that increases potential loss. `side` is
 /// MT5's `"BUY"`/`"SELL"` convention. A tightened (safer) SL, or an unchanged one,
@@ -245,9 +297,7 @@ impl AdvancedMetaApp {
         self.guardian_state.close_requested.retain(|t| live_tickets.contains(t));
         self.guardian_state.sl_revert_sent_at.retain(|t, _| live_tickets.contains(t));
 
-        let breached = self.guardian_state.breaches.iter().any(|b| {
-            matches!(b, GuardianBreach::DailyLoss { .. } | GuardianBreach::DailyDrawdown { .. })
-        });
+        let breached = breach_triggers_closure(&self.guardian_state.breaches);
 
         let positions = self.positions.clone();
         let now = Instant::now();
@@ -332,41 +382,32 @@ impl AdvancedMetaApp {
     }
 
     fn recompute_guardian_breaches(&mut self) {
-        let mut breaches = Vec::new();
         if !self.guardian_config.enabled {
-            self.guardian_state.breaches = breaches;
+            self.guardian_state.breaches = Vec::new();
             return;
         }
-        let cfg = self.guardian_config;
-        if let Some(account) = &self.account {
-            let reference_balance = self.guardian_state.day_start_balance.unwrap_or(account.balance);
-            if cfg.daily_loss_enabled {
-                let limit = resolve_limit_dollar(cfg.daily_loss_mode, reference_balance);
-                let current = -self.guardian_state.realized_pnl_today;
-                if check_breach(current, limit) {
-                    breaches.push(GuardianBreach::DailyLoss { limit, current });
-                }
-            }
-            if cfg.daily_drawdown_enabled {
-                let limit = resolve_limit_dollar(cfg.daily_drawdown_mode, reference_balance);
-                let current = reference_balance - account.equity;
-                if check_breach(current, limit) {
-                    breaches.push(GuardianBreach::DailyDrawdown { limit, current });
-                }
+        let now = Instant::now();
+        // Clearing an expired cooldown is a state mutation, kept here rather than
+        // in the pure `compute_breaches` below.
+        if let Some(until) = self.guardian_state.cooldown_until {
+            if until <= now {
+                self.guardian_state.cooldown_until = None;
             }
         }
-        if cfg.cooldown_enabled {
-            if let Some(until) = self.guardian_state.cooldown_until {
-                let now = Instant::now();
-                if until > now {
-                    let remaining_secs = until.saturating_duration_since(now).as_secs() as i64;
-                    breaches.push(GuardianBreach::Cooldown { remaining_secs });
-                } else {
-                    self.guardian_state.cooldown_until = None;
-                }
-            }
-        }
-        self.guardian_state.breaches = breaches;
+        let reference_balance = self
+            .guardian_state
+            .day_start_balance
+            .or_else(|| self.account.as_ref().map(|a| a.balance))
+            .unwrap_or(0.0);
+        let equity = self.account.as_ref().map(|a| a.equity);
+        self.guardian_state.breaches = compute_breaches(
+            &self.guardian_config,
+            equity,
+            reference_balance,
+            self.guardian_state.realized_pnl_today,
+            self.guardian_state.cooldown_until,
+            now,
+        );
     }
 
     /// `None` unless Guardian is enabled, in Block mode, and currently breached.
@@ -884,5 +925,115 @@ mod tests {
         assert_eq!(plan.to_revert, vec![(1, 1.0950, 1.1100)]);
         assert_eq!(plan.to_close, vec![(2, CloseReason::NoStopLoss)]);
         assert_eq!(approved.get(&3), Some(&1.0500));
+    }
+
+    // --- compute_breaches / breach_triggers_closure scenarios ---
+
+    fn cfg_with_limits(daily_loss: bool, daily_drawdown: bool, cooldown: bool) -> GuardianConfig {
+        let mut c = GuardianConfig::default();
+        c.daily_loss_enabled = daily_loss;
+        c.daily_loss_mode = GuardianLimitMode::Dollar(100.0);
+        c.daily_drawdown_enabled = daily_drawdown;
+        c.daily_drawdown_mode = GuardianLimitMode::Dollar(200.0);
+        c.cooldown_enabled = cooldown;
+        c
+    }
+
+    #[test]
+    fn daily_loss_and_daily_drawdown_can_breach_simultaneously() {
+        let cfg = cfg_with_limits(true, true, false);
+        // Reference balance 10_000; realized loss of 150 (> 100 limit) AND
+        // equity down to 9_700, i.e. a 300 drawdown from reference (> 200 limit).
+        let breaches = compute_breaches(&cfg, Some(9_700.0), 10_000.0, -150.0, None, Instant::now());
+        assert_eq!(breaches.len(), 2);
+        assert!(breaches.iter().any(|b| matches!(b, GuardianBreach::DailyLoss { .. })));
+        assert!(breaches.iter().any(|b| matches!(b, GuardianBreach::DailyDrawdown { .. })));
+        // Both being active simultaneously must still trigger enforcement.
+        assert!(breach_triggers_closure(&breaches));
+    }
+
+    #[test]
+    fn only_one_of_daily_loss_or_drawdown_breaching_is_reported_alone() {
+        let cfg = cfg_with_limits(true, true, false);
+        // Realized loss of only 50 (under the 100 limit); equity unchanged (no drawdown).
+        let breaches = compute_breaches(&cfg, Some(10_000.0), 10_000.0, -50.0, None, Instant::now());
+        assert!(breaches.is_empty());
+        assert!(!breach_triggers_closure(&breaches));
+    }
+
+    #[test]
+    fn cooldown_only_breach_does_not_trigger_close_all() {
+        let cfg = cfg_with_limits(false, false, true);
+        let now = Instant::now();
+        let breaches = compute_breaches(&cfg, Some(10_000.0), 10_000.0, 0.0, Some(now + Duration::from_secs(300)), now);
+        assert_eq!(breaches.len(), 1);
+        assert!(matches!(breaches[0], GuardianBreach::Cooldown { .. }));
+        // A cooldown alone must still block new orders (checked elsewhere via
+        // guardian_block_reason, which only needs a non-empty breach list) but
+        // must NOT, by itself, close anything already open.
+        assert!(!breach_triggers_closure(&breaches));
+
+        // Also confirm it doesn't flip to true even when combined with an
+        // unrelated, non-breaching loss/drawdown check.
+        let cfg2 = cfg_with_limits(true, true, true);
+        let breaches2 = compute_breaches(&cfg2, Some(10_000.0), 10_000.0, 0.0, Some(now + Duration::from_secs(300)), now);
+        assert_eq!(breaches2.len(), 1);
+        assert!(!breach_triggers_closure(&breaches2));
+    }
+
+    #[test]
+    fn expired_cooldown_produces_no_breach() {
+        let cfg = cfg_with_limits(false, false, true);
+        let now = Instant::now();
+        let breaches = compute_breaches(&cfg, Some(10_000.0), 10_000.0, 0.0, Some(now - Duration::from_secs(1)), now);
+        assert!(breaches.is_empty());
+    }
+
+    #[test]
+    fn no_account_means_no_loss_or_drawdown_breach_even_if_realized_pnl_is_very_negative() {
+        let cfg = cfg_with_limits(true, true, false);
+        let breaches = compute_breaches(&cfg, None, 10_000.0, -5_000.0, None, Instant::now());
+        assert!(breaches.is_empty());
+    }
+
+    // --- all three enforcement mechanisms together, with pre-existing state ---
+
+    #[test]
+    fn breach_overrides_in_progress_sl_tracking_for_every_position() {
+        let cfg = cfg_with(true, true); // require_sl + protect_sl both on
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+
+        // Build up real in-progress state across three positions while not breached:
+        // ticket 1 gets an approved SL baseline, ticket 2 starts a no-SL warning,
+        // ticket 3 is healthy from the start.
+        let positions = vec![
+            pos(1, "BUY", 1.0950, 1.1100),
+            pos(2, "SELL", 0.0, 0.0),
+            pos(3, "BUY", 1.0500, 1.2000),
+        ];
+        let plan0 = plan_guardian_enforcement(&positions, &cfg, false, t0, &mut approved, &mut warned);
+        assert_eq!(plan0.new_no_sl_warnings, vec![2]);
+        assert!(approved.contains_key(&1));
+        assert!(approved.contains_key(&3));
+        assert!(warned.contains_key(&2));
+
+        // Now a daily loss/drawdown breach fires, well before ticket 2's grace
+        // period would have expired and with ticket 1's SL untouched. Every
+        // position must be closed, and nothing should also get a revert or a
+        // fresh no-SL warning in this same pass.
+        let plan1 = plan_guardian_enforcement(
+            &positions,
+            &cfg,
+            true,
+            t0 + Duration::from_secs(5),
+            &mut approved,
+            &mut warned,
+        );
+        assert_eq!(plan1.to_close.len(), 3);
+        assert!(plan1.to_close.iter().all(|(_, r)| *r == CloseReason::Breach));
+        assert!(plan1.to_revert.is_empty());
+        assert!(plan1.new_no_sl_warnings.is_empty());
     }
 }
