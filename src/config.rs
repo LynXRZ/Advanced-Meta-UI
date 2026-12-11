@@ -80,6 +80,12 @@ pub struct GuardianConfig {
     pub daily_drawdown_value: f64,
     pub cooldown_enabled: bool,
     pub cooldown_minutes: u32,
+    /// In Block mode, close any open position that has no stop-loss ~60s after
+    /// first being noticed (with a warning logged at the start of the grace period).
+    pub require_sl_enabled: bool,
+    /// In Block mode, revert a position's stop-loss back to the last-approved value
+    /// if it's later removed or moved to a riskier price than that.
+    pub protect_sl_enabled: bool,
 }
 
 impl Default for GuardianConfig {
@@ -95,6 +101,8 @@ impl Default for GuardianConfig {
             daily_drawdown_value: 5.0,
             cooldown_enabled: false,
             cooldown_minutes: 15,
+            require_sl_enabled: false,
+            protect_sl_enabled: false,
         }
     }
 }
@@ -554,6 +562,8 @@ mod tests {
                 daily_drawdown_value: 8.0,
                 cooldown_enabled: true,
                 cooldown_minutes: 20,
+                require_sl_enabled: true,
+                protect_sl_enabled: true,
             },
         };
 
@@ -627,6 +637,8 @@ mod tests {
         );
         assert!(loaded.guardian_config.cooldown_enabled);
         assert_eq!(loaded.guardian_config.cooldown_minutes, 20);
+        assert!(loaded.guardian_config.require_sl_enabled);
+        assert!(loaded.guardian_config.protect_sl_enabled);
     }
 
     #[test]
