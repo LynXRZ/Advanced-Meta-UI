@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use chrono::{Local, NaiveDate};
 use eframe::egui::{self, RichText};
 
-use crate::config::{GuardianLimitMode, GuardianMode};
-use crate::protocol::{DriverCommand, HistoryDealItem};
+use crate::config::{GuardianConfig, GuardianLimitMode, GuardianMode};
+use crate::protocol::{DriverCommand, HistoryDealItem, PositionItem};
 use crate::theme::ThemePalette;
 use crate::toolbox::ToolboxAction;
 
@@ -110,6 +110,85 @@ fn sl_is_worse(side: &str, approved: f64, new: f64) -> bool {
     }
 }
 
+/// Why Guardian decided to close a position, purely for the log message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CloseReason {
+    Breach,
+    NoStopLoss,
+}
+
+/// Pure decision core of Guardian's active enforcement: given the current open
+/// positions, config, and breach state, decides what to close/revert/warn about.
+/// Mutates `approved_sl`/`no_sl_warned_at` (the only state that needs to persist
+/// across polls) but does nothing network- or UI-related -- that's left to the
+/// caller, which is what makes this trivially unit-testable with fabricated
+/// `PositionItem`s and an injected `now`.
+#[derive(Debug, Default, PartialEq)]
+struct EnforcementPlan {
+    to_close: Vec<(u64, CloseReason)>,
+    to_revert: Vec<(u64, f64, f64)>, // (ticket, sl, tp)
+    new_no_sl_warnings: Vec<u64>,
+}
+
+fn plan_guardian_enforcement(
+    positions: &[PositionItem],
+    cfg: &GuardianConfig,
+    breached: bool,
+    now: Instant,
+    approved_sl: &mut HashMap<u64, f64>,
+    no_sl_warned_at: &mut HashMap<u64, Instant>,
+) -> EnforcementPlan {
+    let mut plan = EnforcementPlan::default();
+    for pos in positions {
+        if breached {
+            plan.to_close.push((pos.ticket, CloseReason::Breach));
+            continue;
+        }
+
+        if pos.sl == 0.0 {
+            // Prefer restoring a known-good SL immediately over just starting
+            // the require-SL countdown, if one was ever approved for this ticket.
+            if cfg.protect_sl_enabled {
+                if let Some(&approved) = approved_sl.get(&pos.ticket) {
+                    plan.to_revert.push((pos.ticket, approved, pos.tp));
+                    continue;
+                }
+            }
+            if cfg.require_sl_enabled {
+                let is_new = !no_sl_warned_at.contains_key(&pos.ticket);
+                let warned_at = *no_sl_warned_at.entry(pos.ticket).or_insert(now);
+                if now.duration_since(warned_at) >= REQUIRE_SL_GRACE {
+                    plan.to_close.push((pos.ticket, CloseReason::NoStopLoss));
+                } else if is_new {
+                    plan.new_no_sl_warnings.push(pos.ticket);
+                }
+            }
+            continue;
+        }
+
+        // SL is present and non-zero: cancel any pending no-SL grace timer.
+        no_sl_warned_at.remove(&pos.ticket);
+
+        if !cfg.protect_sl_enabled {
+            continue;
+        }
+        match approved_sl.get(&pos.ticket).copied() {
+            None => {
+                approved_sl.insert(pos.ticket, pos.sl);
+            }
+            Some(approved) => {
+                if sl_is_worse(&pos.side, approved, pos.sl) {
+                    plan.to_revert.push((pos.ticket, approved, pos.tp));
+                } else if pos.sl != approved {
+                    // Tightened (safer) -- raise the approved baseline.
+                    approved_sl.insert(pos.ticket, pos.sl);
+                }
+            }
+        }
+    }
+    plan
+}
+
 impl AdvancedMetaApp {
     /// Once-per-frame, self-throttled Guardian tick: handles local-day rollover,
     /// sends the periodic background history poll (used to detect realized P&L
@@ -171,57 +250,17 @@ impl AdvancedMetaApp {
         });
 
         let positions = self.positions.clone();
-        let mut to_close: Vec<u64> = Vec::new();
-        let mut to_revert: Vec<(u64, f64, f64)> = Vec::new(); // (ticket, sl, tp)
-        let mut warn_no_sl: Vec<u64> = Vec::new();
+        let now = Instant::now();
+        let plan = plan_guardian_enforcement(
+            &positions,
+            &self.guardian_config,
+            breached,
+            now,
+            &mut self.guardian_state.approved_sl,
+            &mut self.guardian_state.no_sl_warned_at,
+        );
 
-        for pos in &positions {
-            if breached {
-                to_close.push(pos.ticket);
-                continue;
-            }
-
-            if pos.sl == 0.0 {
-                if self.guardian_config.require_sl_enabled {
-                    let now = Instant::now();
-                    let is_new = !self.guardian_state.no_sl_warned_at.contains_key(&pos.ticket);
-                    let warned_at = *self
-                        .guardian_state
-                        .no_sl_warned_at
-                        .entry(pos.ticket)
-                        .or_insert(now);
-                    if now.duration_since(warned_at) >= REQUIRE_SL_GRACE {
-                        to_close.push(pos.ticket);
-                    } else if is_new {
-                        warn_no_sl.push(pos.ticket);
-                    }
-                }
-                // No approved baseline to protect while there's no SL at all.
-                continue;
-            }
-
-            // SL is present and non-zero: cancel any pending no-SL grace timer.
-            self.guardian_state.no_sl_warned_at.remove(&pos.ticket);
-
-            if !self.guardian_config.protect_sl_enabled {
-                continue;
-            }
-            match self.guardian_state.approved_sl.get(&pos.ticket).copied() {
-                None => {
-                    self.guardian_state.approved_sl.insert(pos.ticket, pos.sl);
-                }
-                Some(approved) => {
-                    if sl_is_worse(&pos.side, approved, pos.sl) {
-                        to_revert.push((pos.ticket, approved, pos.tp));
-                    } else if pos.sl != approved {
-                        // Tightened (safer) -- raise the approved baseline.
-                        self.guardian_state.approved_sl.insert(pos.ticket, pos.sl);
-                    }
-                }
-            }
-        }
-
-        for ticket in warn_no_sl {
+        for ticket in plan.new_no_sl_warnings {
             self.push_log(
                 "Guardian",
                 format!(
@@ -232,26 +271,24 @@ impl AdvancedMetaApp {
             );
         }
 
-        for ticket in to_close {
+        for (ticket, reason) in plan.to_close {
             if !self.guardian_state.close_requested.insert(ticket) {
                 continue;
             }
-            let reason = if breached {
-                "a daily loss/drawdown limit was breached"
-            } else {
-                "it had no stop-loss within the grace period"
+            let reason_txt = match reason {
+                CloseReason::Breach => "a daily loss/drawdown limit was breached",
+                CloseReason::NoStopLoss => "it had no stop-loss within the grace period",
             };
             self.push_log(
                 "Guardian",
-                format!("Closing position #{ticket}: {reason}."),
+                format!("Closing position #{ticket}: {reason_txt}."),
                 false,
                 true,
             );
             self.handle_toolbox_action(ToolboxAction::ClosePosition(ticket));
         }
 
-        for (ticket, sl, tp) in to_revert {
-            let now = Instant::now();
+        for (ticket, sl, tp) in plan.to_revert {
             let should_send = self
                 .guardian_state
                 .sl_revert_sent_at
@@ -504,6 +541,32 @@ impl AdvancedMetaApp {
 mod tests {
     use super::*;
 
+    fn pos(ticket: u64, side: &str, sl: f64, tp: f64) -> PositionItem {
+        PositionItem {
+            ticket,
+            symbol: "EURUSD".into(),
+            side: side.into(),
+            volume: 0.1,
+            open_price: 1.1000,
+            current_price: 1.1000,
+            sl,
+            tp,
+            profit: 0.0,
+            swap: 0.0,
+            open_time: 0,
+            comment: String::new(),
+            tick_value: 1.0,
+            tick_size: 0.0001,
+        }
+    }
+
+    fn cfg_with(require_sl: bool, protect_sl: bool) -> GuardianConfig {
+        let mut c = GuardianConfig::default();
+        c.require_sl_enabled = require_sl;
+        c.protect_sl_enabled = protect_sl;
+        c
+    }
+
     fn deal(ticket: u64, entry: &str, profit: f64, commission: f64, swap: f64) -> HistoryDealItem {
         HistoryDealItem {
             ticket,
@@ -607,5 +670,219 @@ mod tests {
     fn sl_is_worse_unchanged_is_not_worse() {
         assert!(!sl_is_worse("BUY", 1.1000, 1.1000));
         assert!(!sl_is_worse("SELL", 1.1000, 1.1000));
+    }
+
+    // --- plan_guardian_enforcement scenarios ---
+
+    #[test]
+    fn breach_closes_every_open_position_regardless_of_sl_state() {
+        let positions = vec![pos(1, "BUY", 1.0950, 1.1100), pos(2, "SELL", 0.0, 0.0)];
+        let cfg = cfg_with(true, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let plan = plan_guardian_enforcement(&positions, &cfg, true, Instant::now(), &mut approved, &mut warned);
+        assert_eq!(plan.to_close.len(), 2);
+        assert!(plan.to_close.iter().all(|(_, r)| *r == CloseReason::Breach));
+        assert!(plan.to_revert.is_empty());
+        assert!(plan.new_no_sl_warnings.is_empty());
+    }
+
+    #[test]
+    fn no_breach_and_rules_disabled_does_nothing() {
+        let positions = vec![pos(1, "BUY", 0.0, 0.0)];
+        let cfg = cfg_with(false, false);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let plan = plan_guardian_enforcement(&positions, &cfg, false, Instant::now(), &mut approved, &mut warned);
+        assert_eq!(plan, EnforcementPlan::default());
+        assert!(approved.is_empty());
+        assert!(warned.is_empty());
+    }
+
+    #[test]
+    fn require_sl_warns_once_on_first_sight_then_closes_after_grace() {
+        let positions = vec![pos(1, "BUY", 0.0, 0.0)];
+        let cfg = cfg_with(true, false);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+
+        let plan1 = plan_guardian_enforcement(&positions, &cfg, false, t0, &mut approved, &mut warned);
+        assert_eq!(plan1.new_no_sl_warnings, vec![1]);
+        assert!(plan1.to_close.is_empty());
+
+        // Still within the grace period: no repeat warning, no close yet.
+        let plan2 = plan_guardian_enforcement(&positions, &cfg, false, t0 + Duration::from_secs(30), &mut approved, &mut warned);
+        assert!(plan2.new_no_sl_warnings.is_empty());
+        assert!(plan2.to_close.is_empty());
+
+        // Past the 60s grace period: closes, citing no-stop-loss.
+        let plan3 = plan_guardian_enforcement(&positions, &cfg, false, t0 + Duration::from_secs(61), &mut approved, &mut warned);
+        assert_eq!(plan3.to_close, vec![(1, CloseReason::NoStopLoss)]);
+    }
+
+    #[test]
+    fn require_sl_disabled_ignores_missing_sl_entirely() {
+        let positions = vec![pos(1, "BUY", 0.0, 0.0)];
+        let cfg = cfg_with(false, false);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        for elapsed in [0, 30, 120] {
+            let plan = plan_guardian_enforcement(&positions, &cfg, false, t0 + Duration::from_secs(elapsed), &mut approved, &mut warned);
+            assert!(plan.to_close.is_empty());
+            assert!(plan.new_no_sl_warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn sl_added_before_grace_expires_clears_the_warning_and_never_closes() {
+        let cfg = cfg_with(true, false);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+
+        let no_sl = vec![pos(1, "BUY", 0.0, 0.0)];
+        plan_guardian_enforcement(&no_sl, &cfg, false, t0, &mut approved, &mut warned);
+        assert!(warned.contains_key(&1));
+
+        // SL gets added at t0+10s, well before the 60s grace period would elapse.
+        let with_sl = vec![pos(1, "BUY", 1.0950, 0.0)];
+        let plan = plan_guardian_enforcement(&with_sl, &cfg, false, t0 + Duration::from_secs(10), &mut approved, &mut warned);
+        assert!(plan.to_close.is_empty());
+        assert!(!warned.contains_key(&1));
+
+        // Even well past where the original countdown would have fired, it's not closed.
+        let plan2 = plan_guardian_enforcement(&with_sl, &cfg, false, t0 + Duration::from_secs(90), &mut approved, &mut warned);
+        assert!(plan2.to_close.is_empty());
+    }
+
+    #[test]
+    fn protect_sl_establishes_baseline_on_first_sight_without_acting() {
+        let positions = vec![pos(1, "BUY", 1.0950, 1.1100)];
+        let cfg = cfg_with(false, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let plan = plan_guardian_enforcement(&positions, &cfg, false, Instant::now(), &mut approved, &mut warned);
+        assert!(plan.to_revert.is_empty());
+        assert_eq!(approved.get(&1), Some(&1.0950));
+    }
+
+    #[test]
+    fn protect_sl_reverts_buy_position_sl_loosened() {
+        let cfg = cfg_with(false, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        plan_guardian_enforcement(&[pos(1, "BUY", 1.0950, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+
+        // SL moved further away (lower) from entry -- riskier for a BUY.
+        let plan = plan_guardian_enforcement(&[pos(1, "BUY", 1.0900, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert_eq!(plan.to_revert, vec![(1, 1.0950, 1.1100)]);
+    }
+
+    #[test]
+    fn protect_sl_reverts_sell_position_sl_loosened() {
+        let cfg = cfg_with(false, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        plan_guardian_enforcement(&[pos(1, "SELL", 1.1050, 1.0900)], &cfg, false, t0, &mut approved, &mut warned);
+
+        // SL moved further away (higher) from entry -- riskier for a SELL.
+        let plan = plan_guardian_enforcement(&[pos(1, "SELL", 1.1100, 1.0900)], &cfg, false, t0, &mut approved, &mut warned);
+        assert_eq!(plan.to_revert, vec![(1, 1.1050, 1.0900)]);
+    }
+
+    #[test]
+    fn protect_sl_tightened_raises_the_baseline_without_reverting() {
+        let cfg = cfg_with(false, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        plan_guardian_enforcement(&[pos(1, "BUY", 1.0950, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+
+        // SL tightened (raised closer to entry) -- safer, should just update the baseline.
+        let plan = plan_guardian_enforcement(&[pos(1, "BUY", 1.0980, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert!(plan.to_revert.is_empty());
+        assert_eq!(approved.get(&1), Some(&1.0980));
+    }
+
+    #[test]
+    fn protect_sl_reverts_immediately_when_sl_fully_removed() {
+        let cfg = cfg_with(true, true); // both rules on
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        plan_guardian_enforcement(&[pos(1, "BUY", 1.0950, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+
+        // SL removed entirely: protect-SL should restore it immediately, NOT fall
+        // through to the require-SL 60s countdown (it already knows the right value).
+        let plan = plan_guardian_enforcement(&[pos(1, "BUY", 0.0, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert_eq!(plan.to_revert, vec![(1, 1.0950, 1.1100)]);
+        assert!(plan.to_close.is_empty());
+        assert!(plan.new_no_sl_warnings.is_empty());
+        assert!(!warned.contains_key(&1));
+    }
+
+    #[test]
+    fn protect_sl_disabled_never_reverts_even_when_loosened() {
+        let cfg = cfg_with(false, false);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        plan_guardian_enforcement(&[pos(1, "BUY", 1.0950, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert!(approved.is_empty()); // never tracked since the rule is off
+
+        let plan = plan_guardian_enforcement(&[pos(1, "BUY", 1.0800, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert!(plan.to_revert.is_empty());
+    }
+
+    #[test]
+    fn removed_sl_with_no_prior_baseline_falls_back_to_require_sl_countdown() {
+        // protect_sl is on but this ticket was never seen with a real SL before,
+        // so there's nothing to revert to -- require-SL's countdown should still apply.
+        let cfg = cfg_with(true, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        let plan = plan_guardian_enforcement(&[pos(1, "BUY", 0.0, 0.0)], &cfg, false, t0, &mut approved, &mut warned);
+        assert!(plan.to_revert.is_empty());
+        assert_eq!(plan.new_no_sl_warnings, vec![1]);
+    }
+
+    #[test]
+    fn multiple_positions_are_handled_independently_in_one_pass() {
+        let cfg = cfg_with(true, true);
+        let mut approved = HashMap::new();
+        let mut warned = HashMap::new();
+        let t0 = Instant::now();
+        // Ticket 1: establishes a baseline. Ticket 2: starts a no-SL warning.
+        plan_guardian_enforcement(
+            &[pos(1, "BUY", 1.0950, 1.1100), pos(2, "SELL", 0.0, 0.0)],
+            &cfg,
+            false,
+            t0,
+            &mut approved,
+            &mut warned,
+        );
+
+        // Ticket 1's SL loosened; ticket 2 still has no SL and grace has expired;
+        // ticket 3 is a brand-new, healthy position.
+        let plan = plan_guardian_enforcement(
+            &[
+                pos(1, "BUY", 1.0900, 1.1100),
+                pos(2, "SELL", 0.0, 0.0),
+                pos(3, "BUY", 1.0500, 1.2000),
+            ],
+            &cfg,
+            false,
+            t0 + Duration::from_secs(61),
+            &mut approved,
+            &mut warned,
+        );
+        assert_eq!(plan.to_revert, vec![(1, 1.0950, 1.1100)]);
+        assert_eq!(plan.to_close, vec![(2, CloseReason::NoStopLoss)]);
+        assert_eq!(approved.get(&3), Some(&1.0500));
     }
 }
