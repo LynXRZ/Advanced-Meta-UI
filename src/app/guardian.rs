@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate};
@@ -7,8 +7,17 @@ use eframe::egui::{self, RichText};
 use crate::config::{GuardianLimitMode, GuardianMode};
 use crate::protocol::{DriverCommand, HistoryDealItem};
 use crate::theme::ThemePalette;
+use crate::toolbox::ToolboxAction;
 
 use super::AdvancedMetaApp;
+
+/// Grace period given to a stop-loss-less open position before Guardian closes it,
+/// when `require_sl_enabled` is on. Fixed rather than configurable -- "about 1 minute."
+const REQUIRE_SL_GRACE: Duration = Duration::from_secs(60);
+
+/// Minimum spacing between repeated `ModifyPosition` reverts for the same ticket,
+/// so a slow broker round-trip doesn't cause a flood of redundant modify requests.
+const SL_REVERT_DEBOUNCE: Duration = Duration::from_secs(3);
 
 /// Runtime-only Guardian state -- not persisted (unlike `GuardianConfig`, which
 /// holds the user's settings). Rebuilt/derived every frame from the account
@@ -22,6 +31,14 @@ pub(super) struct GuardianRuntimeState {
     pub(super) cooldown_until: Option<Instant>,
     pub(super) last_guardian_poll_at: Option<Instant>,
     pub(super) breaches: Vec<GuardianBreach>,
+    /// Last Guardian-approved stop-loss per open position ticket (protect-SL rule).
+    pub(super) approved_sl: HashMap<u64, f64>,
+    /// When a currently SL-less position's close-in-60s grace period started.
+    pub(super) no_sl_warned_at: HashMap<u64, Instant>,
+    /// Tickets a close has already been requested for -- avoids re-sending every frame.
+    pub(super) close_requested: HashSet<u64>,
+    /// Last time an SL revert was sent for a ticket -- debounces repeated reverts.
+    pub(super) sl_revert_sent_at: HashMap<u64, Instant>,
 }
 
 /// A currently-active Guardian breach, used both for the right-drawer status
@@ -78,6 +95,21 @@ fn check_breach(current: f64, limit: f64) -> bool {
     limit > 0.0 && current >= limit
 }
 
+/// Whether a position's stop-loss got riskier: removed entirely (`0.0`), or moved
+/// further from entry in the direction that increases potential loss. `side` is
+/// MT5's `"BUY"`/`"SELL"` convention. A tightened (safer) SL, or an unchanged one,
+/// is not "worse".
+fn sl_is_worse(side: &str, approved: f64, new: f64) -> bool {
+    if new == 0.0 {
+        return true;
+    }
+    if side.eq_ignore_ascii_case("BUY") {
+        new < approved
+    } else {
+        new > approved
+    }
+}
+
 impl AdvancedMetaApp {
     /// Once-per-frame, self-throttled Guardian tick: handles local-day rollover,
     /// sends the periodic background history poll (used to detect realized P&L
@@ -115,6 +147,129 @@ impl AdvancedMetaApp {
             .map(|a| a.balance - self.guardian_state.realized_pnl_today);
 
         self.recompute_guardian_breaches();
+        self.enforce_guardian_actions();
+    }
+
+    /// Active enforcement: closing positions on breach, requiring a stop-loss, and
+    /// protecting an existing stop-loss from being loosened or removed. Only ever
+    /// takes action in Block mode -- Warning mode (or Guardian disabled) is purely
+    /// informational, this is a no-op.
+    fn enforce_guardian_actions(&mut self) {
+        if !self.guardian_config.enabled || self.guardian_config.mode != GuardianMode::Block {
+            return;
+        }
+
+        // Stale-state sweep: drop tracking for any ticket no longer open.
+        let live_tickets: HashSet<u64> = self.positions.iter().map(|p| p.ticket).collect();
+        self.guardian_state.approved_sl.retain(|t, _| live_tickets.contains(t));
+        self.guardian_state.no_sl_warned_at.retain(|t, _| live_tickets.contains(t));
+        self.guardian_state.close_requested.retain(|t| live_tickets.contains(t));
+        self.guardian_state.sl_revert_sent_at.retain(|t, _| live_tickets.contains(t));
+
+        let breached = self.guardian_state.breaches.iter().any(|b| {
+            matches!(b, GuardianBreach::DailyLoss { .. } | GuardianBreach::DailyDrawdown { .. })
+        });
+
+        let positions = self.positions.clone();
+        let mut to_close: Vec<u64> = Vec::new();
+        let mut to_revert: Vec<(u64, f64, f64)> = Vec::new(); // (ticket, sl, tp)
+        let mut warn_no_sl: Vec<u64> = Vec::new();
+
+        for pos in &positions {
+            if breached {
+                to_close.push(pos.ticket);
+                continue;
+            }
+
+            if pos.sl == 0.0 {
+                if self.guardian_config.require_sl_enabled {
+                    let now = Instant::now();
+                    let is_new = !self.guardian_state.no_sl_warned_at.contains_key(&pos.ticket);
+                    let warned_at = *self
+                        .guardian_state
+                        .no_sl_warned_at
+                        .entry(pos.ticket)
+                        .or_insert(now);
+                    if now.duration_since(warned_at) >= REQUIRE_SL_GRACE {
+                        to_close.push(pos.ticket);
+                    } else if is_new {
+                        warn_no_sl.push(pos.ticket);
+                    }
+                }
+                // No approved baseline to protect while there's no SL at all.
+                continue;
+            }
+
+            // SL is present and non-zero: cancel any pending no-SL grace timer.
+            self.guardian_state.no_sl_warned_at.remove(&pos.ticket);
+
+            if !self.guardian_config.protect_sl_enabled {
+                continue;
+            }
+            match self.guardian_state.approved_sl.get(&pos.ticket).copied() {
+                None => {
+                    self.guardian_state.approved_sl.insert(pos.ticket, pos.sl);
+                }
+                Some(approved) => {
+                    if sl_is_worse(&pos.side, approved, pos.sl) {
+                        to_revert.push((pos.ticket, approved, pos.tp));
+                    } else if pos.sl != approved {
+                        // Tightened (safer) -- raise the approved baseline.
+                        self.guardian_state.approved_sl.insert(pos.ticket, pos.sl);
+                    }
+                }
+            }
+        }
+
+        for ticket in warn_no_sl {
+            self.push_log(
+                "Guardian",
+                format!(
+                    "Position #{ticket} has no stop-loss -- it will be closed automatically in ~60s unless one is set."
+                ),
+                false,
+                true,
+            );
+        }
+
+        for ticket in to_close {
+            if !self.guardian_state.close_requested.insert(ticket) {
+                continue;
+            }
+            let reason = if breached {
+                "a daily loss/drawdown limit was breached"
+            } else {
+                "it had no stop-loss within the grace period"
+            };
+            self.push_log(
+                "Guardian",
+                format!("Closing position #{ticket}: {reason}."),
+                false,
+                true,
+            );
+            self.handle_toolbox_action(ToolboxAction::ClosePosition(ticket));
+        }
+
+        for (ticket, sl, tp) in to_revert {
+            let now = Instant::now();
+            let should_send = self
+                .guardian_state
+                .sl_revert_sent_at
+                .get(&ticket)
+                .map(|at| now.duration_since(*at) >= SL_REVERT_DEBOUNCE)
+                .unwrap_or(true);
+            if !should_send {
+                continue;
+            }
+            self.guardian_state.sl_revert_sent_at.insert(ticket, now);
+            self.push_log(
+                "Guardian",
+                format!("Position #{ticket}'s stop-loss was loosened or removed -- reverting it to ${sl:.5}."),
+                false,
+                true,
+            );
+            self.handle_toolbox_action(ToolboxAction::ModifyPosition { ticket, sl, tp });
+        }
     }
 
     /// Routes a Guardian-tagged `DriverEvent::History` response: recomputes
@@ -321,6 +476,27 @@ impl AdvancedMetaApp {
                 );
             }
         }
+        ui.add_space(4.0);
+        ui.separator();
+
+        // --- Require Stop-Loss ---
+        ui.label(RichText::new("Require Stop-Loss").strong());
+        ui.checkbox(&mut self.guardian_config.require_sl_enabled, "Enabled");
+        ui.weak("Block mode only: any open position without an SL is closed ~60s after being noticed, with a warning logged first.");
+        if !self.guardian_state.no_sl_warned_at.is_empty() {
+            let now = Instant::now();
+            for (ticket, warned_at) in &self.guardian_state.no_sl_warned_at {
+                let remaining = REQUIRE_SL_GRACE.saturating_sub(now.duration_since(*warned_at)).as_secs();
+                ui.colored_label(pal.warn_fg, format!("  #{ticket}: no SL, closing in {remaining}s"));
+            }
+        }
+        ui.add_space(4.0);
+        ui.separator();
+
+        // --- Protect Stop-Loss ---
+        ui.label(RichText::new("Protect Stop-Loss").strong());
+        ui.checkbox(&mut self.guardian_config.protect_sl_enabled, "Enabled");
+        ui.weak("Block mode only: if an existing position's SL is loosened or removed, Guardian reverts it back to the last-approved value.");
     }
 }
 
@@ -400,5 +576,36 @@ mod tests {
         // A non-positive limit means the check is effectively off.
         assert!(!check_breach(1_000_000.0, 0.0));
         assert!(!check_breach(1_000_000.0, -5.0));
+    }
+
+    #[test]
+    fn sl_is_worse_buy_lowered_is_worse() {
+        assert!(sl_is_worse("BUY", 1.1000, 1.0950));
+    }
+
+    #[test]
+    fn sl_is_worse_buy_raised_is_not_worse() {
+        assert!(!sl_is_worse("BUY", 1.1000, 1.1050));
+    }
+
+    #[test]
+    fn sl_is_worse_buy_removed_is_worse() {
+        assert!(sl_is_worse("BUY", 1.1000, 0.0));
+    }
+
+    #[test]
+    fn sl_is_worse_sell_raised_is_worse() {
+        assert!(sl_is_worse("SELL", 1.1000, 1.1050));
+    }
+
+    #[test]
+    fn sl_is_worse_sell_lowered_is_not_worse() {
+        assert!(!sl_is_worse("SELL", 1.1000, 1.0950));
+    }
+
+    #[test]
+    fn sl_is_worse_unchanged_is_not_worse() {
+        assert!(!sl_is_worse("BUY", 1.1000, 1.1000));
+        assert!(!sl_is_worse("SELL", 1.1000, 1.1000));
     }
 }
