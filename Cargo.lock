@@ -134,6 +134,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tray-icon",
  "windows-sys 0.59.0",
  "winres",
 ]
