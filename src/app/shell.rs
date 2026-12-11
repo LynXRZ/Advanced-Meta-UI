@@ -590,6 +590,7 @@ impl AdvancedMetaApp {
         }
         if let Some(lang) = chosen_language {
             self.language = lang;
+            self.refresh_tray_language();
         }
         if let Some(mode) = chosen_bridge_mode {
             self.apply_bridge_mode(mode);

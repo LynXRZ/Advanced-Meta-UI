@@ -1370,6 +1370,10 @@ pub struct GuardianStrings {
     pub protect_sl_hint: &'static str,
     pub close_reason_breach: &'static str,
     pub close_reason_no_sl: &'static str,
+    pub tray_show: &'static str,
+    pub tray_exit: &'static str,
+    pub tray_tooltip: &'static str,
+    pub minimized_to_tray_log: &'static str,
 }
 
 const GUARDIAN_EN: GuardianStrings = GuardianStrings {
@@ -1396,6 +1400,10 @@ const GUARDIAN_EN: GuardianStrings = GuardianStrings {
     protect_sl_hint: "Block mode only: if an existing position's SL is loosened or removed, Guardian reverts it back to the last-approved value.",
     close_reason_breach: "a daily loss/drawdown limit was breached",
     close_reason_no_sl: "it had no stop-loss within the grace period",
+    tray_show: "Show",
+    tray_exit: "Exit",
+    tray_tooltip: "Advanced Meta UI (Guardian active)",
+    minimized_to_tray_log: "Guardian is active: minimized to tray instead of closing. Use the tray icon's Exit to quit.",
 };
 
 const GUARDIAN_TR: GuardianStrings = GuardianStrings {
@@ -1422,6 +1430,10 @@ const GUARDIAN_TR: GuardianStrings = GuardianStrings {
     protect_sl_hint: "Sadece Engelle modunda: mevcut bir pozisyonun SL'si gevşetilir veya kaldırılırsa, Guardian onu son onaylanan değere geri döndürür.",
     close_reason_breach: "bir günlük zarar/düşüş limiti ihlal edildi",
     close_reason_no_sl: "koruma süresi içinde zarar durdur (SL) ayarlanmadı",
+    tray_show: "Göster",
+    tray_exit: "Çıkış",
+    tray_tooltip: "Advanced Meta UI (Guardian etkin)",
+    minimized_to_tray_log: "Guardian etkin: pencere kapatılmak yerine sistem tepsisine küçültüldü. Çıkmak için tepsi simgesindeki Çıkış seçeneğini kullanın.",
 };
 
 /// `GuardianBreach::DailyLoss` description, e.g. "daily loss limit reached ($150.00 / $100.00 limit)".

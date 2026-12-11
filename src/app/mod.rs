@@ -10,8 +10,11 @@ mod persistence;
 mod shell;
 mod side_panels;
 mod toolbox_panel;
+mod tray;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicIsize};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
@@ -179,6 +182,17 @@ pub struct AdvancedMetaApp {
     /// Lazily-created egui texture for the custom titlebar's app icon (there's no
     /// native OS titlebar anymore, so the icon is drawn as part of the menu bar).
     titlebar_icon: Option<egui::TextureHandle>,
+
+    /// System tray icon, present only while Guardian is enabled (see `tray.rs`).
+    tray_icon: Option<tray_icon::TrayIcon>,
+    tray_show_item: Option<tray_icon::menu::MenuItem>,
+    tray_exit_item: Option<tray_icon::menu::MenuItem>,
+    /// Set by the tray menu's own "Exit" item to bypass the minimize-to-tray redirect
+    /// and let a pending `ViewportCommand::Close` actually close the app.
+    tray_allow_exit: Arc<AtomicBool>,
+    tray_hidden: Arc<AtomicBool>,
+    tray_hwnd: Arc<AtomicIsize>,
+    tray_menu_on_left_click: bool,
 }
 
 impl AdvancedMetaApp {
@@ -334,6 +348,13 @@ impl AdvancedMetaApp {
             guardian_config: cfg.guardian_config,
             guardian_state: GuardianRuntimeState::default(),
             titlebar_icon: None,
+            tray_icon: None,
+            tray_show_item: None,
+            tray_exit_item: None,
+            tray_allow_exit: Arc::new(AtomicBool::new(false)),
+            tray_hidden: Arc::new(AtomicBool::new(false)),
+            tray_hwnd: Arc::new(AtomicIsize::new(tray::extract_hwnd(cc))),
+            tray_menu_on_left_click: true,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
         // (it's an independent process so this app closing never takes it down).
@@ -438,6 +459,9 @@ impl eframe::App for AdvancedMetaApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_native_theme_and_viewport(&ctx, frame);
+        self.sync_tray_icon(&ctx);
+        self.sync_tray_click_mode(&ctx);
+        self.intercept_close_request(&ctx);
 
         self.drain_worker_events();
         self.drain_multi_events();
