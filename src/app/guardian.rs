@@ -98,6 +98,27 @@ fn check_breach(current: f64, limit: f64) -> bool {
     limit > 0.0 && current >= limit
 }
 
+/// How much of the post-win cooldown is still outstanding for a deal that closed at
+/// `deal_time` (unix seconds), anchored to when the deal actually closed rather than
+/// to whenever Guardian happens to notice it. Without this, an app restart (or simply
+/// enabling Guardian) well after an earlier win today would restart a *fresh*
+/// full-length cooldown counted from "now", even though most or all of the cooldown
+/// window had already elapsed. Returns `None` if the cooldown for this deal is
+/// already fully spent.
+fn cooldown_candidate(
+    deal_time: i64,
+    now_unix: i64,
+    now_instant: Instant,
+    cooldown_minutes: u64,
+) -> Option<Instant> {
+    let elapsed_secs = (now_unix - deal_time).max(0) as u64;
+    let total_secs = cooldown_minutes * 60;
+    if elapsed_secs >= total_secs {
+        return None;
+    }
+    Some(now_instant + Duration::from_secs(total_secs - elapsed_secs))
+}
+
 /// Pure breach-computation core of `recompute_guardian_breaches`: given the
 /// account's current equity (if known), today's realized P&L, and any active
 /// cooldown, decides which breaches are currently active -- independently, so
@@ -355,6 +376,8 @@ impl AdvancedMetaApp {
     pub(super) fn handle_guardian_history(&mut self, deals: Vec<HistoryDealItem>) {
         self.guardian_state.realized_pnl_today = sum_net_realized_pnl(&deals);
         let cooldown_minutes = self.guardian_config.cooldown_minutes.max(1) as u64;
+        let now_instant = Instant::now();
+        let now_unix = Local::now().timestamp();
         for deal in &deals {
             let is_new = self.guardian_state.seen_deal_tickets.insert(deal.ticket);
             if !is_new {
@@ -363,8 +386,15 @@ impl AdvancedMetaApp {
             if deal.entry == "OUT" && self.guardian_config.cooldown_enabled {
                 let net = deal.profit + deal.commission + deal.swap;
                 if net > 0.0 {
-                    self.guardian_state.cooldown_until =
-                        Some(Instant::now() + Duration::from_secs(cooldown_minutes * 60));
+                    if let Some(candidate) =
+                        cooldown_candidate(deal.time, now_unix, now_instant, cooldown_minutes)
+                    {
+                        self.guardian_state.cooldown_until = Some(
+                            self.guardian_state
+                                .cooldown_until
+                                .map_or(candidate, |existing| existing.max(candidate)),
+                        );
+                    }
                 }
             }
         }
@@ -672,6 +702,47 @@ mod tests {
         // A non-positive limit means the check is effectively off.
         assert!(!check_breach(1_000_000.0, 0.0));
         assert!(!check_breach(1_000_000.0, -5.0));
+    }
+
+    #[test]
+    fn cooldown_candidate_fresh_win_gets_the_full_window() {
+        let now_instant = Instant::now();
+        let now_unix = 1_000_000i64;
+        let candidate = cooldown_candidate(now_unix, now_unix, now_instant, 20);
+        assert_eq!(candidate, Some(now_instant + Duration::from_secs(20 * 60)));
+    }
+
+    #[test]
+    fn cooldown_candidate_old_win_gets_only_the_remaining_time() {
+        // Deal closed 5 minutes (300s) before "now"; a 20-minute cooldown has 15
+        // minutes left, not a fresh 20.
+        let now_instant = Instant::now();
+        let now_unix = 1_000_300i64;
+        let deal_time = 1_000_000i64;
+        let candidate = cooldown_candidate(deal_time, now_unix, now_instant, 20);
+        assert_eq!(candidate, Some(now_instant + Duration::from_secs(15 * 60)));
+    }
+
+    #[test]
+    fn cooldown_candidate_already_expired_win_yields_none() {
+        // Deal closed well over an hour ago; a 20-minute cooldown is long over,
+        // e.g. an app restart (or enabling Guardian) hours after an old win must
+        // not resurrect a cooldown for it.
+        let now_instant = Instant::now();
+        let now_unix = 1_010_000i64;
+        let deal_time = 1_000_000i64;
+        assert_eq!(cooldown_candidate(deal_time, now_unix, now_instant, 20), None);
+    }
+
+    #[test]
+    fn cooldown_candidate_future_deal_time_is_clamped_not_negative() {
+        // Defensive: a deal timestamped slightly ahead of "now" (clock skew) must
+        // not be treated as "elapsed_secs" underflowing into a huge number.
+        let now_instant = Instant::now();
+        let now_unix = 1_000_000i64;
+        let deal_time = 1_000_050i64;
+        let candidate = cooldown_candidate(deal_time, now_unix, now_instant, 20);
+        assert_eq!(candidate, Some(now_instant + Duration::from_secs(20 * 60)));
     }
 
     #[test]

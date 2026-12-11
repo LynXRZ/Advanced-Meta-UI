@@ -853,7 +853,7 @@ def handle_get_history(cmd: dict[str, Any]) -> None:
     days = int(cmd.get("days", 30))
     now_dt = datetime.now()
     if days == 0:
-        from_dt = datetime(now_dt.year, now_dt.month, now_dt.day) - timedelta(days=1)
+        from_dt = datetime(now_dt.year, now_dt.month, now_dt.day)
     else:
         from_dt = now_dt - timedelta(days=max(1, days))
     to_dt = now_dt + timedelta(days=2)

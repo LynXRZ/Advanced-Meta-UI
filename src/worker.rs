@@ -1282,7 +1282,7 @@ impl WorkerBridge {
                                     .and_local_timezone(chrono::Local)
                                     .single()
                                     .unwrap_or(now_dt);
-                                (midnight - chrono::Duration::days(1)).timestamp()
+                                midnight.timestamp()
                             } else {
                                 (now_dt - chrono::Duration::days(i64::from(days.max(1)))).timestamp()
                             };
