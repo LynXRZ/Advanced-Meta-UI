@@ -241,6 +241,7 @@ impl AdvancedMetaApp {
                 journal_logs: &self.journal_logs,
                 app_logs: &self.app_logs,
                 hide_sensitive_info: self.hide_sensitive_info,
+                lang: self.language,
             };
 
             if self.toolbox_minimized {

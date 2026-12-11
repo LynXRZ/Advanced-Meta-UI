@@ -34,6 +34,7 @@ impl AdvancedMetaApp {
             order_kind: self.order_kind,
             order_volume: self.order_volume.clone(),
             theme: self.theme,
+            language: self.language,
             alarm_sound: self.alarm_sound,
             show_toolbar: self.show_toolbar,
             show_drawing_toolbar: self.show_drawing_toolbar,

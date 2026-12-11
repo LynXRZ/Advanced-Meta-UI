@@ -1,5 +1,9 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke};
 
+use crate::i18n::{
+    chart_alarm_armed_label, chart_alarm_drag_label, chart_alarm_paused_label, chart_auto_pill_label,
+    chart_magnifier_loading, chart_magnifier_no_data, Language,
+};
 use crate::protocol::{candle_countdown_seconds, format_candle_countdown, BarItem, TickItem, Timeframe};
 use crate::theme::{contrast_text, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
@@ -356,6 +360,7 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     digits: usize,
     price_to_y: FY,
     pal: &ThemePalette,
+    lang: Language,
 ) {
     for a in alerts {
         if !a.symbol.eq_ignore_ascii_case(symbol)
@@ -393,11 +398,11 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         );
 
         let tag = if let Some(ad) = active_drag {
-            format!("Alarm -> {}", fmt_price(ad.preview_price, digits))
+            chart_alarm_drag_label(lang, &fmt_price(ad.preview_price, digits))
         } else if a.enabled {
-            format!("Alarm {} {}", a.condition.label(), fmt_price(display_price, digits))
+            chart_alarm_armed_label(lang, a.condition.label(), &fmt_price(display_price, digits))
         } else {
-            format!("Alarm (Paused) {}", fmt_price(display_price, digits))
+            chart_alarm_paused_label(lang, &fmt_price(display_price, digits))
         };
         plot_painter.text(
             Pos2::new((plot_rect.max.x - 26.0).max(plot_rect.min.x + 8.0), y - 6.0),
@@ -459,12 +464,24 @@ pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
     }
 }
 
-pub(crate) fn draw_auto_pill(painter: &egui::Painter, corner_rect: Rect, auto_price_scale: bool, pal: &ThemePalette) {
+pub(crate) fn draw_auto_pill(
+    painter: &egui::Painter,
+    corner_rect: Rect,
+    auto_price_scale: bool,
+    pal: &ThemePalette,
+    lang: Language,
+) {
     let auto_bg = if auto_price_scale { pal.auto_pill_bg_on } else { pal.auto_pill_bg_off };
     let auto_fg = if auto_price_scale { pal.auto_pill_fg_on } else { pal.auto_pill_fg_off };
     let pill_rect = corner_rect.shrink(3.0);
     painter.rect_filled(pill_rect, CornerRadius::same(3), auto_bg);
-    painter.text(pill_rect.center(), Align2::CENTER_CENTER, "AUTO", FontId::monospace(9.5), auto_fg);
+    painter.text(
+        pill_rect.center(),
+        Align2::CENTER_CENTER,
+        chart_auto_pill_label(lang),
+        FontId::monospace(9.5),
+        auto_fg,
+    );
 }
 
 /// Magnifier: a small, non-interactive inset showing a window of `bars` (already the
@@ -484,6 +501,7 @@ pub(crate) fn draw_magnifier(
     up_color: Color32,
     down_color: Color32,
     pal: &ThemePalette,
+    lang: Language,
 ) {
     const W: f32 = 200.0;
     const H: f32 = 130.0;
@@ -530,9 +548,9 @@ pub(crate) fn draw_magnifier(
 
     if bars.is_empty() {
         let msg = if loading {
-            format!("Loading {}...", lower_tf.as_str())
+            chart_magnifier_loading(lang, lower_tf.as_str())
         } else {
-            format!("No {} data", lower_tf.as_str())
+            chart_magnifier_no_data(lang, lower_tf.as_str())
         };
         painter.text(
             plot.center(),

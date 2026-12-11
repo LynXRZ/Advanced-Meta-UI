@@ -5,6 +5,11 @@ use chrono::{Local, NaiveDate};
 use eframe::egui::{self, RichText};
 
 use crate::config::{GuardianConfig, GuardianLimitMode, GuardianMode};
+use crate::i18n::{
+    closing_position_msg, cooldown_active_line, cooldown_breach_desc, daily_drawdown_breach_desc,
+    daily_loss_breach_desc, floating_drawdown_line, guardian_block_reason_msg, no_sl_countdown_line,
+    no_sl_warning_msg, realized_today_line, sl_reverted_msg, Language,
+};
 use crate::protocol::{DriverCommand, HistoryDealItem, PositionItem};
 use crate::theme::ThemePalette;
 use crate::toolbox::ToolboxAction;
@@ -51,17 +56,15 @@ pub(super) enum GuardianBreach {
 }
 
 impl GuardianBreach {
-    fn describe(&self) -> String {
+    fn describe(&self, lang: Language) -> String {
         match self {
-            GuardianBreach::DailyLoss { limit, current } => {
-                format!("daily loss limit reached (${current:.2} / ${limit:.2} limit)")
-            }
+            GuardianBreach::DailyLoss { limit, current } => daily_loss_breach_desc(lang, *current, *limit),
             GuardianBreach::DailyDrawdown { limit, current } => {
-                format!("daily drawdown limit reached (${current:.2} / ${limit:.2} limit)")
+                daily_drawdown_breach_desc(lang, *current, *limit)
             }
             GuardianBreach::Cooldown { remaining_secs } => {
                 let mins = ((*remaining_secs).max(0) + 59) / 60;
-                format!("post-win cooldown active ({mins}m remaining)")
+                cooldown_breach_desc(lang, mins)
             }
         }
     }
@@ -310,15 +313,11 @@ impl AdvancedMetaApp {
             &mut self.guardian_state.no_sl_warned_at,
         );
 
+        let lang = self.language;
+        let tag = self.s().tags.guardian;
+
         for ticket in plan.new_no_sl_warnings {
-            self.push_log(
-                "Guardian",
-                format!(
-                    "Position #{ticket} has no stop-loss -- it will be closed automatically in ~60s unless one is set."
-                ),
-                false,
-                true,
-            );
+            self.push_log(tag, no_sl_warning_msg(lang, ticket), false, true);
         }
 
         for (ticket, reason) in plan.to_close {
@@ -326,15 +325,10 @@ impl AdvancedMetaApp {
                 continue;
             }
             let reason_txt = match reason {
-                CloseReason::Breach => "a daily loss/drawdown limit was breached",
-                CloseReason::NoStopLoss => "it had no stop-loss within the grace period",
+                CloseReason::Breach => self.s().guardian.close_reason_breach,
+                CloseReason::NoStopLoss => self.s().guardian.close_reason_no_sl,
             };
-            self.push_log(
-                "Guardian",
-                format!("Closing position #{ticket}: {reason_txt}."),
-                false,
-                true,
-            );
+            self.push_log(tag, closing_position_msg(lang, ticket, reason_txt), false, true);
             self.handle_toolbox_action(ToolboxAction::ClosePosition(ticket));
         }
 
@@ -349,12 +343,7 @@ impl AdvancedMetaApp {
                 continue;
             }
             self.guardian_state.sl_revert_sent_at.insert(ticket, now);
-            self.push_log(
-                "Guardian",
-                format!("Position #{ticket}'s stop-loss was loosened or removed -- reverting it to ${sl:.5}."),
-                false,
-                true,
-            );
+            self.push_log(tag, sl_reverted_msg(lang, ticket, sl), false, true);
             self.handle_toolbox_action(ToolboxAction::ModifyPosition { ticket, sl, tp });
         }
     }
@@ -420,26 +409,29 @@ impl AdvancedMetaApp {
         if self.guardian_state.breaches.is_empty() {
             return None;
         }
-        let parts: Vec<String> = self.guardian_state.breaches.iter().map(GuardianBreach::describe).collect();
-        Some(format!("Guardian: {}", parts.join("; ")))
+        let lang = self.language;
+        let parts: Vec<String> = self.guardian_state.breaches.iter().map(|b| b.describe(lang)).collect();
+        Some(guardian_block_reason_msg(lang, &parts.join("; ")))
     }
 
     pub(super) fn render_right_guardian(&mut self, ui: &mut egui::Ui) {
         let pal = ThemePalette::for_theme(self.theme);
+        let lang = self.language;
+        let s = self.s();
 
-        ui.checkbox(&mut self.guardian_config.enabled, "Enable Guardian");
+        ui.checkbox(&mut self.guardian_config.enabled, s.guardian.enable_guardian);
         ui.horizontal(|ui| {
-            ui.label("Mode:");
+            ui.label(s.guardian.mode_label);
             if ui
-                .selectable_label(self.guardian_config.mode == GuardianMode::Warning, "Warning")
-                .on_hover_text("Shows a breach but doesn't stop trading")
+                .selectable_label(self.guardian_config.mode == GuardianMode::Warning, s.guardian.mode_warning)
+                .on_hover_text(s.guardian.mode_warning_hover)
                 .clicked()
             {
                 self.guardian_config.mode = GuardianMode::Warning;
             }
             if ui
-                .selectable_label(self.guardian_config.mode == GuardianMode::Block, "Block")
-                .on_hover_text("Refuses to submit new orders while breached")
+                .selectable_label(self.guardian_config.mode == GuardianMode::Block, s.guardian.mode_block)
+                .on_hover_text(s.guardian.mode_block_hover)
                 .clicked()
             {
                 self.guardian_config.mode = GuardianMode::Block;
@@ -449,18 +441,18 @@ impl AdvancedMetaApp {
         ui.separator();
 
         if !self.guardian_config.enabled {
-            ui.weak("Guardian is disabled.");
+            ui.weak(s.guardian.disabled_hint);
         } else if self.guardian_state.breaches.is_empty() {
-            ui.colored_label(pal.ok_fg, "All clear");
+            ui.colored_label(pal.ok_fg, s.guardian.all_clear);
         } else if self.guardian_config.mode == GuardianMode::Block {
-            ui.colored_label(pal.err_fg, "Blocked:");
+            ui.colored_label(pal.err_fg, s.guardian.blocked_heading);
             for b in &self.guardian_state.breaches {
-                ui.colored_label(pal.err_fg, format!("  - {}", b.describe()));
+                ui.colored_label(pal.err_fg, format!("  - {}", b.describe(lang)));
             }
         } else {
-            ui.colored_label(pal.warn_fg, "Warning:");
+            ui.colored_label(pal.warn_fg, s.guardian.warning_heading);
             for b in &self.guardian_state.breaches {
-                ui.colored_label(pal.warn_fg, format!("  - {}", b.describe()));
+                ui.colored_label(pal.warn_fg, format!("  - {}", b.describe(lang)));
             }
         }
         ui.separator();
@@ -471,14 +463,14 @@ impl AdvancedMetaApp {
             .or_else(|| self.account.as_ref().map(|a| a.balance));
 
         // --- Daily Loss Limit ---
-        ui.label(RichText::new("Daily Loss Limit").strong());
-        ui.checkbox(&mut self.guardian_config.daily_loss_enabled, "Enabled");
+        ui.label(RichText::new(s.guardian.daily_loss_heading).strong());
+        ui.checkbox(&mut self.guardian_config.daily_loss_enabled, s.guardian.enabled_checkbox);
         ui.horizontal(|ui| {
-            if ui.selectable_label(self.guardian_config.daily_loss_mode.is_percent(), "%").clicked() {
+            if ui.selectable_label(self.guardian_config.daily_loss_mode.is_percent(), s.guardian.percent_label).clicked() {
                 self.guardian_config.daily_loss_mode =
                     GuardianLimitMode::Percent(self.guardian_config.daily_loss_mode.value());
             }
-            if ui.selectable_label(!self.guardian_config.daily_loss_mode.is_percent(), "$").clicked() {
+            if ui.selectable_label(!self.guardian_config.daily_loss_mode.is_percent(), s.guardian.dollar_label).clicked() {
                 self.guardian_config.daily_loss_mode =
                     GuardianLimitMode::Dollar(self.guardian_config.daily_loss_mode.value());
             }
@@ -495,24 +487,24 @@ impl AdvancedMetaApp {
         if let Some(reference) = reference_balance {
             let limit = resolve_limit_dollar(self.guardian_config.daily_loss_mode, reference);
             let current = -self.guardian_state.realized_pnl_today;
-            ui.weak(format!("Realized today: ${current:.2}  (limit ${limit:.2})"));
+            ui.weak(realized_today_line(lang, current, limit));
         }
         ui.add_space(4.0);
         ui.separator();
 
         // --- Daily Floating Drawdown Limit ---
-        ui.label(RichText::new("Daily Floating Drawdown").strong());
-        ui.checkbox(&mut self.guardian_config.daily_drawdown_enabled, "Enabled");
+        ui.label(RichText::new(s.guardian.daily_drawdown_heading).strong());
+        ui.checkbox(&mut self.guardian_config.daily_drawdown_enabled, s.guardian.enabled_checkbox);
         ui.horizontal(|ui| {
             if ui
-                .selectable_label(self.guardian_config.daily_drawdown_mode.is_percent(), "%")
+                .selectable_label(self.guardian_config.daily_drawdown_mode.is_percent(), s.guardian.percent_label)
                 .clicked()
             {
                 self.guardian_config.daily_drawdown_mode =
                     GuardianLimitMode::Percent(self.guardian_config.daily_drawdown_mode.value());
             }
             if ui
-                .selectable_label(!self.guardian_config.daily_drawdown_mode.is_percent(), "$")
+                .selectable_label(!self.guardian_config.daily_drawdown_mode.is_percent(), s.guardian.dollar_label)
                 .clicked()
             {
                 self.guardian_config.daily_drawdown_mode =
@@ -532,16 +524,16 @@ impl AdvancedMetaApp {
         if let (Some(reference), Some(account)) = (reference_balance, &self.account) {
             let limit = resolve_limit_dollar(self.guardian_config.daily_drawdown_mode, reference);
             let current = reference - account.equity;
-            ui.weak(format!("Floating drawdown: ${current:.2}  (limit ${limit:.2})"));
+            ui.weak(floating_drawdown_line(lang, current, limit));
         }
         ui.add_space(4.0);
         ui.separator();
 
         // --- Post-Win Cooldown ---
-        ui.label(RichText::new("Post-Win Cooldown").strong());
-        ui.checkbox(&mut self.guardian_config.cooldown_enabled, "Enabled");
+        ui.label(RichText::new(s.guardian.cooldown_heading).strong());
+        ui.checkbox(&mut self.guardian_config.cooldown_enabled, s.guardian.enabled_checkbox);
         ui.horizontal(|ui| {
-            ui.label("Minutes:");
+            ui.label(s.guardian.minutes_label);
             ui.add(egui::DragValue::new(&mut self.guardian_config.cooldown_minutes).range(1..=1440));
         });
         if let Some(until) = self.guardian_state.cooldown_until {
@@ -550,7 +542,7 @@ impl AdvancedMetaApp {
                 let remaining = until.saturating_duration_since(now).as_secs();
                 ui.colored_label(
                     pal.warn_fg,
-                    format!("Cooldown active, {}m {}s remaining", remaining / 60, remaining % 60),
+                    cooldown_active_line(lang, remaining / 60, remaining % 60),
                 );
             }
         }
@@ -558,23 +550,23 @@ impl AdvancedMetaApp {
         ui.separator();
 
         // --- Require Stop-Loss ---
-        ui.label(RichText::new("Require Stop-Loss").strong());
-        ui.checkbox(&mut self.guardian_config.require_sl_enabled, "Enabled");
-        ui.weak("Block mode only: any open position without an SL is closed ~60s after being noticed, with a warning logged first.");
+        ui.label(RichText::new(s.guardian.require_sl_heading).strong());
+        ui.checkbox(&mut self.guardian_config.require_sl_enabled, s.guardian.enabled_checkbox);
+        ui.weak(s.guardian.require_sl_hint);
         if !self.guardian_state.no_sl_warned_at.is_empty() {
             let now = Instant::now();
             for (ticket, warned_at) in &self.guardian_state.no_sl_warned_at {
                 let remaining = REQUIRE_SL_GRACE.saturating_sub(now.duration_since(*warned_at)).as_secs();
-                ui.colored_label(pal.warn_fg, format!("  #{ticket}: no SL, closing in {remaining}s"));
+                ui.colored_label(pal.warn_fg, no_sl_countdown_line(lang, *ticket, remaining));
             }
         }
         ui.add_space(4.0);
         ui.separator();
 
         // --- Protect Stop-Loss ---
-        ui.label(RichText::new("Protect Stop-Loss").strong());
-        ui.checkbox(&mut self.guardian_config.protect_sl_enabled, "Enabled");
-        ui.weak("Block mode only: if an existing position's SL is loosened or removed, Guardian reverts it back to the last-approved value.");
+        ui.label(RichText::new(s.guardian.protect_sl_heading).strong());
+        ui.checkbox(&mut self.guardian_config.protect_sl_enabled, s.guardian.enabled_checkbox);
+        ui.weak(s.guardian.protect_sl_hint);
     }
 }
 

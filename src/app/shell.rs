@@ -2,6 +2,7 @@ use eframe::egui::{self, Color32, Stroke};
 
 use crate::chart::{ChartLayout, ChartStyle};
 use crate::config::{ChartHoverStyle, RightDrawerTab};
+use crate::i18n::{status_balance_line, status_pane_summary, status_pl_line, Language};
 use crate::protocol::{candle_countdown_seconds, format_candle_countdown, BridgeMode};
 use crate::theme::{apply_native_window_theme, apply_theme, save_theme, AppTheme, ThemePalette};
 
@@ -54,6 +55,7 @@ impl AdvancedMetaApp {
         let mut chosen_layout: Option<ChartLayout> = None;
         let mut chosen_tf: Option<crate::protocol::Timeframe> = None;
         let cur_tf = self.active_timeframe();
+        let s = self.s();
         egui::Panel::top("topbar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tf in crate::protocol::Timeframe::ALL {
@@ -66,18 +68,19 @@ impl AdvancedMetaApp {
                 }
 
                 ui.separator();
-                ui.toggle_value(&mut self.show_volume, "Vol");
-                ui.toggle_value(&mut self.show_trade_lines, "Orders");
+                ui.toggle_value(&mut self.show_volume, s.shell.toolbar_vol);
+                ui.toggle_value(&mut self.show_trade_lines, s.shell.toolbar_orders);
 
                 ui.separator();
-                ui.small("Charts:");
+                ui.small(s.shell.toolbar_charts_label);
                 egui::ComboBox::from_id_salt("chart_layout_select")
-                    .selected_text(self.chart_layout.short_label())
+                    .selected_text(crate::i18n::chart_layout_short_label(self.language, self.chart_layout))
                     .width(86.0)
                     .show_ui(ui, |ui| {
                         for layout in ChartLayout::ALL {
+                            let layout_lbl = crate::i18n::chart_layout_label(self.language, layout);
                             if ui
-                                .selectable_label(self.chart_layout == layout, layout.label())
+                                .selectable_label(self.chart_layout == layout, layout_lbl)
                                 .clicked()
                             {
                                 chosen_layout = Some(layout);
@@ -85,7 +88,7 @@ impl AdvancedMetaApp {
                         }
                     })
                     .response
-                    .on_hover_text("Split chart screen into 1-8 independent sections");
+                    .on_hover_text(s.shell.toolbar_layout_hover);
 
                 if !self.terminals.is_empty() || !self.multi_slots.is_empty() {
                     ui.separator();
@@ -108,6 +111,7 @@ impl AdvancedMetaApp {
         pal: &ThemePalette,
         all_symbols: &[String],
     ) {
+        let s = self.s();
         // 2a. Right Edge Icon Rail (Watchlist + Alarms under Watchlist)
         egui::Panel::right("right_rail")
             .resizable(false)
@@ -122,7 +126,7 @@ impl AdvancedMetaApp {
                     ui.add_space(4.0);
                     let wl_active = self.right_drawer == RightDrawerTab::Watchlist;
                     if draw_right_rail_button(ui, wl_active, false, pal, paint_watchlist_icon)
-                        .on_hover_text("Watchlist (Ctrl+M)")
+                        .on_hover_text(s.shell.rail_watchlist_hover)
                         .clicked()
                     {
                         self.right_drawer = if wl_active {
@@ -137,7 +141,7 @@ impl AdvancedMetaApp {
                     let al_active = self.right_drawer == RightDrawerTab::Alarms;
                     let has_armed = self.alerts.iter().any(|a| a.enabled);
                     if draw_right_rail_button(ui, al_active, has_armed, pal, paint_alarm_icon)
-                        .on_hover_text("Alarms / Price Alerts")
+                        .on_hover_text(s.shell.rail_alarms_hover)
                         .clicked()
                     {
                         self.right_drawer = if al_active {
@@ -152,7 +156,7 @@ impl AdvancedMetaApp {
                     let acc_active = self.right_drawer == RightDrawerTab::Accounts;
                     let has_multi_pipe = self.multi_slots.iter().filter(|s| s.connected).count() > 1;
                     if draw_right_rail_button(ui, acc_active, has_multi_pipe, pal, paint_accounts_icon)
-                        .on_hover_text("Multi-Account MT5 Pipes (Simultaneous Trading)")
+                        .on_hover_text(s.shell.rail_accounts_hover)
                         .clicked()
                     {
                         self.right_drawer = if acc_active {
@@ -168,7 +172,7 @@ impl AdvancedMetaApp {
                     let has_guardian_breach =
                         self.guardian_config.enabled && !self.guardian_state.breaches.is_empty();
                     if draw_right_rail_button(ui, guardian_active, has_guardian_breach, pal, paint_guardian_icon)
-                        .on_hover_text("Guardian (Account Loss Protection)")
+                        .on_hover_text(s.shell.rail_guardian_hover)
                         .clicked()
                     {
                         self.right_drawer = if guardian_active {
@@ -210,15 +214,15 @@ impl AdvancedMetaApp {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui.horizontal(|ui| {
                         let title = match active_tab {
-                            RightDrawerTab::Watchlist => "WATCHLIST",
-                            RightDrawerTab::Alarms => "ALARMS",
-                            RightDrawerTab::Accounts => "MULTI-ACCOUNTS",
-                            RightDrawerTab::Guardian => "GUARDIAN",
+                            RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
+                            RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
+                            RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
+                            RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
                             RightDrawerTab::None => "",
                         };
                         ui.strong(title);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("»").on_hover_text("Collapse panel").clicked() {
+                            if ui.small_button("»").on_hover_text(s.shell.drawer_collapse_hover).clicked() {
                                 collapse = true;
                             }
                         });
@@ -283,11 +287,13 @@ impl AdvancedMetaApp {
         if !self.show_status_bar {
             return;
         }
+        let s = self.s();
+        let lang = self.language;
         egui::Panel::bottom("statusbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let conn = if self.mt5_connected {
                     if self.hide_sensitive_info {
-                        "MT5 Connected"
+                        s.shell.status_mt5_connected
                     } else {
                         self.hello
                             .as_ref()
@@ -300,10 +306,10 @@ impl AdvancedMetaApp {
                                     None
                                 }
                             })
-                            .unwrap_or("MT5 Connected")
+                            .unwrap_or(s.shell.status_mt5_connected)
                     }
                 } else {
-                    "Waiting for MetaTrader 5 IPC..."
+                    s.shell.status_waiting_for_mt5
                 };
                 ui.label(egui::RichText::new(conn).size(13.5));
                 ui.separator();
@@ -315,13 +321,13 @@ impl AdvancedMetaApp {
                 );
                 let cd_txt = format_candle_countdown(p.timeframe, cd_rem);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} ({} • {}) • {} bars • {} chart(s)",
-                        p.symbol,
+                    egui::RichText::new(status_pane_summary(
+                        lang,
+                        &p.symbol,
                         p.timeframe.as_str(),
-                        cd_txt,
+                        &cd_txt,
                         p.bars.len(),
-                        self.panes.len()
+                        self.panes.len(),
                     ))
                     .size(13.5),
                 );
@@ -329,13 +335,13 @@ impl AdvancedMetaApp {
                     ui.separator();
                     if self.hide_sensitive_info {
                         ui.label(
-                            egui::RichText::new("Bal ••••   Eq ••••   Free ••••")
+                            egui::RichText::new(s.shell.status_balance_masked)
                                 .monospace()
                                 .size(13.5),
                         );
                         ui.colored_label(
                             pal.muted_fg,
-                            egui::RichText::new("P/L ••••").monospace().size(13.5),
+                            egui::RichText::new(s.shell.status_pl_masked).monospace().size(13.5),
                         );
                     } else {
                         let p_col = if acct.profit >= 0.0 {
@@ -344,16 +350,19 @@ impl AdvancedMetaApp {
                             pal.err_fg
                         };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Bal {:.2} {}   Eq {:.2}   Free {:.2}",
-                                acct.balance, acct.currency, acct.equity, acct.free_margin
+                            egui::RichText::new(status_balance_line(
+                                lang,
+                                acct.balance,
+                                &acct.currency,
+                                acct.equity,
+                                acct.free_margin,
                             ))
                             .monospace()
                             .size(13.5),
                         );
                         ui.colored_label(
                             p_col,
-                            egui::RichText::new(format!("P/L {:+.2}", acct.profit))
+                            egui::RichText::new(status_pl_line(lang, acct.profit))
                                 .monospace()
                                 .size(13.5),
                         );
@@ -362,9 +371,9 @@ impl AdvancedMetaApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let is_open = self.show_toolbox && !self.toolbox_minimized;
                     let (tb_lbl, tb_tip) = if is_open {
-                        ("Toolbox ↓", "Close Toolbox (Ctrl+T)")
+                        (s.shell.toolbox_btn_close_label, s.shell.toolbox_btn_close_hover)
                     } else {
-                        ("Toolbox ↑", "Open Toolbox (Ctrl+T)")
+                        (s.shell.toolbox_btn_open_label, s.shell.toolbox_btn_open_hover)
                     };
                     if ui
                         .button(egui::RichText::new(tb_lbl).size(13.0))
@@ -389,24 +398,26 @@ impl AdvancedMetaApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("About Advanced Meta UI")
+        let s = self.s();
+        let lang = self.language;
+        egui::Window::new(s.about.window_title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.heading("Advanced Meta UI v0.1.0");
-                ui.label("Native Rust (eframe/egui) MetaTrader 5 Desktop Workspace");
+                ui.heading(s.about.heading_version);
+                ui.label(s.about.subtitle);
                 ui.separator();
-                ui.label("• Native Rust Named Pipe IPC to MetaTrader 5 with automatic Python fallback");
-                ui.label("• Synthetic M45 timeframe aggregated cleanly from M15 bars");
-                ui.label("• Interactive SL / TP line dragging & entry-to-stop creation");
+                ui.label(s.about.bullet_ipc);
+                ui.label(s.about.bullet_m45);
+                ui.label(s.about.bullet_sltp_drag);
                 if let Some(h) = &self.hello {
                     ui.separator();
                     if self.hide_sensitive_info {
-                        ui.small("Broker: ••••• | Account #•••• | •••••");
+                        ui.small(s.about.broker_line_masked);
                     } else {
-                        ui.small(format!("Broker: {} | Account #{} | {}", h.broker, h.account, h.server));
-                        ui.small(format!("Terminal: {}", h.terminal_path));
+                        ui.small(crate::i18n::about_broker_line(lang, &h.broker, h.account, &h.server));
+                        ui.small(crate::i18n::about_terminal_line(lang, &h.terminal_path));
                     }
                 }
             });
@@ -446,19 +457,25 @@ impl AdvancedMetaApp {
         }
         let mut open = true;
         let mut chosen_theme: Option<AppTheme> = None;
+        let mut chosen_language: Option<Language> = None;
         let mut chosen_bridge_mode: Option<BridgeMode> = None;
-        egui::Window::new("Settings")
+        let s = self.s();
+        egui::Window::new(s.settings.window_title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(340.0)
             .show(ctx, |ui| {
-                ui.strong("Theme");
+                ui.strong(s.settings.theme_heading);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     for theme_opt in [AppTheme::Dark, AppTheme::Light] {
                         let selected = self.theme == theme_opt;
-                        if ui.radio(selected, theme_opt.label()).clicked() && !selected {
+                        let theme_lbl = match theme_opt {
+                            AppTheme::Dark => s.settings.theme_dark_label,
+                            AppTheme::Light => s.settings.theme_light_label,
+                        };
+                        if ui.radio(selected, theme_lbl).clicked() && !selected {
                             chosen_theme = Some(theme_opt);
                         }
                     }
@@ -466,38 +483,53 @@ impl AdvancedMetaApp {
 
                 ui.add_space(8.0);
                 ui.separator();
-                ui.strong("Chart & Indicators");
+                ui.strong(s.settings.language_heading);
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("Style:");
+                    for lang_opt in Language::ALL {
+                        let selected = self.language == lang_opt;
+                        if ui.radio(selected, lang_opt.display_name()).clicked() && !selected {
+                            chosen_language = Some(lang_opt);
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.strong(s.settings.chart_indicators_heading);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(s.settings.style_label);
                     for (style, lbl) in [
-                        (ChartStyle::Bars, "Bars"),
-                        (ChartStyle::Candlesticks, "Candles"),
-                        (ChartStyle::Line, "Line"),
+                        (ChartStyle::Bars, s.settings.style_bars),
+                        (ChartStyle::Candlesticks, s.settings.style_candles),
+                        (ChartStyle::Line, s.settings.style_line),
                     ] {
                         if ui.selectable_label(self.chart_style == style, lbl).clicked() {
                             self.chart_style = style;
                         }
                     }
                 });
-                ui.checkbox(&mut self.show_grid, "Show Grid");
-                ui.checkbox(&mut self.show_volume, "Show Volume");
-                ui.checkbox(&mut self.show_ema20, "Show EMA 20");
-                ui.checkbox(&mut self.show_ema50, "Show EMA 50");
-                ui.checkbox(&mut self.show_trade_lines, "Show Order / Position Lines");
-                ui.checkbox(&mut self.show_chart_ohlc, "Show OHLCV in Chart Header");
-                ui.checkbox(&mut self.show_chart_bid_ask, "Show Bid/Ask/Spread in Chart Header");
-                ui.checkbox(&mut self.chart_hover_mode, "Chart Hover Mode (Expand on Hover)")
-                    .on_hover_text(
-                        "In multi-chart layouts, hovering across charts highlights and expands the active chart.",
-                    );
+                ui.checkbox(&mut self.show_grid, s.settings.show_grid);
+                ui.checkbox(&mut self.show_volume, s.settings.show_volume);
+                ui.checkbox(&mut self.show_ema20, s.settings.show_ema20);
+                ui.checkbox(&mut self.show_ema50, s.settings.show_ema50);
+                ui.checkbox(&mut self.show_trade_lines, s.settings.show_trade_lines);
+                ui.checkbox(&mut self.show_chart_ohlc, s.settings.show_chart_ohlc);
+                ui.checkbox(&mut self.show_chart_bid_ask, s.settings.show_chart_bid_ask);
+                ui.checkbox(&mut self.chart_hover_mode, s.settings.chart_hover_mode)
+                    .on_hover_text(s.settings.chart_hover_mode_hover);
                 ui.indent("chart_hover_style_indent", |ui| {
                     ui.add_enabled_ui(self.chart_hover_mode, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Style:");
+                            ui.label(s.settings.style_label);
                             for style in ChartHoverStyle::ALL {
+                                let style_lbl = match style {
+                                    ChartHoverStyle::Classic => s.settings.hover_style_classic,
+                                    ChartHoverStyle::Popup => s.settings.hover_style_popup,
+                                };
                                 if ui
-                                    .radio(self.chart_hover_style == style, style.label())
+                                    .radio(self.chart_hover_style == style, style_lbl)
                                     .clicked()
                                 {
                                     self.chart_hover_style = style;
@@ -505,17 +537,15 @@ impl AdvancedMetaApp {
                             }
                         })
                         .response
-                        .on_hover_text(
-                            "Classic: expands hovered chart while neighbors adjust. Popup: floats the hovered chart larger without shrinking other charts.",
-                        );
+                        .on_hover_text(s.settings.chart_hover_style_hover);
                     });
                 });
                 let mut auto_scroll = self.active_pane().chart_state.auto_scroll;
                 let mut chart_shift = self.active_pane().chart_state.chart_shift;
-                if ui.checkbox(&mut auto_scroll, "Auto Scroll").changed() {
+                if ui.checkbox(&mut auto_scroll, s.settings.auto_scroll).changed() {
                     self.active_pane_mut().chart_state.auto_scroll = auto_scroll;
                 }
-                if ui.checkbox(&mut chart_shift, "Chart Shift").changed() {
+                if ui.checkbox(&mut chart_shift, s.settings.chart_shift).changed() {
                     let pane = self.active_pane_mut();
                     pane.chart_state.chart_shift = chart_shift;
                     pane.chart_state.right_offset_bars = if chart_shift { -10.0 } else { 0.0 };
@@ -523,16 +553,16 @@ impl AdvancedMetaApp {
 
                 ui.add_space(8.0);
                 ui.separator();
-                ui.strong("Workspace Panels");
+                ui.strong(s.settings.workspace_panels_heading);
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.show_toolbar, "Top Toolbar");
-                ui.checkbox(&mut self.show_drawing_toolbar, "Left Drawing Toolbar");
-                ui.checkbox(&mut self.show_status_bar, "Bottom Status Bar");
-                ui.checkbox(&mut self.show_toolbox, "Bottom Toolbox");
+                ui.checkbox(&mut self.show_toolbar, s.settings.top_toolbar);
+                ui.checkbox(&mut self.show_drawing_toolbar, s.settings.left_drawing_toolbar);
+                ui.checkbox(&mut self.show_status_bar, s.settings.bottom_status_bar);
+                ui.checkbox(&mut self.show_toolbox, s.settings.bottom_toolbox);
 
                 ui.add_space(8.0);
                 ui.separator();
-                ui.strong("MT5 Bridge Engine");
+                ui.strong(s.settings.bridge_engine_heading);
                 ui.add_space(4.0);
                 for mode in BridgeMode::ALL {
                     if ui
@@ -542,23 +572,24 @@ impl AdvancedMetaApp {
                         chosen_bridge_mode = Some(mode);
                     }
                 }
-                ui.small(format!(
-                    "Active Primary Bridge: {}",
-                    self.active_primary_bridge.label()
+                ui.small(crate::i18n::settings_active_bridge_line(
+                    self.language,
+                    self.active_primary_bridge.label(),
                 ));
 
                 ui.add_space(8.0);
                 ui.separator();
-                ui.strong("Privacy");
+                ui.strong(s.settings.privacy_heading);
                 ui.add_space(4.0);
-                ui.checkbox(&mut self.hide_sensitive_info, "Hide Sensitive Information")
-                    .on_hover_text(
-                        "Hides account balances, equity, margin, account IDs/servers, profits, and order/position lot sizes across menus, toolbox, and charts.",
-                    );
+                ui.checkbox(&mut self.hide_sensitive_info, s.settings.hide_sensitive_info)
+                    .on_hover_text(s.settings.hide_sensitive_info_hover);
             });
 
         if let Some(theme) = chosen_theme {
             self.set_theme(theme, ctx);
+        }
+        if let Some(lang) = chosen_language {
+            self.language = lang;
         }
         if let Some(mode) = chosen_bridge_mode {
             self.apply_bridge_mode(mode);

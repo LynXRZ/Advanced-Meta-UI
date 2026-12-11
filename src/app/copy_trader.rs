@@ -94,6 +94,7 @@ impl AdvancedMetaApp {
     /// tray Exit, task manager, etc.) while Advanced Meta UI stayed open.
     pub(super) fn activate_copy_trader(&mut self) {
         self.copy_trader_activated = true;
+        let lang = self.language;
         // A previous Deactivate may have left a stop-request sentinel behind if the
         // process had already exited by the time it was written (nothing was left to
         // consume and delete it). A fresh launch would otherwise see it immediately on
@@ -105,20 +106,20 @@ impl AdvancedMetaApp {
             Some(exe) => match Command::new(&exe).arg("--start-minimized").spawn() {
                 Ok(_) => self.push_log(
                     "CopyTrader",
-                    "Copy Trader activated — launched minimized to tray.",
+                    crate::i18n::copy_trader_activated_msg(lang),
                     true,
                     false,
                 ),
                 Err(err) => self.push_log(
                     "CopyTrader",
-                    format!("Failed to launch copy_trader.exe: {err}"),
+                    crate::i18n::copy_trader_launch_failed_msg(lang, &err.to_string()),
                     false,
                     true,
                 ),
             },
             None => self.push_log(
                 "CopyTrader",
-                "copy_trader.exe not found. Build it once with `cargo build -p copy_trader --release`.",
+                crate::i18n::copy_trader_not_found_msg(lang),
                 false,
                 true,
             ),
@@ -133,7 +134,7 @@ impl AdvancedMetaApp {
         }
         self.push_log(
             "CopyTrader",
-            "Copy Trader deactivated — asked the running instance to exit.",
+            crate::i18n::copy_trader_deactivated_msg(self.language),
             true,
             false,
         );

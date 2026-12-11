@@ -41,6 +41,7 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) mt5_connected: bool,
     pub(super) theme: AppTheme,
     pub(super) pal: &'a ThemePalette,
+    pub(super) lang: crate::i18n::Language,
 }
 
 #[derive(Default)]
@@ -70,6 +71,7 @@ impl AdvancedMetaApp {
         }
         let active_sym = self.active_symbol().to_string();
         let theme = self.theme;
+        let lang = self.language;
         let mut cleared = false;
         let mut next_tool = None;
         let mut magnifier_turned_on = false;
@@ -91,6 +93,7 @@ impl AdvancedMetaApp {
                     &active_sym,
                     theme,
                     &mut pane.chart_state.magnifier_enabled,
+                    lang,
                 ) {
                     pane.chart_state.drawings.delete_selected_or_clear(&active_sym);
                     cleared = true;
@@ -409,6 +412,7 @@ impl AdvancedMetaApp {
             mt5_connected,
             theme: self.theme,
             pal,
+            lang: self.language,
         };
         let mut acts = PaneFrameActions::default();
         // When a drawing tool finishes a shape (or is cancelled) on one pane, its own
@@ -584,15 +588,9 @@ impl AdvancedMetaApp {
                     synced_to += 1;
                 }
             }
-            self.push_log(
-                "Drawings",
-                format!(
-                    "Synced {} drawing(s) on {symbol} to {synced_to} pane(s)",
-                    list.len()
-                ),
-                true,
-                false,
-            );
+            let tag = self.s().tags.drawings;
+            let msg = crate::i18n::drawings_synced_msg(self.language, list.len(), &symbol, synced_to);
+            self.push_log(tag, msg, true, false);
         }
 
         let clicked_pane = acts.clicked_pane;
@@ -688,7 +686,8 @@ impl AdvancedMetaApp {
         }
         if !place_setup_orders.is_empty() {
             if let Some(reason) = self.guardian_block_reason() {
-                self.push_log("Guardian", reason, false, true);
+                let tag = self.s().tags.guardian;
+                self.push_log(tag, reason, false, true);
             } else {
                 for planned in place_setup_orders {
                     let req_id = self.next_req_id("setup");
@@ -909,7 +908,7 @@ fn render_chart_pane_cell(
                             .show_ui(ui, |ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut pane.symbol_filter)
-                                        .hint_text("Search ticker...")
+                                        .hint_text(crate::i18n::chart_search_ticker_hint(shared.lang))
                                         .desired_width(150.0),
                                 );
                                 let q = pane.symbol_filter.trim().to_lowercase();
@@ -998,7 +997,7 @@ fn render_chart_pane_cell(
                             if !info.is_empty() {
                                 info.push_str("   ");
                             }
-                            info.push_str("[Loading history...]");
+                            info.push_str(crate::i18n::chart_loading_history_badge(shared.lang));
                         }
                         if !info.is_empty() {
                             ui.monospace(RichText::new(info).small().color(pal.muted_fg));
@@ -1010,7 +1009,7 @@ fn render_chart_pane_cell(
                                 |ui| {
                                     if ui
                                         .small_button("×")
-                                        .on_hover_text("Close chart section")
+                                        .on_hover_text(crate::i18n::chart_close_section_hover(shared.lang))
                                         .clicked()
                                     {
                                         acts.close_pane = Some(pane_idx);
@@ -1039,10 +1038,10 @@ fn render_chart_pane_cell(
             let empty_status = if let Some(err) = pane.bars_error.as_deref() {
                 Some(err)
             } else if timed_out_empty {
-                timeout_msg = format!(
-                    "Timed out loading {} ({}) candles.\nClick Retry Load or check MetaTrader 5.",
-                    pane.symbol,
-                    pane.timeframe.as_str()
+                timeout_msg = crate::i18n::chart_timed_out_loading(
+                    shared.lang,
+                    &pane.symbol,
+                    pane.timeframe.as_str(),
                 );
                 Some(timeout_msg.as_str())
             } else {
@@ -1085,6 +1084,7 @@ fn render_chart_pane_cell(
                     setup_volume_min: setup_spec.volume_min,
                     setup_volume_max: setup_spec.volume_max,
                     setup_volume_step: setup_spec.volume_step,
+                    lang: shared.lang,
                 },
             );
 

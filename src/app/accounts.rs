@@ -1,5 +1,15 @@
 use eframe::egui::{self, RichText};
 
+use crate::i18n::{
+    account_bal_eq, account_bal_eq_masked, account_identity, account_identity_masked,
+    account_row_offline, active_terminal_label, auto_label, auto_terminal_with_label,
+    bridge_mode_switched_msg, copy_trader_bridge_line, copy_trader_copier_line,
+    copy_trader_counts_line, copy_trader_master_line, launch_metaeditor_failed_msg,
+    metaeditor_launched_msg, metaeditor_not_found_msg, open_data_folder_failed_msg,
+    open_data_folder_opened_msg, account_pos_pending_trade, switching_terminal_msg,
+    terminal_detail_masked, terminal_detail_with_equity, terminal_label_masked,
+    terminal_label_with_login,
+};
 use crate::multi_account::{BroadcastLotMode, MultiCommand};
 use crate::protocol::{ActiveBridge, BridgeMode, DriverCommand};
 use crate::theme::ThemePalette;
@@ -12,7 +22,9 @@ impl AdvancedMetaApp {
             return;
         }
         self.bridge_mode = mode;
-        self.push_log("Bridge", format!("Switched MT5 bridge mode -> {}", mode.label()), false, false);
+        let lang = self.language;
+        let tag = self.s().tags.bridge;
+        self.push_log(tag, bridge_mode_switched_msg(lang, mode.label()), false, false);
         self.worker.send(&DriverCommand::SetBridgeMode { mode });
         self.multi_bridge.send(MultiCommand::SetBridgeMode(mode));
     }
@@ -70,6 +82,7 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn terminal_short_label(&self, exe_path: &str, fallback_label: &str) -> String {
+        let lang = self.language;
         if let Some(slot) = self
             .multi_slots
             .iter()
@@ -77,9 +90,9 @@ impl AdvancedMetaApp {
         {
             if let Some(acct) = &slot.account {
                 if self.hide_sensitive_info {
-                    return format!("{} (#••••)", slot.label);
+                    return terminal_label_masked(lang, &slot.label);
                 }
-                return format!("{} (#{})", slot.label, acct.login);
+                return terminal_label_with_login(lang, &slot.label, acct.login);
             }
             return slot.label.clone();
         }
@@ -87,6 +100,7 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn terminal_detail_label(&self, exe_path: &str, fallback_label: &str) -> String {
+        let lang = self.language;
         if let Some(slot) = self
             .multi_slots
             .iter()
@@ -94,17 +108,14 @@ impl AdvancedMetaApp {
         {
             if let Some(acct) = &slot.account {
                 if self.hide_sensitive_info {
-                    return format!("{} (#•••• • Eq ••••)", slot.label);
+                    return terminal_detail_masked(lang, &slot.label);
                 }
-                return format!(
-                    "{} (#{} • Eq {:.0} {})",
-                    slot.label, acct.login, acct.equity, acct.currency
-                );
+                return terminal_detail_with_equity(lang, &slot.label, acct.login, acct.equity, &acct.currency);
             }
             if slot.connected {
                 return format!("{} ({})", slot.label, slot.active_bridge.label());
             }
-            return format!("{} (Offline)", slot.label);
+            return account_row_offline(lang, &slot.label);
         }
         fallback_label.to_string()
     }
@@ -142,6 +153,8 @@ impl AdvancedMetaApp {
         width: f32,
         detailed: bool,
     ) {
+        let lang = self.language;
+        let auto_mt5_terminal = self.s().accounts.auto_mt5_terminal;
         let primary_exe = self.active_terminal_exe();
         let entries = self.collect_terminal_entries(detailed);
 
@@ -150,9 +163,9 @@ impl AdvancedMetaApp {
                 .iter()
                 .find(|(exe, _)| !primary_exe.is_empty() && exe.eq_ignore_ascii_case(&primary_exe))
             {
-                format!("Auto ({lbl})")
+                auto_terminal_with_label(lang, lbl)
             } else {
-                "Auto MT5 Terminal".to_string()
+                auto_mt5_terminal.to_string()
             }
         } else {
             entries
@@ -172,12 +185,12 @@ impl AdvancedMetaApp {
                         .iter()
                         .find(|(exe, _)| exe.eq_ignore_ascii_case(&primary_exe))
                     {
-                        format!("Auto ({lbl})")
+                        auto_terminal_with_label(lang, lbl)
                     } else {
-                        "Auto MT5 Terminal".to_string()
+                        auto_mt5_terminal.to_string()
                     }
                 } else {
-                    "Auto MT5 Terminal".to_string()
+                    auto_mt5_terminal.to_string()
                 };
                 if ui
                     .selectable_label(self.selected_terminal.is_empty(), auto_item)
@@ -189,7 +202,7 @@ impl AdvancedMetaApp {
                     let is_primary =
                         !primary_exe.is_empty() && primary_exe.eq_ignore_ascii_case(exe);
                     let row_lbl = if is_primary && self.selected_terminal.is_empty() {
-                        format!("{lbl} [Active]")
+                        active_terminal_label(lang, lbl)
                     } else {
                         lbl.clone()
                     };
@@ -221,11 +234,13 @@ impl AdvancedMetaApp {
         self.account = None;
         self.hello = None;
         self.worker.send(&DriverCommand::SelectTerminal { path: path.clone() });
+        let lang = self.language;
+        let tag = self.s().tags.mt5_ipc;
         self.push_log(
-            "MT5 IPC",
-            format!(
-                "Switching terminal to {}",
-                if path.is_empty() { "Auto" } else { &path }
+            tag,
+            switching_terminal_msg(
+                lang,
+                if path.is_empty() { auto_label(lang) } else { &path },
             ),
             false,
             false,
@@ -258,10 +273,12 @@ impl AdvancedMetaApp {
             })
             .unwrap_or(root);
 
+        let lang = self.language;
+        let tag = self.s().tags.system;
         if let Err(err) = std::process::Command::new("explorer").arg(&target).spawn() {
-            self.push_log("System", format!("Failed to open data folder: {err}"), false, true);
+            self.push_log(tag, open_data_folder_failed_msg(lang, &err.to_string()), false, true);
         } else {
-            self.push_log("System", format!("Opened data folder: {}", target.display()), true, false);
+            self.push_log(tag, open_data_folder_opened_msg(lang, &target.display().to_string()), true, false);
         }
     }
 
@@ -285,45 +302,50 @@ impl AdvancedMetaApp {
                 fallback.is_file().then_some(fallback)
             });
 
+        let lang = self.language;
+        let tag = self.s().tags.tools;
         let Some(editor_path) = candidate else {
-            self.push_log("Tools", "MetaEditor64.exe not found in MT5 installation directory.", false, true);
+            self.push_log(tag, metaeditor_not_found_msg(lang), false, true);
             return;
         };
         if let Err(err) = std::process::Command::new(&editor_path).spawn() {
-            self.push_log("Tools", format!("Failed to launch MetaEditor: {err}"), false, true);
+            self.push_log(tag, launch_metaeditor_failed_msg(lang, &err.to_string()), false, true);
         } else {
-            self.push_log("Tools", "Launched MetaQuotes Language Editor.", true, false);
+            self.push_log(tag, metaeditor_launched_msg(lang), true, false);
         }
     }
 
     pub(super) fn render_right_accounts(&mut self, ui: &mut egui::Ui) {
         let pal = ThemePalette::for_theme(self.theme);
+        let lang = self.language;
+        let s = self.s();
         ui.horizontal(|ui| {
-            if ui.button("Scan Pipes").clicked() {
+            if ui.button(s.accounts.scan_pipes_btn).clicked() {
                 self.multi_bridge.send(MultiCommand::RefreshNow);
             }
-            if ui.button("New Order (F9)").clicked() {
+            if ui.button(s.accounts.new_order_btn).clicked() {
                 self.show_order_window = true;
             }
         });
         ui.add_space(4.0);
-        ui.label(RichText::new("Primary Account").strong());
+        ui.label(RichText::new(s.accounts.primary_account_heading).strong());
         self.render_primary_account_combo(
             ui,
             "right_accounts_primary",
             ui.available_width().max(160.0),
             true,
         );
-        ui.weak("Chart feed, single orders & Proportional Equity reference.");
+        ui.weak(s.accounts.primary_account_hint);
         ui.add_space(4.0);
         ui.separator();
-        ui.checkbox(&mut self.broadcast_all_accounts, "Broadcast New Orders to All Checked");
-        ui.checkbox(&mut self.sync_linked_sltp_close, "Sync SL/TP & Close across Linked");
+        ui.checkbox(&mut self.broadcast_all_accounts, s.accounts.broadcast_checkbox);
+        ui.checkbox(&mut self.sync_linked_sltp_close, s.accounts.sync_sltp_checkbox);
         ui.horizontal(|ui| {
-            ui.small("Lot Mode:");
+            ui.small(s.accounts.lot_mode_label);
             for mode in [BroadcastLotMode::SameLot, BroadcastLotMode::ProportionalEquity] {
+                let mode_lbl = crate::i18n::broadcast_lot_mode_label(lang, mode == BroadcastLotMode::SameLot);
                 if ui
-                    .selectable_label(self.broadcast_lot_mode == mode, mode.label())
+                    .selectable_label(self.broadcast_lot_mode == mode, mode_lbl)
                     .clicked()
                 {
                     self.broadcast_lot_mode = mode;
@@ -331,7 +353,7 @@ impl AdvancedMetaApp {
             }
         });
         ui.horizontal(|ui| {
-            ui.small("Bridge:");
+            ui.small(s.accounts.bridge_label);
             let mut next_mode = None;
             for mode in BridgeMode::ALL {
                 if ui
@@ -349,7 +371,7 @@ impl AdvancedMetaApp {
         ui.separator();
 
         ui.group(|ui| {
-            ui.label(RichText::new("Copy Trader").strong());
+            ui.label(RichText::new(s.accounts.copy_trader_heading).strong());
             if self.copy_trader_activated {
                 match &self.copy_trader_status {
                     Some(status) => {
@@ -359,48 +381,48 @@ impl AdvancedMetaApp {
                             pal.err_fg
                         };
                         ui.colored_label(status_color, &status.status_text);
-                        ui.small(format!("Bridge: {}", status.bridge_type));
-                        ui.label(format!(
-                            "Master #{} : {:.2} / {:.2} {}",
+                        ui.small(copy_trader_bridge_line(lang, &status.bridge_type));
+                        ui.label(copy_trader_master_line(
+                            lang,
                             status.master_login,
                             status.master_balance,
                             status.master_equity,
-                            status.master_currency
+                            &status.master_currency,
                         ));
-                        ui.label(format!(
-                            "Copier #{} : {:.2} / {:.2} {}",
+                        ui.label(copy_trader_copier_line(
+                            lang,
                             status.copier_login,
                             status.copier_balance,
                             status.copier_equity,
-                            status.copier_currency
+                            &status.copier_currency,
                         ));
-                        ui.small(format!(
-                            "{} master pos / {} orders — {} actively copied",
+                        ui.small(copy_trader_counts_line(
+                            lang,
                             status.master_positions_count,
                             status.master_orders_count,
-                            status.active_copied_count
+                            status.active_copied_count,
                         ));
                     }
                     None => {
-                        ui.weak("Starting... (no status yet)");
+                        ui.weak(s.accounts.copy_trader_starting);
                     }
                 }
                 let is_running = self.copy_trader_status.as_ref().is_some_and(|s| s.running);
                 ui.horizontal(|ui| {
                     if is_running {
-                        if ui.button("Show Window").clicked() {
+                        if ui.button(s.accounts.show_window_btn).clicked() {
                             self.show_copy_trader_window();
                         }
-                    } else if ui.button("Start Copy Trader").clicked() {
+                    } else if ui.button(s.accounts.start_copy_trader_btn).clicked() {
                         self.activate_copy_trader();
                     }
-                    if ui.button("Deactivate").clicked() {
+                    if ui.button(s.accounts.deactivate_btn).clicked() {
                         self.deactivate_copy_trader();
                     }
                 });
             } else {
-                ui.weak("Runs as its own detached process (keeps copying even if this app closes).");
-                if ui.button("Activate Copy Trader").clicked() {
+                ui.weak(s.accounts.copy_trader_detached_hint);
+                if ui.button(s.accounts.activate_copy_trader_btn).clicked() {
                     self.activate_copy_trader();
                 }
             }
@@ -408,7 +430,7 @@ impl AdvancedMetaApp {
         ui.separator();
 
         if self.multi_slots.is_empty() {
-            ui.weak("No MT5 terminals discovered yet.");
+            ui.weak(s.accounts.no_terminals_hint);
             return;
         }
 
@@ -437,7 +459,7 @@ impl AdvancedMetaApp {
                                     };
                                     (c, slot.active_bridge.label())
                                 } else {
-                                    (pal.muted_fg, "Offline")
+                                    (pal.muted_fg, s.accounts.offline_badge)
                                 };
                                 ui.colored_label(col, txt).on_hover_text(&slot.status);
                             });
@@ -445,23 +467,17 @@ impl AdvancedMetaApp {
 
                         if let Some(acct) = &slot.account {
                             if self.hide_sensitive_info {
-                                ui.small("#•••• • ••••• (1:••)");
-                                ui.monospace("Bal •••• | Eq ••••");
+                                ui.small(account_identity_masked(lang));
+                                ui.monospace(account_bal_eq_masked(lang));
                             } else {
-                                ui.small(format!(
-                                    "#{} • {} (1:{})",
-                                    acct.login, acct.company, acct.leverage
-                                ));
-                                ui.monospace(format!(
-                                    "Bal {:.2} | Eq {:.2} {}",
-                                    acct.balance, acct.equity, acct.currency
-                                ));
+                                ui.small(account_identity(lang, acct.login, &acct.company, acct.leverage));
+                                ui.monospace(account_bal_eq(lang, acct.balance, acct.equity, &acct.currency));
                             }
-                            ui.small(format!(
-                                "Pos: {} | Pending: {} | Trade: {}",
+                            ui.small(account_pos_pending_trade(
+                                lang,
                                 slot.positions.len(),
                                 slot.orders.len(),
-                                if acct.trade_allowed { "Enabled" } else { "Disabled" }
+                                if acct.trade_allowed { s.accounts.trade_enabled } else { s.accounts.trade_disabled },
                             ));
                         } else {
                             ui.small(&slot.status);
@@ -469,9 +485,9 @@ impl AdvancedMetaApp {
 
                         ui.horizontal(|ui| {
                             let radio_lbl = if is_primary {
-                                RichText::new("Primary Account").color(pal.accent).strong()
+                                RichText::new(s.accounts.primary_account_heading).color(pal.accent).strong()
                             } else {
-                                RichText::new("Set as Primary")
+                                RichText::new(s.accounts.set_as_primary_radio)
                             };
                             if ui.radio(is_primary, radio_lbl).clicked() && !is_primary {
                                 switch_to_exe = Some(slot.exe_path.clone());

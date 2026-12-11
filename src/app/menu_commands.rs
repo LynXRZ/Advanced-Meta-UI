@@ -65,6 +65,7 @@ impl AdvancedMetaApp {
                     show_accounts: self.right_drawer == RightDrawerTab::Accounts,
                     show_toolbox: self.show_toolbox,
                     theme: self.theme,
+                    language: self.language,
                     fullscreen: self.fullscreen,
                     chart_layout: self.chart_layout,
                     panes_summary: &panes_summary,
@@ -85,9 +86,10 @@ impl AdvancedMetaApp {
                 // whatever empty space is left between the menu and the buttons.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
+                    let m = &self.s().menu;
                     if ui
                         .button(egui::RichText::new("✕").size(13.0))
-                        .on_hover_text("Close")
+                        .on_hover_text(m.titlebar_close)
                         .clicked()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -95,14 +97,14 @@ impl AdvancedMetaApp {
                     let max_label = if is_maximized { "🗗" } else { "🗖" };
                     if ui
                         .button(egui::RichText::new(max_label).size(13.0))
-                        .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+                        .on_hover_text(if is_maximized { m.titlebar_restore } else { m.titlebar_maximize })
                         .clicked()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                     }
                     if ui
                         .button(egui::RichText::new("🗕").size(13.0))
-                        .on_hover_text("Minimize")
+                        .on_hover_text(m.titlebar_minimize)
                         .clicked()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));

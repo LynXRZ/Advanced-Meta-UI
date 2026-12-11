@@ -1,6 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::drawings::{build_setup_orders, trade_setup_summary, DrawingGeometry};
+use crate::i18n::{add_alarm_at_label, arm_alarm_label, delete_alarm_label, pause_alarm_label, setup_summary_line};
 
 use super::geometry::{alert_condition_for_price, fmt_price};
 use super::{AlarmDragState, ChartOutput, ChartParams, ChartState};
@@ -14,6 +15,8 @@ pub(crate) fn show_chart_context_menu(
     hovered_setup: Option<u64>,
     out: &mut ChartOutput,
 ) {
+    let lang = params.lang;
+    let m = &lang.strings().setup_menu;
     response.context_menu(|ui| {
         if let Some(setup_id) = hovered_setup {
             show_setup_menu(ui, state, params, setup_id, out);
@@ -25,19 +28,17 @@ pub(crate) fn show_chart_context_menu(
                 .iter()
                 .find(|a| a.id == al.alert_id)
                 .is_some_and(|a| a.enabled);
+            let price_str = fmt_price(al.orig_price, params.digits);
             let lbl = if is_enabled {
-                format!("Pause Alarm ({})", fmt_price(al.orig_price, params.digits))
+                pause_alarm_label(lang, &price_str)
             } else {
-                format!("Arm Alarm ({})", fmt_price(al.orig_price, params.digits))
+                arm_alarm_label(lang, &price_str)
             };
             if ui.button(lbl).clicked() {
                 out.toggle_alert = Some(al.alert_id);
                 ui.close();
             }
-            if ui
-                .button(format!("Delete Alarm ({})", fmt_price(al.orig_price, params.digits)))
-                .clicked()
-            {
+            if ui.button(delete_alarm_label(lang, &price_str)).clicked() {
                 out.delete_alert = Some(al.alert_id);
                 ui.close();
             }
@@ -45,7 +46,7 @@ pub(crate) fn show_chart_context_menu(
         }
         if let Some(p) = hover_price {
             if ui
-                .button(format!("Add Alarm at {}", fmt_price(p, params.digits)))
+                .button(add_alarm_at_label(lang, &fmt_price(p, params.digits)))
                 .clicked()
             {
                 let ref_bid = params
@@ -56,30 +57,30 @@ pub(crate) fn show_chart_context_menu(
                 ui.close();
             }
         }
-        if ui.button("New Order (F9)").clicked() {
+        if ui.button(m.new_order_f9).clicked() {
             out.open_order_ticket = true;
             ui.close();
         }
-        if ui.button("Reset Chart View").clicked() {
+        if ui.button(m.reset_chart_view).clicked() {
             state.bar_spacing = 9.0;
             state.right_offset_bars = if state.chart_shift { -4.0 } else { 0.0 };
             state.auto_price_scale = true;
             ui.close();
         }
-        if ui.button("Refresh").clicked() {
+        if ui.button(m.refresh).clicked() {
             out.refresh_chart = true;
             ui.close();
         }
         let drawing_count = state.drawings.count_for(params.symbol);
         if ui
-            .add_enabled(drawing_count > 0, egui::Button::new("Clear Drawings"))
+            .add_enabled(drawing_count > 0, egui::Button::new(m.clear_drawings))
             .clicked()
         {
             state.drawings.clear_symbol(params.symbol);
             ui.close();
         }
         ui.separator();
-        if ui.button("Settings...").clicked() {
+        if ui.button(m.settings_ellipsis).clicked() {
             out.open_settings = true;
             ui.close();
         }
@@ -100,6 +101,8 @@ fn show_setup_menu(
     out: &mut ChartOutput,
 ) {
     let digits = params.digits;
+    let lang = params.lang;
+    let m = &lang.strings().setup_menu;
     let step = 10f64.powi(-(digits as i32));
     let mut place = false;
     let mut delete = false;
@@ -125,11 +128,11 @@ fn show_setup_menu(
             return;
         };
 
-        ui.label(RichText::new(if *is_long { "Long Setup" } else { "Short Setup" }).strong());
+        ui.label(RichText::new(if *is_long { m.long_setup_label } else { m.short_setup_label }).strong());
         ui.separator();
 
         ui.horizontal(|ui| {
-            ui.label("Risk:");
+            ui.label(m.risk_label);
             if ui.selectable_label(risk_mode.is_percent(), "%").clicked() {
                 *risk_mode = crate::drawings::RiskMode::Percent(risk_mode.value());
             }
@@ -146,27 +149,27 @@ fn show_setup_menu(
         });
 
         ui.horizontal(|ui| {
-            ui.label("Entry:");
+            ui.label(m.entry_label);
             ui.add(egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits));
         });
         ui.horizontal(|ui| {
-            ui.label("SL:");
+            ui.label(m.sl_label);
             ui.add(egui::DragValue::new(sl_price).speed(step).fixed_decimals(digits));
         });
         ui.horizontal(|ui| {
-            ui.label("TP:");
+            ui.label(m.tp_label);
             ui.add(egui::DragValue::new(tp_price).speed(step).fixed_decimals(digits));
         });
 
         ui.horizontal(|ui| {
-            ui.label("Split entries:");
+            ui.label(m.split_entries_label);
             let mut n = *split_entries as i32;
             if ui.add(egui::DragValue::new(&mut n).range(1..=10)).changed() {
                 *split_entries = n.clamp(1, 10) as u32;
             }
         });
 
-        ui.label("Extra TPs:");
+        ui.label(m.extra_tps_label);
         let mut remove_idx = None;
         for (i, (px, pct)) in extra_tps.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -180,7 +183,7 @@ fn show_setup_menu(
         if let Some(i) = remove_idx {
             extra_tps.remove(i);
         }
-        if ui.button("+ Add TP").clicked() {
+        if ui.button(m.add_tp_btn).clicked() {
             extra_tps.push((*tp_price, 0.0));
         }
 
@@ -192,20 +195,22 @@ fn show_setup_menu(
             params.setup_tick_size,
         ) {
             Some(summary) => {
-                ui.label(format!(
-                    "Lot {:.2}  •  Risk ${:.2}  •  Reward ${:.2}",
-                    summary.total_volume, summary.risk_amount, summary.reward_amount
+                ui.label(setup_summary_line(
+                    lang,
+                    summary.total_volume,
+                    summary.risk_amount,
+                    summary.reward_amount,
                 ));
             }
             None => {
-                ui.label("Fetching symbol info...");
+                ui.label(m.fetching_symbol_info);
             }
         }
 
-        if ui.button("Place Order(s)").clicked() {
+        if ui.button(m.place_orders_btn).clicked() {
             place = true;
         }
-        if ui.button("Delete Setup").clicked() {
+        if ui.button(m.delete_setup_btn).clicked() {
             delete = true;
         }
     }
