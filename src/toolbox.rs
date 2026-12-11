@@ -4,6 +4,12 @@ use chrono::DateTime;
 use eframe::egui::{self, Color32, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{
+    alerts_tab_label, calendar_error_line, deals_tab_label, history_totals, history_totals_masked,
+    mail_from_line, mailbox_tab_label, news_error_line, orders_tab_label, rate_col_header,
+    trades_account_summary, trades_account_summary_masked, trades_tab_label, value_col_header,
+    Language,
+};
 use crate::indicators::infer_digits;
 use crate::protocol::{
     estimate_price_pnl, format_pnl_badge, AccountPayload, CalendarItem, CodebaseItem,
@@ -41,19 +47,20 @@ impl ToolboxTab {
         ToolboxTab::Journal,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
+        let t = &lang.strings().toolbox;
         match self {
-            ToolboxTab::Trades => "Trades",
-            ToolboxTab::Exposure => "Exposure",
-            ToolboxTab::History => "History",
-            ToolboxTab::News => "News",
-            ToolboxTab::Mailbox => "Mailbox",
-            ToolboxTab::Calendar => "Calendar",
-            ToolboxTab::Alerts => "Alerts",
-            ToolboxTab::Articles => "Articles",
-            ToolboxTab::Codebase => "Codebase",
-            ToolboxTab::Experts => "Experts",
-            ToolboxTab::Journal => "Journal",
+            ToolboxTab::Trades => t.tab_trades,
+            ToolboxTab::Exposure => t.tab_exposure,
+            ToolboxTab::History => t.tab_history,
+            ToolboxTab::News => t.tab_news,
+            ToolboxTab::Mailbox => t.tab_mailbox,
+            ToolboxTab::Calendar => t.tab_calendar,
+            ToolboxTab::Alerts => t.tab_alerts,
+            ToolboxTab::Articles => t.tab_articles,
+            ToolboxTab::Codebase => t.tab_codebase,
+            ToolboxTab::Experts => t.tab_experts,
+            ToolboxTab::Journal => t.tab_journal,
         }
     }
 }
@@ -211,6 +218,7 @@ pub struct ToolboxData<'a> {
     pub journal_logs: &'a [crate::protocol::TerminalLogLine],
     pub app_logs: &'a [LogEntry],
     pub hide_sensitive_info: bool,
+    pub lang: Language,
 }
 
 fn fmt_unix(ts: i64) -> String {
@@ -219,7 +227,7 @@ fn fmt_unix(ts: i64) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-const ARTICLES: [(&str, &str, &str, &str); 6] = [
+const ARTICLES_EN: [(&str, &str, &str, &str); 6] = [
     (
         "Python IPC",
         "MetaTrader 5 Python Integration Reference",
@@ -258,6 +266,52 @@ const ARTICLES: [(&str, &str, &str, &str); 6] = [
     ),
 ];
 
+const ARTICLES_TR: [(&str, &str, &str, &str); 6] = [
+    (
+        "Python IPC",
+        "MetaTrader 5 Python Entegrasyon Referansı",
+        "Resmi MetaQuotes Python IPC belgeleri (initialize, copy_rates, order_send, history_deals_get).",
+        "https://www.mql5.com/en/docs/python_metatrader5",
+    ),
+    (
+        "Emir Yürütme",
+        "MQL5 Ticaret Fonksiyonları ve CTrade Standart Kütüphanesi",
+        "Emir doldurma modları (FOK, IOC, RETURN), stop doğrulaması ve pozisyon değiştirme kuralları.",
+        "https://www.mql5.com/en/docs/standardlibrary/tradeclasses/ctrade",
+    ),
+    (
+        "Mimari",
+        "Çok Para Birimli Ticaret Sistemleri Geliştirme",
+        "Sembol senkronizasyonu, CopyRates indeksleme ve varlıklar arası spread/marjin hesaplama.",
+        "https://www.mql5.com/en/articles",
+    ),
+    (
+        "Risk",
+        "Risk Yönetimi ve Pozisyon Büyüklüğü Modelleri",
+        "Pip değeri, tick_value, kontrat büyüklüğü ve sabit-oranlı lot hesaplama.",
+        "https://www.mql5.com/en/articles/2555",
+    ),
+    (
+        "Kod Tabanı",
+        "MQL5 Kod Tabanı — Ücretsiz Göstergeler ve Araçlar",
+        "Topluluk tarafından paylaşılan göstergeler, Uzman Danışmanlar ve MT5 için yardımcı betikler.",
+        "https://www.mql5.com/en/code/mt5",
+    ),
+    (
+        "Test",
+        "Strateji Sınayıcı ve İleriye Dönük Optimizasyon",
+        "Tik seviyesinde modelleme modları, ileriye dönük test ve MT5'te özel optimizasyon kriterleri.",
+        "https://www.mql5.com/en/docs/runtime/testing",
+    ),
+];
+
+fn articles_for(lang: Language) -> [(&'static str, &'static str, &'static str, &'static str); 6] {
+    match lang {
+        Language::English => ARTICLES_EN,
+        Language::Turkish => ARTICLES_TR,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolboxPanelAction {
     None,
@@ -276,19 +330,21 @@ pub fn render_toolbox(
     let mut panel_action = ToolboxPanelAction::None;
     let unread_mail = data.mailbox.iter().filter(|m| m.unread).count();
     let armed_alerts = data.alerts.iter().filter(|a| a.enabled).count();
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
 
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
             ui.horizontal_wrapped(|ui| {
                 for tab in ToolboxTab::ALL {
-                    let mut label = tab.label().to_string();
+                    let mut label = tab.label(lang).to_string();
                     if tab == ToolboxTab::Trades {
-                        label = format!("Trades ({})", data.positions.len() + data.orders.len());
+                        label = trades_tab_label(lang, data.positions.len() + data.orders.len());
                     } else if tab == ToolboxTab::Mailbox && unread_mail > 0 {
-                        label = format!("Mailbox ({unread_mail})");
+                        label = mailbox_tab_label(lang, unread_mail);
                     } else if tab == ToolboxTab::Alerts && armed_alerts > 0 {
-                        label = format!("Alerts ({armed_alerts})");
+                        label = alerts_tab_label(lang, armed_alerts);
                     }
                     let selected = !minimized && state.active_tab == tab;
                     if ui.selectable_label(selected, label).clicked() {
@@ -301,16 +357,16 @@ pub fn render_toolbox(
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let (min_lbl, min_tip) = if minimized {
-                ("↑", "Expand Bottom Panel")
+                ("↑", t.expand_panel_hover)
             } else {
-                ("↓", "Minimize Bottom Panel")
+                ("↓", t.minimize_panel_hover)
             };
             if ui.small_button(min_lbl).on_hover_text(min_tip).clicked() {
                 panel_action = ToolboxPanelAction::ToggleMinimize;
             }
             if ui
                 .small_button("×")
-                .on_hover_text("Close Bottom Panel (Ctrl+T)")
+                .on_hover_text(t.close_panel_hover)
                 .clicked()
             {
                 panel_action = ToolboxPanelAction::Hide;
@@ -324,6 +380,8 @@ pub fn render_toolbox(
 
     ui.separator();
 
+    let experts_log_title = t.experts_log_title;
+    let journal_log_title = t.journal_log_title;
     match state.active_tab {
         ToolboxTab::Trades => render_trades(ui, state, &data, &mut actions),
         ToolboxTab::Exposure => render_exposure(ui, state, &data),
@@ -332,10 +390,10 @@ pub fn render_toolbox(
         ToolboxTab::Mailbox => render_mailbox(ui, state, &data, &mut actions),
         ToolboxTab::Calendar => render_calendar(ui, state, &data, &mut actions),
         ToolboxTab::Alerts => render_alerts(ui, state, &data, &mut actions),
-        ToolboxTab::Articles => render_articles(ui, state),
+        ToolboxTab::Articles => render_articles(ui, state, lang),
         ToolboxTab::Codebase => render_codebase(ui, state, &data, &mut actions),
-        ToolboxTab::Experts => render_logs(ui, state, "MT5 MQL5\\Logs (Experts)", data.experts_logs, &[], &mut actions),
-        ToolboxTab::Journal => render_logs(ui, state, "MT5 Journal & Bridge Events", data.journal_logs, data.app_logs, &mut actions),
+        ToolboxTab::Experts => render_logs(ui, state, experts_log_title, data.experts_logs, &[], &mut actions, lang),
+        ToolboxTab::Journal => render_logs(ui, state, journal_log_title, data.journal_logs, data.app_logs, &mut actions, lang),
     }
 
     (actions, panel_action)
@@ -586,22 +644,24 @@ fn render_trades(
     let pal = table_palette(ui);
     let green = pal.ok_fg;
     let red = pal.err_fg;
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     let pos_len = data.positions.len();
     let total_rows = pos_len + data.orders.len();
     let bottom_reserve = if data.account.is_some() { 26.0 } else { 0.0 };
 
-    const COLS: [TableCol<'static>; 11] = [
-        TableCol { title: "Ticket", default_w: 88.0, min_w: 48.0 },
-        TableCol { title: "Symbol", default_w: 84.0, min_w: 48.0 },
-        TableCol { title: "Type", default_w: 92.0, min_w: 48.0 },
-        TableCol { title: "Lots", default_w: 58.0, min_w: 40.0 },
-        TableCol { title: "Open/Price", default_w: 88.0, min_w: 52.0 },
-        TableCol { title: "Current", default_w: 86.0, min_w: 52.0 },
-        TableCol { title: "SL", default_w: 136.0, min_w: 58.0 },
-        TableCol { title: "TP", default_w: 136.0, min_w: 58.0 },
-        TableCol { title: "Swap", default_w: 64.0, min_w: 42.0 },
-        TableCol { title: "Profit", default_w: 80.0, min_w: 48.0 },
-        TableCol { title: "Actions", default_w: 124.0, min_w: 76.0 },
+    let cols: [TableCol<'_>; 11] = [
+        TableCol { title: t.col_ticket, default_w: 88.0, min_w: 48.0 },
+        TableCol { title: t.col_symbol, default_w: 84.0, min_w: 48.0 },
+        TableCol { title: t.col_type, default_w: 92.0, min_w: 48.0 },
+        TableCol { title: t.col_lots, default_w: 58.0, min_w: 40.0 },
+        TableCol { title: t.col_open_price, default_w: 88.0, min_w: 52.0 },
+        TableCol { title: t.col_current, default_w: 86.0, min_w: 52.0 },
+        TableCol { title: t.col_sl, default_w: 136.0, min_w: 58.0 },
+        TableCol { title: t.col_tp, default_w: 136.0, min_w: 58.0 },
+        TableCol { title: t.col_swap, default_w: 64.0, min_w: 42.0 },
+        TableCol { title: t.col_profit, default_w: 80.0, min_w: 48.0 },
+        TableCol { title: t.col_actions, default_w: 124.0, min_w: 76.0 },
     ];
 
     let editing_ticket = &mut state.editing_ticket;
@@ -613,9 +673,9 @@ fn render_trades(
         ui,
         &mut state.col_widths,
         "trades_grid",
-        &COLS,
+        &cols,
         total_rows,
-        Some("No open positions or pending orders"),
+        Some(t.trades_empty),
         bottom_reserve,
         |ui, row_i, col_i| {
             if row_i < pos_len {
@@ -716,7 +776,7 @@ fn render_trades(
                     }
                     10 => {
                         if is_editing {
-                            if ui.small_button("Save").clicked() {
+                            if ui.small_button(t.btn_save).clicked() {
                                 actions.push(ToolboxAction::ModifyPosition {
                                     ticket: pos.ticket,
                                     sl: edit_sl.parse().unwrap_or(0.0),
@@ -724,16 +784,16 @@ fn render_trades(
                                 });
                                 *editing_ticket = None;
                             }
-                            if ui.small_button("Cancel").clicked() {
+                            if ui.small_button(t.btn_cancel).clicked() {
                                 *editing_ticket = None;
                             }
                         } else {
-                            if ui.small_button("Edit").clicked() {
+                            if ui.small_button(t.btn_edit).clicked() {
                                 *editing_ticket = Some(pos.ticket);
                                 *edit_sl = if pos.sl > 0.0 { format!("{:.d$}", pos.sl) } else { "0".into() };
                                 *edit_tp = if pos.tp > 0.0 { format!("{:.d$}", pos.tp) } else { "0".into() };
                             }
-                            if ui.small_button("Close").clicked() {
+                            if ui.small_button(t.btn_close).clicked() {
                                 actions.push(ToolboxAction::ClosePosition(pos.ticket));
                             }
                         }
@@ -771,7 +831,7 @@ fn render_trades(
                         }
                     }
                     5 => {
-                        ui.label("Pending");
+                        ui.label(t.pending_label);
                     }
                     6 => {
                         if is_editing {
@@ -828,7 +888,7 @@ fn render_trades(
                     }
                     10 => {
                         if is_editing {
-                            if ui.small_button("Save").clicked() {
+                            if ui.small_button(t.btn_save).clicked() {
                                 actions.push(ToolboxAction::ModifyOrder {
                                     ticket: ord.ticket,
                                     price: edit_price.parse().unwrap_or(ord.price),
@@ -837,17 +897,17 @@ fn render_trades(
                                 });
                                 *editing_ticket = None;
                             }
-                            if ui.small_button("Cancel").clicked() {
+                            if ui.small_button(t.btn_cancel).clicked() {
                                 *editing_ticket = None;
                             }
                         } else {
-                            if ui.small_button("Edit").clicked() {
+                            if ui.small_button(t.btn_edit).clicked() {
                                 *editing_ticket = Some(ord.ticket);
                                 *edit_price = format!("{:.d$}", ord.price);
                                 *edit_sl = if ord.sl > 0.0 { format!("{:.d$}", ord.sl) } else { "0".into() };
                                 *edit_tp = if ord.tp > 0.0 { format!("{:.d$}", ord.tp) } else { "0".into() };
                             }
-                            if ui.small_button("Delete").clicked() {
+                            if ui.small_button(t.btn_delete).clicked() {
                                 actions.push(ToolboxAction::CancelOrder(ord.ticket));
                             }
                         }
@@ -861,21 +921,23 @@ fn render_trades(
     if let Some(acct) = data.account {
         ui.separator();
         ui.horizontal(|ui| {
-            ui.monospace(format_trades_account_summary(acct, data.hide_sensitive_info));
+            ui.monospace(format_trades_account_summary(lang, acct, data.hide_sensitive_info));
         });
     }
 }
 
 fn render_exposure(ui: &mut egui::Ui, state: &mut ToolboxUiState, data: &ToolboxData<'_>) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     let curr = data.account.map(|a| a.currency.as_str()).unwrap_or("USD");
-    let rate_hdr = format!("Rate ({curr})");
-    let val_hdr = format!("Value ({curr})");
+    let rate_hdr = rate_col_header(lang, curr);
+    let val_hdr = value_col_header(lang, curr);
     let cols = [
-        TableCol { title: "Asset", default_w: 95.0, min_w: 50.0 },
-        TableCol { title: "Net Volume", default_w: 120.0, min_w: 60.0 },
+        TableCol { title: t.col_asset, default_w: 95.0, min_w: 50.0 },
+        TableCol { title: t.col_net_volume, default_w: 120.0, min_w: 60.0 },
         TableCol { title: &rate_hdr, default_w: 115.0, min_w: 60.0 },
         TableCol { title: &val_hdr, default_w: 120.0, min_w: 60.0 },
-        TableCol { title: "Share (%)", default_w: 165.0, min_w: 70.0 },
+        TableCol { title: t.col_share_pct, default_w: 165.0, min_w: 70.0 },
     ];
     let pal = table_palette(ui);
 
@@ -885,7 +947,7 @@ fn render_exposure(ui: &mut egui::Ui, state: &mut ToolboxUiState, data: &Toolbox
         "exposure_grid",
         &cols,
         data.exposure.len(),
-        Some("No exposure data yet."),
+        Some(t.exposure_empty),
         0.0,
         |ui, row_i, col_i| {
             let item = &data.exposure[row_i];
@@ -942,28 +1004,31 @@ fn render_history(
     data: &ToolboxData<'_>,
     actions: &mut Vec<ToolboxAction>,
 ) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     let (profit, comm, swap) = data.history_deals.iter().fold((0.0, 0.0, 0.0), |acc, d| {
         (acc.0 + d.profit, acc.1 + d.commission, acc.2 + d.swap)
     });
 
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(!state.history_show_orders, format!("Deals ({})", data.history_deals.len())).clicked() {
+        if ui.selectable_label(!state.history_show_orders, deals_tab_label(lang, data.history_deals.len())).clicked() {
             state.history_show_orders = false;
         }
-        if ui.selectable_label(state.history_show_orders, format!("Orders ({})", data.history_orders.len())).clicked() {
+        if ui.selectable_label(state.history_show_orders, orders_tab_label(lang, data.history_orders.len())).clicked() {
             state.history_show_orders = true;
         }
         ui.separator();
-        for (lbl, d) in [("Today", 0), ("7D", 7), ("30D", 30), ("90D", 90)] {
+        for (lbl, d) in [(t.today_label, 0), ("7D", 7), ("30D", 30), ("90D", 90)] {
             if ui.selectable_label(data.history_days == d, lbl).clicked() {
                 actions.push(ToolboxAction::ChangeHistoryDays(d));
             }
         }
-        if ui.button(if data.history_loading { "Loading..." } else { "Refresh" }).clicked() {
+        if ui.button(if data.history_loading { t.loading_label } else { t.refresh_btn }).clicked() {
             actions.push(ToolboxAction::ChangeHistoryDays(data.history_days));
         }
         ui.separator();
         ui.monospace(format_history_totals(
+            lang,
             profit,
             comm,
             swap,
@@ -974,26 +1039,26 @@ fn render_history(
 
     let pal = table_palette(ui);
     if !state.history_show_orders {
-        const DEAL_COLS: [TableCol<'static>; 11] = [
-            TableCol { title: "Time", default_w: 118.0, min_w: 60.0 },
-            TableCol { title: "Ticket", default_w: 84.0, min_w: 48.0 },
-            TableCol { title: "Symbol", default_w: 82.0, min_w: 48.0 },
-            TableCol { title: "Type", default_w: 64.0, min_w: 42.0 },
-            TableCol { title: "Entry", default_w: 64.0, min_w: 42.0 },
-            TableCol { title: "Lots", default_w: 58.0, min_w: 40.0 },
-            TableCol { title: "Price", default_w: 84.0, min_w: 52.0 },
-            TableCol { title: "Comm", default_w: 68.0, min_w: 44.0 },
-            TableCol { title: "Swap", default_w: 64.0, min_w: 42.0 },
-            TableCol { title: "Profit", default_w: 78.0, min_w: 48.0 },
-            TableCol { title: "Comment", default_w: 170.0, min_w: 60.0 },
+        let deal_cols: [TableCol<'_>; 11] = [
+            TableCol { title: t.col_time, default_w: 118.0, min_w: 60.0 },
+            TableCol { title: t.col_ticket, default_w: 84.0, min_w: 48.0 },
+            TableCol { title: t.col_symbol, default_w: 82.0, min_w: 48.0 },
+            TableCol { title: t.col_type, default_w: 64.0, min_w: 42.0 },
+            TableCol { title: t.col_entry, default_w: 64.0, min_w: 42.0 },
+            TableCol { title: t.col_lots, default_w: 58.0, min_w: 40.0 },
+            TableCol { title: t.col_price, default_w: 84.0, min_w: 52.0 },
+            TableCol { title: t.col_comm, default_w: 68.0, min_w: 44.0 },
+            TableCol { title: t.col_swap, default_w: 64.0, min_w: 42.0 },
+            TableCol { title: t.col_profit, default_w: 78.0, min_w: 48.0 },
+            TableCol { title: t.col_comment, default_w: 170.0, min_w: 60.0 },
         ];
         render_bordered_table(
             ui,
             &mut state.col_widths,
             "hist_deals",
-            &DEAL_COLS,
+            &deal_cols,
             data.history_deals.len(),
-            Some("No closed deals in this period."),
+            Some(t.deals_empty),
             0.0,
             |ui, row_i, col_i| {
                 let d = &data.history_deals[row_i];
@@ -1057,25 +1122,25 @@ fn render_history(
             },
         );
     } else {
-        const ORDER_COLS: [TableCol<'static>; 10] = [
-            TableCol { title: "Setup", default_w: 118.0, min_w: 60.0 },
-            TableCol { title: "Ticket", default_w: 84.0, min_w: 48.0 },
-            TableCol { title: "Symbol", default_w: 82.0, min_w: 48.0 },
-            TableCol { title: "Type", default_w: 94.0, min_w: 48.0 },
-            TableCol { title: "Lots", default_w: 58.0, min_w: 40.0 },
-            TableCol { title: "Price", default_w: 84.0, min_w: 52.0 },
-            TableCol { title: "SL", default_w: 80.0, min_w: 50.0 },
-            TableCol { title: "TP", default_w: 80.0, min_w: 50.0 },
-            TableCol { title: "State", default_w: 82.0, min_w: 48.0 },
-            TableCol { title: "Comment", default_w: 170.0, min_w: 60.0 },
+        let order_cols: [TableCol<'_>; 10] = [
+            TableCol { title: t.col_setup, default_w: 118.0, min_w: 60.0 },
+            TableCol { title: t.col_ticket, default_w: 84.0, min_w: 48.0 },
+            TableCol { title: t.col_symbol, default_w: 82.0, min_w: 48.0 },
+            TableCol { title: t.col_type, default_w: 94.0, min_w: 48.0 },
+            TableCol { title: t.col_lots, default_w: 58.0, min_w: 40.0 },
+            TableCol { title: t.col_price, default_w: 84.0, min_w: 52.0 },
+            TableCol { title: t.col_sl, default_w: 80.0, min_w: 50.0 },
+            TableCol { title: t.col_tp, default_w: 80.0, min_w: 50.0 },
+            TableCol { title: t.col_state, default_w: 82.0, min_w: 48.0 },
+            TableCol { title: t.col_comment, default_w: 170.0, min_w: 60.0 },
         ];
         render_bordered_table(
             ui,
             &mut state.col_widths,
             "hist_orders",
-            &ORDER_COLS,
+            &order_cols,
             data.history_orders.len(),
-            Some("No historical orders in this period."),
+            Some(t.orders_empty),
             0.0,
             |ui, row_i, col_i| {
                 let o = &data.history_orders[row_i];
@@ -1129,30 +1194,32 @@ fn render_news(
     data: &ToolboxData<'_>,
     actions: &mut Vec<ToolboxAction>,
 ) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     ui.horizontal(|ui| {
-        ui.label("Market News Feed (Investing.com Forex RSS)");
-        if ui.button(if data.news_loading { "Fetching..." } else { "Refresh News" }).clicked() {
+        ui.label(t.news_feed_label);
+        if ui.button(if data.news_loading { t.fetching_label } else { t.refresh_news_btn }).clicked() {
             actions.push(ToolboxAction::RefreshNews);
         }
     });
     ui.separator();
     if !data.news_error.is_empty() {
         let pal = table_palette(ui);
-        ui.colored_label(pal.err_fg, format!("News error: {}", data.news_error));
+        ui.colored_label(pal.err_fg, news_error_line(lang, data.news_error));
         return;
     }
-    const COLS: [TableCol<'static>; 3] = [
-        TableCol { title: "Published", default_w: 170.0, min_w: 80.0 },
-        TableCol { title: "Headline", default_w: 480.0, min_w: 120.0 },
-        TableCol { title: "Source", default_w: 140.0, min_w: 60.0 },
+    let cols: [TableCol<'_>; 3] = [
+        TableCol { title: t.col_published, default_w: 170.0, min_w: 80.0 },
+        TableCol { title: t.col_headline, default_w: 480.0, min_w: 120.0 },
+        TableCol { title: t.col_source, default_w: 140.0, min_w: 60.0 },
     ];
     render_bordered_table(
         ui,
         &mut state.col_widths,
         "news_grid",
-        &COLS,
+        &cols,
         data.news.len(),
-        Some("No news loaded yet."),
+        Some(t.news_empty),
         0.0,
         |ui, row_i, col_i| {
             let item = &data.news[row_i];
@@ -1178,9 +1245,11 @@ fn render_mailbox(
     data: &ToolboxData<'_>,
     actions: &mut Vec<ToolboxAction>,
 ) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     ui.horizontal(|ui| {
-        ui.label("Account, Execution & Alert Notifications");
-        if ui.button("Clear Mailbox").clicked() {
+        ui.label(t.mailbox_label);
+        if ui.button(t.clear_mailbox_btn).clicked() {
             actions.push(ToolboxAction::ClearMailbox);
         }
     });
@@ -1206,11 +1275,11 @@ fn render_mailbox(
                 .or_else(|| data.mailbox.first());
             if let Some(m) = msg {
                 ui.strong(&m.subject);
-                ui.label(RichText::new(format!("From: {} • {}", m.from, m.time)).small().weak());
+                ui.label(RichText::new(mail_from_line(lang, &m.from, &m.time)).small().weak());
                 ui.separator();
                 ui.label(&m.body);
             } else {
-                ui.label("Inbox is empty.");
+                ui.label(t.inbox_empty);
             }
         });
     });
@@ -1222,6 +1291,8 @@ fn render_calendar(
     data: &ToolboxData<'_>,
     actions: &mut Vec<ToolboxAction>,
 ) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     ui.horizontal_wrapped(|ui| {
         for imp in ["ALL", "HIGH", "MEDIUM", "LOW"] {
             if ui.selectable_label(state.calendar_impact == imp, imp).clicked() {
@@ -1229,9 +1300,9 @@ fn render_calendar(
             }
         }
         ui.separator();
-        ui.label("Currency:");
+        ui.label(t.currency_label);
         ui.add(egui::TextEdit::singleline(&mut state.calendar_currency).desired_width(60.0));
-        if ui.button(if data.calendar_loading { "Loading..." } else { "Refresh Calendar" }).clicked() {
+        if ui.button(if data.calendar_loading { t.loading_label } else { t.refresh_calendar_btn }).clicked() {
             actions.push(ToolboxAction::RefreshCalendar);
         }
     });
@@ -1242,7 +1313,7 @@ fn render_calendar(
         AppTheme::Light
     });
     if !data.calendar_error.is_empty() {
-        ui.colored_label(pal.err_fg, format!("Calendar error: {}", data.calendar_error));
+        ui.colored_label(pal.err_fg, calendar_error_line(lang, data.calendar_error));
         return;
     }
     let cur_filter = state.calendar_currency.trim().to_uppercase();
@@ -1256,21 +1327,21 @@ fn render_calendar(
                     || ev.country.to_uppercase() == cur_filter)
         })
         .collect();
-    const COLS: [TableCol<'static>; 6] = [
-        TableCol { title: "Date", default_w: 145.0, min_w: 70.0 },
-        TableCol { title: "Currency", default_w: 76.0, min_w: 44.0 },
-        TableCol { title: "Impact", default_w: 76.0, min_w: 44.0 },
-        TableCol { title: "Event", default_w: 320.0, min_w: 100.0 },
-        TableCol { title: "Forecast", default_w: 88.0, min_w: 50.0 },
-        TableCol { title: "Previous", default_w: 88.0, min_w: 50.0 },
+    let cols: [TableCol<'_>; 6] = [
+        TableCol { title: t.col_date, default_w: 145.0, min_w: 70.0 },
+        TableCol { title: t.col_currency, default_w: 76.0, min_w: 44.0 },
+        TableCol { title: t.col_impact, default_w: 76.0, min_w: 44.0 },
+        TableCol { title: t.col_event, default_w: 320.0, min_w: 100.0 },
+        TableCol { title: t.col_forecast, default_w: 88.0, min_w: 50.0 },
+        TableCol { title: t.col_previous, default_w: 88.0, min_w: 50.0 },
     ];
     render_bordered_table(
         ui,
         &mut state.col_widths,
         "cal_grid",
-        &COLS,
+        &cols,
         filtered.len(),
-        Some("No calendar events match this filter."),
+        Some(t.calendar_empty),
         0.0,
         |ui, row_i, col_i| {
             let ev = filtered[row_i];
@@ -1310,6 +1381,9 @@ fn render_alerts(
     data: &ToolboxData<'_>,
     actions: &mut Vec<ToolboxAction>,
 ) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
+    let a_s = &lang.strings().alarms;
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("alert_sym")
             .selected_text(&state.alert_symbol)
@@ -1327,9 +1401,9 @@ fn render_alerts(
                     ui.selectable_value(&mut state.alert_condition, c, c.label());
                 }
             });
-        ui.add(egui::TextEdit::singleline(&mut state.alert_value).hint_text("Price / Value").desired_width(90.0));
-        ui.add(egui::TextEdit::singleline(&mut state.alert_note).hint_text("Note (optional)").desired_width(150.0));
-        if ui.button("+ Create Alert").clicked() {
+        ui.add(egui::TextEdit::singleline(&mut state.alert_value).hint_text(a_s.price_value_hint).desired_width(90.0));
+        ui.add(egui::TextEdit::singleline(&mut state.alert_note).hint_text(a_s.note_hint).desired_width(150.0));
+        if ui.button(t.create_alert_btn).clicked() {
             if let Ok(val) = state.alert_value.trim().parse::<f64>() {
                 if val > 0.0 {
                     actions.push(ToolboxAction::AddAlert {
@@ -1346,29 +1420,29 @@ fn render_alerts(
     });
     ui.separator();
 
-    const COLS: [TableCol<'static>; 8] = [
-        TableCol { title: "State", default_w: 74.0, min_w: 50.0 },
-        TableCol { title: "Symbol", default_w: 84.0, min_w: 48.0 },
-        TableCol { title: "Condition", default_w: 86.0, min_w: 50.0 },
-        TableCol { title: "Target", default_w: 84.0, min_w: 50.0 },
-        TableCol { title: "Hits", default_w: 52.0, min_w: 36.0 },
-        TableCol { title: "Last Triggered", default_w: 110.0, min_w: 60.0 },
-        TableCol { title: "Note", default_w: 195.0, min_w: 60.0 },
-        TableCol { title: "Action", default_w: 74.0, min_w: 50.0 },
+    let cols: [TableCol<'_>; 8] = [
+        TableCol { title: t.col_state, default_w: 74.0, min_w: 50.0 },
+        TableCol { title: t.col_symbol, default_w: 84.0, min_w: 48.0 },
+        TableCol { title: t.col_condition, default_w: 86.0, min_w: 50.0 },
+        TableCol { title: t.col_target, default_w: 84.0, min_w: 50.0 },
+        TableCol { title: t.col_hits, default_w: 52.0, min_w: 36.0 },
+        TableCol { title: t.col_last_triggered, default_w: 110.0, min_w: 60.0 },
+        TableCol { title: t.col_note, default_w: 195.0, min_w: 60.0 },
+        TableCol { title: t.col_action, default_w: 74.0, min_w: 50.0 },
     ];
     render_bordered_table(
         ui,
         &mut state.col_widths,
         "alerts_grid",
-        &COLS,
+        &cols,
         data.alerts.len(),
-        Some("No price alerts created."),
+        Some(t.alerts_empty),
         0.0,
         |ui, row_i, col_i| {
             let a = &data.alerts[row_i];
             match col_i {
                 0 => {
-                    if ui.small_button(if a.enabled { "Armed" } else { "Paused" }).clicked() {
+                    if ui.small_button(if a.enabled { a_s.armed_label } else { a_s.paused_label }).clicked() {
                         actions.push(ToolboxAction::ToggleAlert(a.id));
                     }
                 }
@@ -1391,7 +1465,7 @@ fn render_alerts(
                     ui.label(if a.note.is_empty() { "—" } else { &a.note });
                 }
                 7 => {
-                    if ui.small_button("Delete").clicked() {
+                    if ui.small_button(t.btn_delete).clicked() {
                         actions.push(ToolboxAction::DeleteAlert(a.id));
                     }
                 }
@@ -1401,15 +1475,16 @@ fn render_alerts(
     );
 }
 
-fn render_articles(ui: &mut egui::Ui, state: &mut ToolboxUiState) {
+fn render_articles(ui: &mut egui::Ui, state: &mut ToolboxUiState, lang: Language) {
+    let t = &lang.strings().toolbox;
     ui.horizontal(|ui| {
-        ui.label("Filter:");
+        ui.label(t.filter_label);
         ui.add(egui::TextEdit::singleline(&mut state.article_filter).desired_width(220.0));
-        ui.hyperlink_to("Browse All MQL5 Articles ↗", "https://www.mql5.com/en/articles");
+        ui.hyperlink_to(t.browse_articles_link, "https://www.mql5.com/en/articles");
     });
     ui.separator();
     let q = state.article_filter.trim().to_lowercase();
-    let filtered: Vec<(&str, &str, &str, &str)> = ARTICLES
+    let filtered: Vec<(&str, &str, &str, &str)> = articles_for(lang)
         .iter()
         .copied()
         .filter(|(cat, title, summary, _)| {
@@ -1419,18 +1494,18 @@ fn render_articles(ui: &mut egui::Ui, state: &mut ToolboxUiState) {
                 || summary.to_lowercase().contains(&q)
         })
         .collect();
-    const COLS: [TableCol<'static>; 3] = [
-        TableCol { title: "Category", default_w: 110.0, min_w: 60.0 },
-        TableCol { title: "Title", default_w: 290.0, min_w: 100.0 },
-        TableCol { title: "Summary", default_w: 480.0, min_w: 120.0 },
+    let cols: [TableCol<'_>; 3] = [
+        TableCol { title: t.col_category, default_w: 110.0, min_w: 60.0 },
+        TableCol { title: t.col_title, default_w: 290.0, min_w: 100.0 },
+        TableCol { title: t.col_summary, default_w: 480.0, min_w: 120.0 },
     ];
     render_bordered_table(
         ui,
         &mut state.col_widths,
         "articles_grid",
-        &COLS,
+        &cols,
         filtered.len(),
-        Some("No articles match filter."),
+        Some(t.articles_empty),
         0.0,
         |ui, row_i, col_i| {
             let (cat, title, summary, url) = filtered[row_i];
@@ -1456,17 +1531,19 @@ fn render_codebase(
     data: &ToolboxData<'_>,
     actions: &mut Vec<ToolboxAction>,
 ) {
+    let lang = data.lang;
+    let t = &lang.strings().toolbox;
     ui.horizontal_wrapped(|ui| {
         for cat in ["ALL", "Experts", "Indicators", "Scripts"] {
             if ui.selectable_label(state.codebase_category == cat, cat).clicked() {
                 state.codebase_category = cat.into();
             }
         }
-        ui.add(egui::TextEdit::singleline(&mut state.codebase_filter).hint_text("Search local MQL5...").desired_width(150.0));
-        if ui.button("Rescan MQL5 Folder").clicked() {
+        ui.add(egui::TextEdit::singleline(&mut state.codebase_filter).hint_text(t.search_mql5_hint).desired_width(150.0));
+        if ui.button(t.rescan_mql5_btn).clicked() {
             actions.push(ToolboxAction::RefreshCodebase);
         }
-        ui.hyperlink_to("MQL5 CodeBase ↗", "https://www.mql5.com/en/code/mt5");
+        ui.hyperlink_to(t.codebase_link_label, "https://www.mql5.com/en/code/mt5");
     });
     ui.separator();
 
@@ -1479,21 +1556,21 @@ fn render_codebase(
                 && (q.is_empty() || item.name.to_lowercase().contains(&q))
         })
         .collect();
-    const COLS: [TableCol<'static>; 6] = [
-        TableCol { title: "Category", default_w: 92.0, min_w: 55.0 },
-        TableCol { title: "Name", default_w: 190.0, min_w: 80.0 },
-        TableCol { title: "Type", default_w: 66.0, min_w: 44.0 },
-        TableCol { title: "Relative Path", default_w: 280.0, min_w: 100.0 },
-        TableCol { title: "Size", default_w: 82.0, min_w: 50.0 },
-        TableCol { title: "Modified", default_w: 126.0, min_w: 65.0 },
+    let cols: [TableCol<'_>; 6] = [
+        TableCol { title: t.col_category, default_w: 92.0, min_w: 55.0 },
+        TableCol { title: t.col_name, default_w: 190.0, min_w: 80.0 },
+        TableCol { title: t.col_type, default_w: 66.0, min_w: 44.0 },
+        TableCol { title: t.col_relative_path, default_w: 280.0, min_w: 100.0 },
+        TableCol { title: t.col_size, default_w: 82.0, min_w: 50.0 },
+        TableCol { title: t.col_modified, default_w: 126.0, min_w: 65.0 },
     ];
     render_bordered_table(
         ui,
         &mut state.col_widths,
         "codebase_grid",
-        &COLS,
+        &cols,
         filtered.len(),
-        Some("No local MQL5 files found."),
+        Some(t.codebase_empty),
         0.0,
         |ui, row_i, col_i| {
             let item = filtered[row_i];
@@ -1529,11 +1606,13 @@ fn render_logs(
     mt5_lines: &[crate::protocol::TerminalLogLine],
     app_lines: &[LogEntry],
     actions: &mut Vec<ToolboxAction>,
+    lang: Language,
 ) {
+    let t = &lang.strings().toolbox;
     ui.horizontal(|ui| {
         ui.label(title);
-        ui.add(egui::TextEdit::singleline(&mut state.log_filter).hint_text("Filter logs...").desired_width(180.0));
-        if ui.button("Refresh Logs").clicked() {
+        ui.add(egui::TextEdit::singleline(&mut state.log_filter).hint_text(t.filter_logs_hint).desired_width(180.0));
+        if ui.button(t.refresh_logs_btn).clicked() {
             actions.push(ToolboxAction::RefreshLogs);
         }
     });
@@ -1560,18 +1639,18 @@ fn render_logs(
         .collect();
     let app_n = filtered_app.len();
     let total = app_n + filtered_mt5.len();
-    const COLS: [TableCol<'static>; 3] = [
-        TableCol { title: "Time", default_w: 112.0, min_w: 60.0 },
-        TableCol { title: "Source", default_w: 135.0, min_w: 60.0 },
-        TableCol { title: "Message", default_w: 580.0, min_w: 120.0 },
+    let cols: [TableCol<'_>; 3] = [
+        TableCol { title: t.col_time, default_w: 112.0, min_w: 60.0 },
+        TableCol { title: t.col_source, default_w: 135.0, min_w: 60.0 },
+        TableCol { title: t.col_message, default_w: 580.0, min_w: 120.0 },
     ];
     render_bordered_table(
         ui,
         &mut state.col_widths,
         "logs_grid",
-        &COLS,
+        &cols,
         total,
-        Some("No log entries."),
+        Some(t.logs_empty),
         0.0,
         |ui, row_i, col_i| {
             if row_i < app_n {
@@ -1683,6 +1762,7 @@ mod tests {
                                     journal_logs: &[],
                                     app_logs: &[],
                                     hide_sensitive_info: false,
+                                    lang: Language::English,
                                 };
                                 let mut changed = None;
                                 start_avail = ui.available_rect_before_wrap();
@@ -1775,19 +1855,19 @@ mod tests {
             profit: 246.80,
             currency: "USD".into(),
         };
-        let visible = format_trades_account_summary(&acct, false);
+        let visible = format_trades_account_summary(Language::English, &acct, false);
         assert!(visible.contains("25432.10"));
         assert!(visible.contains("+246.80"));
-        let hidden = format_trades_account_summary(&acct, true);
+        let hidden = format_trades_account_summary(Language::English, &acct, true);
         assert!(!hidden.contains("25432"));
         assert!(!hidden.contains("25678"));
         assert!(!hidden.contains("246.80"));
         assert!(hidden.contains("Balance: ••••"));
         assert!(hidden.contains("Profit: ••••"));
 
-        let hist_visible = format_history_totals(150.0, -12.5, -3.5, false);
+        let hist_visible = format_history_totals(Language::English, 150.0, -12.5, -3.5, false);
         assert!(hist_visible.contains("+150.00"));
-        let hist_hidden = format_history_totals(150.0, -12.5, -3.5, true);
+        let hist_hidden = format_history_totals(Language::English, 150.0, -12.5, -3.5, true);
         assert!(!hist_hidden.contains("150"));
         assert!(!hist_hidden.contains("12.5"));
         assert!(hist_hidden.contains("Net: ••••"));
@@ -1824,31 +1904,31 @@ fn render_stop_level_cell(
     });
 }
 
-fn format_trades_account_summary(acct: &AccountPayload, hide_sensitive: bool) -> String {
+fn format_trades_account_summary(lang: Language, acct: &AccountPayload, hide_sensitive: bool) -> String {
     if hide_sensitive {
-        return "Balance: ••••   Equity: ••••   Margin: ••••   Free Margin: ••••   Margin Level: ••••   Profit: ••••".into();
+        return trades_account_summary_masked(lang).to_string();
     }
     let ml = if acct.margin > 0.0 {
         format!("{:.2}%", (acct.equity / acct.margin) * 100.0)
     } else {
         "—".into()
     };
-    format!(
-        "Balance: {:.2} {}   Equity: {:.2}   Margin: {:.2}   Free Margin: {:.2}   Margin Level: {}   Profit: {:+.2}",
-        acct.balance, acct.currency, acct.equity, acct.margin, acct.free_margin, ml, acct.profit
+    trades_account_summary(
+        lang,
+        acct.balance,
+        &acct.currency,
+        acct.equity,
+        acct.margin,
+        acct.free_margin,
+        &ml,
+        acct.profit,
     )
 }
 
-fn format_history_totals(profit: f64, comm: f64, swap: f64, hide_sensitive: bool) -> String {
+fn format_history_totals(lang: Language, profit: f64, comm: f64, swap: f64, hide_sensitive: bool) -> String {
     if hide_sensitive {
-        "Profit: ••••  Comm: ••••  Swap: ••••  Net: ••••".into()
+        history_totals_masked(lang).to_string()
     } else {
-        format!(
-            "Profit: {:+.2}  Comm: {:.2}  Swap: {:.2}  Net: {:+.2}",
-            profit,
-            comm,
-            swap,
-            profit + comm + swap
-        )
+        history_totals(lang, profit, comm, swap)
     }
 }

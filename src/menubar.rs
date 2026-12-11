@@ -2,6 +2,7 @@ use eframe::egui::{self, Button, OpenUrl, Ui};
 
 use crate::chart::{ChartLayout, ChartStyle};
 use crate::drawings::DrawingTool;
+use crate::i18n::{Language, MenuStrings};
 use crate::multi_account::AccountSlotState;
 use crate::protocol::Timeframe;
 use crate::theme::AppTheme;
@@ -62,6 +63,7 @@ pub struct MenuBarState<'a> {
     pub show_accounts: bool,
     pub show_toolbox: bool,
     pub theme: AppTheme,
+    pub language: Language,
     pub fullscreen: bool,
     pub chart_layout: ChartLayout,
     pub panes_summary: &'a [(String, Timeframe)],
@@ -115,11 +117,12 @@ fn disabled_item(ui: &mut Ui, label: &str, shortcut: &str) {
 /// Renders the MetaTrader 5 style top menu bar (`File`, `View`, `Insert`, `Charts`, `Tools`, `Window`, `Help`).
 pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuCommand> {
     let mut cmd: Option<MenuCommand> = None;
+    let m: &MenuStrings = &state.language.strings().menu;
 
     egui::MenuBar::new().ui(ui, |ui| {
         // 1. File
-        ui.menu_button("File", |ui| {
-            ui.menu_button("New Chart", |ui| {
+        ui.menu_button(m.file, |ui| {
+            ui.menu_button(m.file_new_chart, |ui| {
                 for sym in state.watchlist {
                     if check_btn(ui, *sym == state.active_symbol, sym, "") {
                         cmd = Some(MenuCommand::SwitchSymbol(sym.clone()));
@@ -133,7 +136,7 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                     .collect();
                 if !extras.is_empty() {
                     ui.separator();
-                    ui.menu_button("More Symbols", |ui| {
+                    ui.menu_button(m.file_more_symbols, |ui| {
                         for sym in extras {
                             if action_btn(ui, sym, "") {
                                 cmd = Some(MenuCommand::SwitchSymbol(sym.clone()));
@@ -142,28 +145,28 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                     });
                 }
             });
-            ui.menu_button("Open Deleted", |ui| {
-                disabled_item(ui, "No closed charts", "");
+            ui.menu_button(m.file_open_deleted, |ui| {
+                disabled_item(ui, m.file_no_closed_charts, "");
             });
-            ui.menu_button("Profiles", |ui| {
-                check_btn(ui, true, "Default", "");
+            ui.menu_button(m.file_profiles, |ui| {
+                check_btn(ui, true, m.file_default, "");
                 ui.separator();
-                disabled_item(ui, "Save As...", "");
-                disabled_item(ui, "Remove", "");
+                disabled_item(ui, m.file_save_as, "");
+                disabled_item(ui, m.file_remove, "");
             });
             ui.separator();
-            disabled_item(ui, "Close", "Ctrl+F4");
-            disabled_item(ui, "Save", "Ctrl+S");
-            disabled_item(ui, "Save As Picture...", "");
-            if action_btn(ui, "Open Data Folder", "") {
+            disabled_item(ui, m.file_close, "Ctrl+F4");
+            disabled_item(ui, m.file_save, "Ctrl+S");
+            disabled_item(ui, m.file_save_as_picture, "");
+            if action_btn(ui, m.file_open_data_folder, "") {
                 cmd = Some(MenuCommand::OpenDataFolder);
             }
             ui.separator();
-            disabled_item(ui, "Print Setup...", "");
-            disabled_item(ui, "Print Preview", "");
-            disabled_item(ui, "Print...", "Ctrl+P");
+            disabled_item(ui, m.file_print_setup, "");
+            disabled_item(ui, m.file_print_preview, "");
+            disabled_item(ui, m.file_print, "Ctrl+P");
             ui.separator();
-            ui.menu_button("Switch Primary Account", |ui| {
+            ui.menu_button(m.file_switch_primary_account, |ui| {
                 let auto_lbl = if state.selected_terminal.is_empty()
                     && !state.primary_terminal.is_empty()
                 {
@@ -179,9 +182,9 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                             None => format!(" ({})", s.label),
                         })
                         .unwrap_or_default();
-                    format!("Auto MT5 Terminal{active_suffix}")
+                    format!("{}{active_suffix}", m.file_auto_mt5_terminal)
                 } else {
-                    "Auto MT5 Terminal".to_string()
+                    m.file_auto_mt5_terminal.to_string()
                 };
                 if check_btn(
                     ui,
@@ -220,187 +223,187 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                     }
                 }
             });
-            disabled_item(ui, "Login to Trade Account...", "");
+            disabled_item(ui, m.file_login_to_trade_account, "");
             ui.separator();
-            if action_btn(ui, "Exit", "Alt+F4") {
+            if action_btn(ui, m.file_exit, "Alt+F4") {
                 cmd = Some(MenuCommand::ExitApp);
             }
         });
 
         // 2. View
-        ui.menu_button("View", |ui| {
-            ui.menu_button("Theme", |ui| {
-                if check_btn(ui, state.theme == AppTheme::Dark, "Dark Theme", "") {
+        ui.menu_button(m.view, |ui| {
+            ui.menu_button(m.view_theme, |ui| {
+                if check_btn(ui, state.theme == AppTheme::Dark, m.view_dark_theme, "") {
                     cmd = Some(MenuCommand::SetTheme(AppTheme::Dark));
                 }
-                if check_btn(ui, state.theme == AppTheme::Light, "Light Theme", "") {
+                if check_btn(ui, state.theme == AppTheme::Light, m.view_light_theme, "") {
                     cmd = Some(MenuCommand::SetTheme(AppTheme::Light));
                 }
             });
-            ui.menu_button("Languages", |ui| {
-                check_btn(ui, true, "English", "");
+            ui.menu_button(m.view_languages, |ui| {
+                check_btn(ui, true, state.language.display_name(), "");
             });
-            ui.menu_button("Toolbars", |ui| {
-                if check_btn(ui, state.show_toolbar, "Standard / Timeframes", "") {
+            ui.menu_button(m.view_toolbars, |ui| {
+                if check_btn(ui, state.show_toolbar, m.view_standard_timeframes, "") {
                     cmd = Some(MenuCommand::ToggleToolbar);
                 }
-                if check_btn(ui, state.show_drawing_toolbar, "Line Studies (Drawing Tools)", "") {
+                if check_btn(ui, state.show_drawing_toolbar, m.view_line_studies, "") {
                     cmd = Some(MenuCommand::ToggleDrawingToolbar);
                 }
             });
-            if check_btn(ui, state.show_status_bar, "Status Bar", "") {
+            if check_btn(ui, state.show_status_bar, m.view_status_bar, "") {
                 cmd = Some(MenuCommand::ToggleStatusBar);
             }
-            disabled_item(ui, "Charts Bar", "");
+            disabled_item(ui, m.view_charts_bar, "");
             ui.separator();
-            if action_btn(ui, "Symbols", "Ctrl+U") {
+            if action_btn(ui, m.view_symbols, "Ctrl+U") {
                 cmd = Some(MenuCommand::FocusSymbols);
             }
-            disabled_item(ui, "Depth of Market", "Alt+B");
+            disabled_item(ui, m.view_depth_of_market, "Alt+B");
             ui.separator();
-            if check_btn(ui, state.show_watchlist, "Market Watch", "Ctrl+M") {
+            if check_btn(ui, state.show_watchlist, m.view_market_watch, "Ctrl+M") {
                 cmd = Some(MenuCommand::ToggleWatchlist);
             }
-            if check_btn(ui, state.show_accounts, "Multi-Account Pipes", "") {
+            if check_btn(ui, state.show_accounts, m.view_multi_account_pipes, "") {
                 cmd = Some(MenuCommand::ToggleAccounts);
             }
-            disabled_item(ui, "Data Window", "Ctrl+D");
-            disabled_item(ui, "Navigator", "Ctrl+N");
-            if check_btn(ui, state.show_toolbox, "Toolbox", "Ctrl+T") {
+            disabled_item(ui, m.view_data_window, "Ctrl+D");
+            disabled_item(ui, m.view_navigator, "Ctrl+N");
+            if check_btn(ui, state.show_toolbox, m.view_toolbox, "Ctrl+T") {
                 cmd = Some(MenuCommand::ToggleToolbox);
             }
-            disabled_item(ui, "Strategy Tester", "Ctrl+R");
+            disabled_item(ui, m.view_strategy_tester, "Ctrl+R");
             ui.separator();
-            if check_btn(ui, state.fullscreen, "Full Screen", "F11") {
+            if check_btn(ui, state.fullscreen, m.view_full_screen, "F11") {
                 cmd = Some(MenuCommand::ToggleFullscreen);
             }
         });
 
         // 3. Insert
-        ui.menu_button("Insert", |ui| {
-            ui.menu_button("Indicators", |ui| {
-                ui.menu_button("Trend", |ui| {
-                    if check_btn(ui, state.show_ema20, "Moving Average (EMA 20)", "") {
+        ui.menu_button(m.insert, |ui| {
+            ui.menu_button(m.insert_indicators, |ui| {
+                ui.menu_button(m.insert_trend, |ui| {
+                    if check_btn(ui, state.show_ema20, m.insert_ma_ema20, "") {
                         cmd = Some(MenuCommand::ToggleEma20);
                     }
-                    if check_btn(ui, state.show_ema50, "Moving Average (EMA 50)", "") {
+                    if check_btn(ui, state.show_ema50, m.insert_ma_ema50, "") {
                         cmd = Some(MenuCommand::ToggleEma50);
                     }
                     ui.separator();
-                    disabled_item(ui, "Bollinger Bands", "");
-                    disabled_item(ui, "Ichimoku Kinko Hyo", "");
-                    disabled_item(ui, "Parabolic SAR", "");
+                    disabled_item(ui, m.insert_bollinger_bands, "");
+                    disabled_item(ui, m.insert_ichimoku, "");
+                    disabled_item(ui, m.insert_parabolic_sar, "");
                 });
-                ui.menu_button("Oscillators", |ui| {
-                    disabled_item(ui, "Relative Strength Index (RSI)", "");
-                    disabled_item(ui, "MACD", "");
-                    disabled_item(ui, "Stochastic Oscillator", "");
-                    disabled_item(ui, "Commodity Channel Index (CCI)", "");
+                ui.menu_button(m.insert_oscillators, |ui| {
+                    disabled_item(ui, m.insert_rsi, "");
+                    disabled_item(ui, m.insert_macd, "");
+                    disabled_item(ui, m.insert_stochastic, "");
+                    disabled_item(ui, m.insert_cci, "");
                 });
-                ui.menu_button("Volumes", |ui| {
-                    if check_btn(ui, state.show_volume, "Volumes (Histogram)", "") {
+                ui.menu_button(m.insert_volumes, |ui| {
+                    if check_btn(ui, state.show_volume, m.insert_volumes_histogram, "") {
                         cmd = Some(MenuCommand::ToggleVolume);
                     }
-                    disabled_item(ui, "Accumulation/Distribution", "");
-                    disabled_item(ui, "Money Flow Index", "");
+                    disabled_item(ui, m.insert_accum_dist, "");
+                    disabled_item(ui, m.insert_money_flow_index, "");
                 });
-                ui.menu_button("Bill Williams", |ui| {
-                    disabled_item(ui, "Alligator", "");
-                    disabled_item(ui, "Awesome Oscillator", "");
-                    disabled_item(ui, "Fractals", "");
+                ui.menu_button(m.insert_bill_williams, |ui| {
+                    disabled_item(ui, m.insert_alligator, "");
+                    disabled_item(ui, m.insert_awesome_oscillator, "");
+                    disabled_item(ui, m.insert_fractals, "");
                 });
-                ui.menu_button("Custom", |ui| {
-                    disabled_item(ui, "No custom indicators loaded", "");
+                ui.menu_button(m.insert_custom, |ui| {
+                    disabled_item(ui, m.insert_no_custom_indicators, "");
                 });
             });
-            ui.menu_button("Objects", |ui| {
-                ui.menu_button("Lines", |ui| {
-                    if action_btn(ui, "Vertical Line", "") {
+            ui.menu_button(m.insert_objects, |ui| {
+                ui.menu_button(m.insert_lines, |ui| {
+                    if action_btn(ui, m.insert_vertical_line, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::VerticalLine));
                     }
-                    if action_btn(ui, "Horizontal Line", "") {
+                    if action_btn(ui, m.insert_horizontal_line, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::HorizontalLine));
                     }
-                    if action_btn(ui, "Trendline", "") {
+                    if action_btn(ui, m.insert_trendline, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::TrendLine));
                     }
-                    if action_btn(ui, "Ray", "") {
+                    if action_btn(ui, m.insert_ray, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::Ray));
                     }
                 });
-                ui.menu_button("Channels", |ui| {
-                    if action_btn(ui, "Equidistant Channel", "") {
+                ui.menu_button(m.insert_channels, |ui| {
+                    if action_btn(ui, m.insert_equidistant_channel, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::Channel));
                     }
-                    disabled_item(ui, "Linear Regression Channel", "");
+                    disabled_item(ui, m.insert_linear_regression_channel, "");
                 });
-                ui.menu_button("Gann", |ui| {
-                    disabled_item(ui, "Gann Line", "");
-                    disabled_item(ui, "Gann Fan", "");
-                    disabled_item(ui, "Gann Grid", "");
+                ui.menu_button(m.insert_gann, |ui| {
+                    disabled_item(ui, m.insert_gann_line, "");
+                    disabled_item(ui, m.insert_gann_fan, "");
+                    disabled_item(ui, m.insert_gann_grid, "");
                 });
-                ui.menu_button("Fibonacci", |ui| {
-                    if action_btn(ui, "Fibonacci Retracement", "") {
+                ui.menu_button(m.insert_fibonacci, |ui| {
+                    if action_btn(ui, m.insert_fib_retracement, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::FibRetracement));
                     }
-                    disabled_item(ui, "Fibonacci Expansion", "");
+                    disabled_item(ui, m.insert_fib_expansion, "");
                 });
-                ui.menu_button("Shapes", |ui| {
-                    if action_btn(ui, "Rectangle", "") {
+                ui.menu_button(m.insert_shapes, |ui| {
+                    if action_btn(ui, m.insert_rectangle, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::Rectangle));
                     }
-                    disabled_item(ui, "Triangle", "");
-                    disabled_item(ui, "Ellipse", "");
+                    disabled_item(ui, m.insert_triangle, "");
+                    disabled_item(ui, m.insert_ellipse, "");
                 });
-                ui.menu_button("Arrows", |ui| {
-                    disabled_item(ui, "Arrow Up", "");
-                    disabled_item(ui, "Arrow Down", "");
-                    disabled_item(ui, "Check Sign", "");
+                ui.menu_button(m.insert_arrows, |ui| {
+                    disabled_item(ui, m.insert_arrow_up, "");
+                    disabled_item(ui, m.insert_arrow_down, "");
+                    disabled_item(ui, m.insert_check_sign, "");
                 });
             });
-            ui.menu_button("Experts", |ui| {
-                disabled_item(ui, "Run inside MT5 terminal", "");
+            ui.menu_button(m.insert_experts, |ui| {
+                disabled_item(ui, m.insert_run_inside_mt5, "");
             });
-            ui.menu_button("Scripts", |ui| {
-                disabled_item(ui, "Run inside MT5 terminal", "");
+            ui.menu_button(m.insert_scripts, |ui| {
+                disabled_item(ui, m.insert_run_inside_mt5, "");
             });
         });
 
         // 4. Charts
-        ui.menu_button("Charts", |ui| {
-            disabled_item(ui, "Depth of Market", "Alt+B");
-            ui.menu_button("Indicator List", |ui| {
-                if check_btn(ui, state.show_ema20, "EMA 20", "") {
+        ui.menu_button(m.charts, |ui| {
+            disabled_item(ui, m.view_depth_of_market, "Alt+B");
+            ui.menu_button(m.charts_indicator_list, |ui| {
+                if check_btn(ui, state.show_ema20, m.charts_ema20, "") {
                     cmd = Some(MenuCommand::ToggleEma20);
                 }
-                if check_btn(ui, state.show_ema50, "EMA 50", "") {
+                if check_btn(ui, state.show_ema50, m.charts_ema50, "") {
                     cmd = Some(MenuCommand::ToggleEma50);
                 }
-                if check_btn(ui, state.show_volume, "Volumes", "") {
+                if check_btn(ui, state.show_volume, m.charts_volumes, "") {
                     cmd = Some(MenuCommand::ToggleVolume);
                 }
             });
-            ui.menu_button("Objects", |ui| {
-                disabled_item(ui, "Object List", "Ctrl+B");
-                if action_btn(ui, "Delete All Objects", "") {
+            ui.menu_button(m.insert_objects, |ui| {
+                disabled_item(ui, m.charts_object_list, "Ctrl+B");
+                if action_btn(ui, m.charts_delete_all_objects, "") {
                     cmd = Some(MenuCommand::ClearDrawings);
                 }
             });
             ui.separator();
-            if check_btn(ui, state.chart_style == ChartStyle::Bars, "Bar Chart", "Alt+1") {
+            if check_btn(ui, state.chart_style == ChartStyle::Bars, m.charts_bar_chart, "Alt+1") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Bars));
             }
-            if check_btn(ui, state.chart_style == ChartStyle::Candlesticks, "Candlesticks", "Alt+2") {
+            if check_btn(ui, state.chart_style == ChartStyle::Candlesticks, m.charts_candlesticks, "Alt+2") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Candlesticks));
             }
-            if check_btn(ui, state.chart_style == ChartStyle::Line, "Line Chart", "Alt+3") {
+            if check_btn(ui, state.chart_style == ChartStyle::Line, m.charts_line_chart, "Alt+3") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Line));
             }
             ui.separator();
-            ui.menu_button("Timeframes", |ui| {
+            ui.menu_button(m.charts_timeframes, |ui| {
                 for tf in Timeframe::ALL {
                     let label = if tf == Timeframe::M45 {
-                        "M45 (Synthetic)"
+                        m.charts_m45_synthetic
                     } else {
                         tf.as_str()
                     };
@@ -409,75 +412,76 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                     }
                 }
             });
-            ui.menu_button("Templates", |ui| {
-                disabled_item(ui, "Save Template...", "");
-                disabled_item(ui, "Load Template...", "");
-                disabled_item(ui, "Remove Template", "");
+            ui.menu_button(m.charts_templates, |ui| {
+                disabled_item(ui, m.charts_save_template, "");
+                disabled_item(ui, m.charts_load_template, "");
+                disabled_item(ui, m.charts_remove_template, "");
             });
             ui.separator();
-            if check_btn(ui, state.show_grid, "Grid", "Ctrl+G") {
+            if check_btn(ui, state.show_grid, m.charts_grid, "Ctrl+G") {
                 cmd = Some(MenuCommand::ToggleGrid);
             }
-            if check_btn(ui, state.auto_scroll, "Auto Scroll", "") {
+            if check_btn(ui, state.auto_scroll, m.charts_auto_scroll, "") {
                 cmd = Some(MenuCommand::ToggleAutoScroll);
             }
-            if check_btn(ui, state.chart_shift, "Chart Shift", "") {
+            if check_btn(ui, state.chart_shift, m.charts_chart_shift, "") {
                 cmd = Some(MenuCommand::ToggleChartShift);
             }
-            if check_btn(ui, state.show_volume, "Volumes", "Ctrl+L") {
+            if check_btn(ui, state.show_volume, m.charts_volumes, "Ctrl+L") {
                 cmd = Some(MenuCommand::ToggleVolume);
             }
-            if check_btn(ui, state.show_trade_lines, "Trade Levels (Entry / SL / TP)", "") {
+            if check_btn(ui, state.show_trade_lines, m.charts_trade_levels, "") {
                 cmd = Some(MenuCommand::ToggleTradeLines);
             }
             ui.separator();
-            if action_btn(ui, "Zoom In", "+") {
+            if action_btn(ui, m.charts_zoom_in, "+") {
                 cmd = Some(MenuCommand::ZoomIn);
             }
-            if action_btn(ui, "Zoom Out", "-") {
+            if action_btn(ui, m.charts_zoom_out, "-") {
                 cmd = Some(MenuCommand::ZoomOut);
             }
-            if action_btn(ui, "Reset Scale / View", "") {
+            if action_btn(ui, m.charts_reset_view, "") {
                 cmd = Some(MenuCommand::ResetView);
             }
-            disabled_item(ui, "Step by Step", "F12");
-            if action_btn(ui, "Refresh", "") {
+            disabled_item(ui, m.charts_step_by_step, "F12");
+            if action_btn(ui, m.charts_refresh, "") {
                 cmd = Some(MenuCommand::RefreshChart);
             }
-            disabled_item(ui, "Properties...", "F8");
+            disabled_item(ui, m.charts_properties, "F8");
         });
 
         // 5. Tools
-        ui.menu_button("Tools", |ui| {
-            if action_btn(ui, "New Order", "F9") {
+        ui.menu_button(m.tools, |ui| {
+            if action_btn(ui, m.tools_new_order, "F9") {
                 cmd = Some(MenuCommand::OpenOrderTicket);
             }
-            disabled_item(ui, "Strategy Tester", "Ctrl+R");
-            disabled_item(ui, "Global Variables", "F3");
-            if action_btn(ui, "MetaQuotes Language Editor", "F4") {
+            disabled_item(ui, m.view_strategy_tester, "Ctrl+R");
+            disabled_item(ui, m.tools_global_variables, "F3");
+            if action_btn(ui, m.tools_metaquotes_editor, "F4") {
                 cmd = Some(MenuCommand::LaunchMetaEditor);
             }
-            disabled_item(ui, "Task Manager", "F2");
+            disabled_item(ui, m.tools_task_manager, "F2");
             ui.separator();
-            if action_btn(ui, "Settings...", "") {
+            if action_btn(ui, m.tools_settings, "") {
                 cmd = Some(MenuCommand::OpenSettings);
             }
         });
 
         // 6. Window
-        ui.menu_button("Window", |ui| {
-            ui.menu_button("Chart Layout (1-8)", |ui| {
+        ui.menu_button(m.window, |ui| {
+            ui.menu_button(m.window_chart_layout, |ui| {
                 for layout in ChartLayout::ALL {
-                    if check_btn(ui, state.chart_layout == layout, layout.label(), "") {
+                    let layout_lbl = crate::i18n::chart_layout_label(state.language, layout);
+                    if check_btn(ui, state.chart_layout == layout, layout_lbl, "") {
                         cmd = Some(MenuCommand::SetChartLayout(layout));
                     }
                 }
             });
             ui.separator();
-            if action_btn(ui, "Show All Panels", "") {
+            if action_btn(ui, m.window_show_all_panels, "") {
                 cmd = Some(MenuCommand::ShowAllPanels);
             }
-            if action_btn(ui, "Chart Focus Mode (Hide Sidebars)", "") {
+            if action_btn(ui, m.window_focus_chart_only, "") {
                 cmd = Some(MenuCommand::FocusChartOnly);
             }
             ui.separator();
@@ -492,22 +496,22 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
         });
 
         // 7. Help
-        ui.menu_button("Help", |ui| {
-            if action_btn(ui, "Help Topics", "F1") {
+        ui.menu_button(m.help, |ui| {
+            if action_btn(ui, m.help_topics, "F1") {
                 ui.ctx().open_url(OpenUrl::new_tab(
                     "https://www.metatrader5.com/en/terminal/help",
                 ));
             }
-            disabled_item(ui, "Video Guides", "");
-            if action_btn(ui, "MQL5 Documentation", "") {
+            disabled_item(ui, m.help_video_guides, "");
+            if action_btn(ui, m.help_mql5_docs, "") {
                 ui.ctx().open_url(OpenUrl::new_tab("https://www.mql5.com/en/docs"));
             }
-            if action_btn(ui, "MQL5 Community", "") {
+            if action_btn(ui, m.help_mql5_community, "") {
                 ui.ctx().open_url(OpenUrl::new_tab("https://www.mql5.com"));
             }
-            disabled_item(ui, "Check for Updates", "");
+            disabled_item(ui, m.help_check_updates, "");
             ui.separator();
-            if action_btn(ui, "About...", "") {
+            if action_btn(ui, m.help_about, "") {
                 cmd = Some(MenuCommand::OpenAbout);
             }
         });

@@ -4,6 +4,7 @@ mod app;
 mod chart;
 mod config;
 mod drawings;
+mod i18n;
 mod icon;
 mod indicators;
 mod menubar;

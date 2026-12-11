@@ -22,13 +22,6 @@ impl AppTheme {
     pub fn is_dark(self) -> bool {
         matches!(self, Self::Dark)
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -1,6 +1,9 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
 
 use crate::config::OrderKind;
+use crate::i18n::{
+    account_row, account_row_masked, account_row_offline, order_title, send_to_all_enabled_label,
+};
 use crate::multi_account::{BroadcastLotMode, MultiCommand};
 use crate::protocol::DriverCommand;
 
@@ -9,7 +12,8 @@ use super::AdvancedMetaApp;
 impl AdvancedMetaApp {
     pub(super) fn submit_order(&mut self, side: &str) {
         if let Some(reason) = self.guardian_block_reason() {
-            self.push_log("Guardian", reason, false, true);
+            let tag = self.s().tags.guardian;
+            self.push_log(tag, reason, false, true);
             return;
         }
         let vol = self.order_volume.trim().parse::<f64>().unwrap_or(0.01).max(0.01);
@@ -82,7 +86,9 @@ impl AdvancedMetaApp {
             return;
         }
         let mut open = true;
-        let title = format!("Order — {}", self.active_symbol());
+        let lang = self.language;
+        let s = self.s();
+        let title = order_title(lang, self.active_symbol());
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
@@ -101,7 +107,7 @@ impl AdvancedMetaApp {
                 });
                 ui.add_space(6.0);
 
-                ui.label("Volume (Lots)");
+                ui.label(s.order_ticket.volume_lots);
                 ui.add(egui::TextEdit::singleline(&mut self.order_volume).desired_width(f32::INFINITY));
                 ui.horizontal(|ui| {
                     for lot in ["0.01", "0.05", "0.10", "0.50", "1.00"] {
@@ -113,26 +119,26 @@ impl AdvancedMetaApp {
 
                 if self.order_kind != OrderKind::Market {
                     ui.add_space(4.0);
-                    ui.label("Limit / Stop Price");
+                    ui.label(s.order_ticket.limit_stop_price);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.order_price)
-                            .hint_text("Entry price")
+                            .hint_text(s.order_ticket.entry_price_hint)
                             .desired_width(f32::INFINITY),
                     );
                 }
 
                 ui.add_space(4.0);
                 ui.columns(2, |cols| {
-                    cols[0].label("Stop Loss");
+                    cols[0].label(s.order_ticket.stop_loss);
                     cols[0].add(
                         egui::TextEdit::singleline(&mut self.order_sl)
-                            .hint_text("Optional")
+                            .hint_text(s.order_ticket.optional_hint)
                             .desired_width(f32::INFINITY),
                     );
-                    cols[1].label("Take Profit");
+                    cols[1].label(s.order_ticket.take_profit);
                     cols[1].add(
                         egui::TextEdit::singleline(&mut self.order_tp)
-                            .hint_text("Optional")
+                            .hint_text(s.order_ticket.optional_hint)
                             .desired_width(f32::INFINITY),
                     );
                 });
@@ -141,7 +147,7 @@ impl AdvancedMetaApp {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label("Primary Account:");
+                        ui.label(s.order_ticket.primary_account_label);
                         self.render_primary_account_combo(
                             ui,
                             "order_primary_acct",
@@ -150,9 +156,7 @@ impl AdvancedMetaApp {
                         );
                     })
                     .response
-                    .on_hover_text(
-                        "Primary account executes single orders (when Broadcast is off) and supplies Reference Equity in Proportional Equity mode.",
-                    );
+                    .on_hover_text(s.order_ticket.primary_account_hover);
                 }
 
                 if !self.multi_slots.is_empty() {
@@ -165,12 +169,12 @@ impl AdvancedMetaApp {
                     ui.horizontal(|ui| {
                         ui.checkbox(
                             &mut self.broadcast_all_accounts,
-                            format!("Send to All Enabled ({enabled_n}/{connected_n})"),
+                            send_to_all_enabled_label(lang, enabled_n, connected_n),
                         );
                     });
                     if self.broadcast_all_accounts {
                         ui.horizontal(|ui| {
-                            ui.label("Lot:");
+                            ui.label(s.order_ticket.lot_label);
                             for mode in [BroadcastLotMode::SameLot, BroadcastLotMode::ProportionalEquity] {
                                 if ui
                                     .selectable_label(self.broadcast_lot_mode == mode, mode.label())
@@ -180,7 +184,7 @@ impl AdvancedMetaApp {
                                 }
                             }
                         });
-                        ui.checkbox(&mut self.sync_linked_sltp_close, "Sync SL/TP & Close across linked accounts");
+                        ui.checkbox(&mut self.sync_linked_sltp_close, s.order_ticket.sync_sltp_close);
                         let primary_exe = self.active_terminal_exe();
                         let mut order_switch_primary: Option<String> = None;
                         egui::ScrollArea::vertical()
@@ -196,10 +200,10 @@ impl AdvancedMetaApp {
                                         .or_insert(true);
                                     let info = match &slot.account {
                                         Some(_) if self.hide_sensitive_info => {
-                                            format!("{} (#••••, Eq ••••)", slot.label)
+                                            account_row_masked(lang, &slot.label)
                                         }
-                                        Some(a) => format!("{} (#{}, Eq {:.0} {})", slot.label, a.login, a.equity, a.currency),
-                                        None => format!("{} (Offline)", slot.label),
+                                        Some(a) => account_row(lang, &slot.label, a.login, a.equity, &a.currency),
+                                        None => account_row_offline(lang, &slot.label),
                                     };
                                     ui.horizontal(|ui| {
                                         ui.add_enabled_ui(slot.connected, |ui| {
@@ -208,7 +212,7 @@ impl AdvancedMetaApp {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let btn_lbl = if is_primary { "Primary" } else { "Set Primary" };
+                                                let btn_lbl = if is_primary { s.order_ticket.primary_btn } else { s.order_ticket.set_primary_btn };
                                                 if ui
                                                     .selectable_label(is_primary, btn_lbl)
                                                     .clicked()
@@ -238,7 +242,7 @@ impl AdvancedMetaApp {
 
                 ui.columns(2, |cols| {
                     let sell_btn = egui::Button::new(
-                        RichText::new(format!("SELL\n{bid_str}"))
+                        RichText::new(format!("{}\n{bid_str}", s.order_ticket.sell_label))
                             .color(Color32::WHITE)
                             .strong(),
                     )
@@ -249,7 +253,7 @@ impl AdvancedMetaApp {
                     }
 
                     let buy_btn = egui::Button::new(
-                        RichText::new(format!("BUY\n{ask_str}"))
+                        RichText::new(format!("{}\n{ask_str}", s.order_ticket.buy_label))
                             .color(Color32::WHITE)
                             .strong(),
                     )
@@ -262,7 +266,7 @@ impl AdvancedMetaApp {
 
                 if !can_trade {
                     ui.add_space(8.0);
-                    ui.small("Open & log into MetaTrader 5 to send orders.");
+                    ui.small(s.order_ticket.need_login_hint);
                 }
             });
         if !open {

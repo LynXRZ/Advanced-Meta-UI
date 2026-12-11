@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 
+use crate::i18n::{add_symbol_btn, alarm_hits_line, remove_from_watchlist_hover, remove_symbol_item, watchlist_row_hover};
 use crate::indicators::infer_digits;
 use crate::theme::ThemePalette;
 use crate::toolbox::{AlertCondition, PriceAlert, ToolboxAction};
@@ -84,9 +85,11 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn render_right_watchlist(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let s = self.s();
         let filter_resp = ui.add(
             egui::TextEdit::singleline(&mut self.watchlist_filter)
-                .hint_text("Filter symbols...")
+                .hint_text(s.watchlist.filter_hint)
                 .desired_width(f32::INFINITY),
         );
         if self.focus_watchlist_filter {
@@ -97,7 +100,7 @@ impl AdvancedMetaApp {
             let w = (ui.available_width() - 28.0).max(20.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.custom_symbol_input)
-                    .hint_text("Add (e.g. US30)")
+                    .hint_text(s.watchlist.add_hint)
                     .desired_width(w),
             );
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -125,7 +128,7 @@ impl AdvancedMetaApp {
             .show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if self.watchlist.is_empty() {
-                    ui.weak("Watchlist empty. Add a symbol above.");
+                    ui.weak(s.watchlist.empty_hint);
                 }
                 for sym in &self.watchlist {
                     if !q.is_empty() && !sym.to_lowercase().contains(&q) {
@@ -247,7 +250,7 @@ impl AdvancedMetaApp {
                         ui.painter().line_segment([xr.left_top(), xr.right_bottom()], Stroke::new(1.4, x_col));
                         ui.painter().line_segment([xr.right_top(), xr.left_bottom()], Stroke::new(1.4, x_col));
                         if del_resp
-                            .on_hover_text(format!("Remove {sym} from watchlist"))
+                            .on_hover_text(remove_from_watchlist_hover(lang, sym))
                             .clicked()
                         {
                             remove_sym = Some(sym.clone());
@@ -255,13 +258,13 @@ impl AdvancedMetaApp {
                     }
 
                     row_resp.context_menu(|ui| {
-                        if ui.button(format!("Remove {sym}")).clicked() {
+                        if ui.button(remove_symbol_item(lang, sym)).clicked() {
                             remove_sym = Some(sym.clone());
                             ui.close();
                         }
                     });
                     if row_resp
-                        .on_hover_text(format!("{sym}  {bid} / {ask}"))
+                        .on_hover_text(watchlist_row_hover(lang, sym, &bid, &ask))
                         .clicked()
                     {
                         select_sym = Some(sym.clone());
@@ -279,9 +282,9 @@ impl AdvancedMetaApp {
                             .collect();
                         if !matches.is_empty() {
                             ui.separator();
-                            ui.small("Market Watch Matches:");
+                            ui.small(s.watchlist.market_watch_matches);
                             for sym in matches {
-                                if ui.button(format!("+ {sym}")).clicked() {
+                                if ui.button(add_symbol_btn(lang, &sym)).clicked() {
                                     add_and_select = Some(sym);
                                 }
                             }
@@ -305,6 +308,8 @@ impl AdvancedMetaApp {
 
     pub(super) fn render_right_alarms(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) -> Vec<ToolboxAction> {
         let pal = ThemePalette::for_theme(self.theme);
+        let lang = self.language;
+        let s = self.s();
         let mut actions = Vec::new();
         if self.toolbox_state.alert_symbol.is_empty() {
             self.toolbox_state.alert_symbol = self.active_symbol().to_string();
@@ -335,12 +340,12 @@ impl AdvancedMetaApp {
                 let input_w = (ui.available_width() - 48.0).max(20.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.toolbox_state.alert_value)
-                        .hint_text("Price / Value")
+                        .hint_text(s.alarms.price_value_hint)
                         .desired_width(input_w),
                 );
                 if ui
-                    .small_button("Now")
-                    .on_hover_text("Fill with current quote")
+                    .small_button(s.alarms.now_btn)
+                    .on_hover_text(s.alarms.now_hover)
                     .clicked()
                 {
                     if let Some(tk) = self.ticks.get(&self.toolbox_state.alert_symbol) {
@@ -357,12 +362,12 @@ impl AdvancedMetaApp {
 
             ui.add(
                 egui::TextEdit::singleline(&mut self.toolbox_state.alert_note)
-                    .hint_text("Note (optional)")
+                    .hint_text(s.alarms.note_hint)
                     .desired_width(f32::INFINITY),
             );
 
             if ui
-                .add(egui::Button::new("+ Create Alarm").min_size(Vec2::new(ui.available_width(), 24.0)))
+                .add(egui::Button::new(s.alarms.create_alarm_btn).min_size(Vec2::new(ui.available_width(), 24.0)))
                 .clicked()
             {
                 if let Ok(val) = self.toolbox_state.alert_value.trim().parse::<f64>() {
@@ -380,18 +385,18 @@ impl AdvancedMetaApp {
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                let lbl = if self.alarm_sound { "Sound: On" } else { "Sound: Muted" };
+                let lbl = if self.alarm_sound { s.alarms.sound_on } else { s.alarms.sound_muted };
                 let col = if self.alarm_sound { pal.ok_fg } else { pal.muted_fg };
                 if ui
                     .small_button(RichText::new(lbl).color(col))
-                    .on_hover_text("Toggle alarm notification sound")
+                    .on_hover_text(s.alarms.sound_toggle_hover)
                     .clicked()
                 {
                     self.alarm_sound = !self.alarm_sound;
                 }
                 if ui
-                    .small_button("Test Sound")
-                    .on_hover_text("Play alarm chime")
+                    .small_button(s.alarms.test_sound_btn)
+                    .on_hover_text(s.alarms.test_sound_hover)
                     .clicked()
                 {
                     crate::sound::play_alarm_sound();
@@ -401,7 +406,7 @@ impl AdvancedMetaApp {
 
         ui.add_space(6.0);
         if self.alerts.is_empty() {
-            ui.weak("No alarms configured.");
+            ui.weak(s.alarms.no_alarms_hint);
             return actions;
         }
 
@@ -415,10 +420,10 @@ impl AdvancedMetaApp {
                             ui.strong(&a.symbol);
                             ui.monospace(format!("{} {}", a.condition.label(), a.value));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").on_hover_text("Delete alarm").clicked() {
+                                if ui.small_button("×").on_hover_text(s.alarms.delete_alarm_hover).clicked() {
                                     actions.push(ToolboxAction::DeleteAlert(a.id));
                                 }
-                                let state_lbl = if a.enabled { "Armed" } else { "Paused" };
+                                let state_lbl = if a.enabled { s.alarms.armed_label } else { s.alarms.paused_label };
                                 let state_col = if a.enabled {
                                     pal.ok_fg
                                 } else {
@@ -435,10 +440,10 @@ impl AdvancedMetaApp {
                         if !a.note.is_empty() || a.hits > 0 {
                             ui.horizontal(|ui| {
                                 if a.hits > 0 {
-                                    ui.small(format!(
-                                        "Hits: {} ({})",
+                                    ui.small(alarm_hits_line(
+                                        lang,
                                         a.hits,
-                                        if a.last_triggered.is_empty() { "—" } else { &a.last_triggered }
+                                        if a.last_triggered.is_empty() { "—" } else { &a.last_triggered },
                                     ));
                                 }
                                 if !a.note.is_empty() {

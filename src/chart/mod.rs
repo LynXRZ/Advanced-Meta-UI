@@ -60,34 +60,6 @@ impl ChartLayout {
         ChartLayout::EightGrid,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            ChartLayout::Single => "1 Chart",
-            ChartLayout::TwoColumns => "2 Charts (Side by Side)",
-            ChartLayout::TwoRows => "2 Charts (Stacked)",
-            ChartLayout::Three => "3 Charts (2+1)",
-            ChartLayout::FourGrid => "4 Charts (2x2)",
-            ChartLayout::Five => "5 Charts (3+2)",
-            ChartLayout::SixGrid => "6 Charts (2x3)",
-            ChartLayout::Seven => "7 Charts (4+3)",
-            ChartLayout::EightGrid => "8 Charts (2x4)",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            ChartLayout::Single => "1",
-            ChartLayout::TwoColumns => "2 Cols",
-            ChartLayout::TwoRows => "2 Rows",
-            ChartLayout::Three => "3",
-            ChartLayout::FourGrid => "4 (2x2)",
-            ChartLayout::Five => "5",
-            ChartLayout::SixGrid => "6 (2x3)",
-            ChartLayout::Seven => "7",
-            ChartLayout::EightGrid => "8 (2x4)",
-        }
-    }
-
     pub fn row_counts(self) -> &'static [usize] {
         match self {
             ChartLayout::Single => &[1],
@@ -360,4 +332,5 @@ pub struct ChartParams<'a> {
     pub setup_volume_min: f64,
     pub setup_volume_max: f64,
     pub setup_volume_step: f64,
+    pub lang: crate::i18n::Language,
 }

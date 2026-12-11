@@ -25,6 +25,7 @@ use crate::protocol::{
     ExposureItem, HelloPayload, HistoryDealItem, HistoryOrderItem, NewsItem, OrderItem,
     PositionItem, TerminalLogLine, TickItem, Timeframe,
 };
+use crate::i18n::{Language, Strings};
 use crate::theme::{apply_native_window_theme, apply_theme, AppTheme};
 use crate::toolbox::{LogEntry, MailboxMessage, PriceAlert, ToolboxUiState};
 use crate::worker::{discover_mt5_terminals, Mt5TerminalInfo, WorkerBridge};
@@ -135,6 +136,7 @@ pub struct AdvancedMetaApp {
     right_drawer: RightDrawerTab,
     right_drawer_width: f32,
     theme: AppTheme,
+    language: Language,
     alarm_sound: bool,
     show_order_window: bool,
     show_toolbox: bool,
@@ -297,6 +299,7 @@ impl AdvancedMetaApp {
             right_drawer: cfg.right_drawer,
             right_drawer_width: cfg.right_drawer_width,
             theme,
+            language: cfg.language,
             alarm_sound: cfg.alarm_sound,
             show_order_window: false,
             show_toolbox: cfg.show_toolbox,
@@ -351,6 +354,10 @@ impl AdvancedMetaApp {
         let id = self.next_id;
         self.next_id += 1;
         format!("{prefix}-{id}")
+    }
+
+    pub(super) fn s(&self) -> &'static Strings {
+        self.language.strings()
     }
 
     fn push_log(&mut self, source: &str, message: impl Into<String>, is_ok: bool, is_error: bool) {

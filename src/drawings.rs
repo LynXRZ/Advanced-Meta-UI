@@ -42,23 +42,6 @@ impl DrawingTool {
         DrawingTool::ShortSetup,
     ];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            DrawingTool::Cursor => "Crosshair / Select (Esc)",
-            DrawingTool::TrendLine => "Trend Line",
-            DrawingTool::Ray => "Ray",
-            DrawingTool::HorizontalLine => "Horizontal Line",
-            DrawingTool::VerticalLine => "Vertical Line",
-            DrawingTool::Channel => "Parallel Channel",
-            DrawingTool::FibRetracement => "Fibonacci Retracement",
-            DrawingTool::Rectangle => "Rectangle Zone",
-            DrawingTool::Brush => "Brush",
-            DrawingTool::Measure => "Measure / Ruler",
-            DrawingTool::LongSetup => "Long Setup",
-            DrawingTool::ShortSetup => "Short Setup",
-        }
-    }
-
     pub fn color(self) -> Color32 {
         match self {
             DrawingTool::Cursor => Color32::from_rgb(56, 189, 248),
@@ -308,6 +291,7 @@ pub fn render_left_drawing_toolbar(
     active_symbol: &str,
     theme: AppTheme,
     magnifier_enabled: &mut bool,
+    lang: crate::i18n::Language,
 ) -> Option<LeftToolbarAction> {
     let pal = ThemePalette::for_theme(theme);
     let mut action = None;
@@ -320,7 +304,7 @@ pub fn render_left_drawing_toolbar(
             let resp = draw_tool_button(ui, selected, &pal, |painter, rect, stroke_col| {
                 paint_tool_icon(painter, rect, tool, stroke_col);
             })
-            .on_hover_text(tool.label());
+            .on_hover_text(crate::i18n::drawing_tool_label(lang, tool));
 
             if resp.clicked() {
                 mgr.select_tool(tool);
@@ -335,7 +319,7 @@ pub fn render_left_drawing_toolbar(
         let lock_resp = draw_tool_button(ui, mgr.lock_tool, &pal, |painter, rect, stroke_col| {
             paint_lock_icon(painter, rect, mgr.lock_tool, stroke_col);
         })
-        .on_hover_text("Stay in Drawing Mode (Lock Tool)");
+        .on_hover_text(crate::i18n::drawing_lock_tool_hover(lang));
         if lock_resp.clicked() {
             mgr.lock_tool = !mgr.lock_tool;
         }
@@ -345,11 +329,7 @@ pub fn render_left_drawing_toolbar(
         let vis_resp = draw_tool_button(ui, !mgr.show_drawings, &pal, |painter, rect, stroke_col| {
             paint_eye_icon(painter, rect, mgr.show_drawings, stroke_col);
         })
-        .on_hover_text(if mgr.show_drawings {
-            "Hide All Drawings"
-        } else {
-            "Show All Drawings"
-        });
+        .on_hover_text(crate::i18n::drawing_toggle_all_hover(lang, mgr.show_drawings));
         if vis_resp.clicked() {
             mgr.show_drawings = !mgr.show_drawings;
         }
@@ -360,11 +340,7 @@ pub fn render_left_drawing_toolbar(
         let mag_resp = draw_tool_button(ui, *magnifier_enabled, &pal, |painter, rect, stroke_col| {
             paint_magnifier_icon(painter, rect, stroke_col);
         })
-        .on_hover_text(if *magnifier_enabled {
-            "Hide Magnifier"
-        } else {
-            "Show Magnifier (lower timeframe detail near cursor)"
-        });
+        .on_hover_text(crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled));
         if mag_resp.clicked() {
             *magnifier_enabled = !*magnifier_enabled;
         }
@@ -373,9 +349,9 @@ pub fn render_left_drawing_toolbar(
         // Delete Selected / Clear Symbol Drawings
         let count = mgr.count_for(active_symbol);
         let del_tip = if mgr.selected_id.is_some() {
-            "Remove Selected Drawing (Del)".to_string()
+            crate::i18n::drawing_remove_selected_hover(lang).to_string()
         } else {
-            format!("Remove All Drawings ({count})")
+            crate::i18n::drawing_remove_all_hover(lang, count)
         };
         let del_resp = ui
             .add_enabled_ui(count > 0 || mgr.measure.is_some(), |ui| {

@@ -135,12 +135,6 @@ pub enum ChartHoverStyle {
 impl ChartHoverStyle {
     pub const ALL: [ChartHoverStyle; 2] = [ChartHoverStyle::Classic, ChartHoverStyle::Popup];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            ChartHoverStyle::Classic => "Classic",
-            ChartHoverStyle::Popup => "Popup",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,6 +226,7 @@ pub struct WorkspaceConfig {
     pub order_volume: String,
 
     pub theme: AppTheme,
+    pub language: crate::i18n::Language,
     pub alarm_sound: bool,
     pub show_toolbar: bool,
     pub show_drawing_toolbar: bool,
@@ -288,6 +283,7 @@ impl Default for WorkspaceConfig {
             order_kind: OrderKind::Market,
             order_volume: "0.10".into(),
             theme: load_theme(),
+            language: crate::i18n::Language::default(),
             alarm_sound: true,
             show_toolbar: true,
             show_drawing_toolbar: true,
@@ -533,6 +529,7 @@ mod tests {
             order_kind: OrderKind::Limit,
             order_volume: "0.25".into(),
             theme: AppTheme::Light,
+            language: crate::i18n::Language::Turkish,
             alarm_sound: false,
             show_toolbar: false,
             show_drawing_toolbar: false,
@@ -611,6 +608,7 @@ mod tests {
         assert_eq!(loaded.order_kind, OrderKind::Limit);
         assert_eq!(loaded.order_volume, "0.25");
         assert_eq!(loaded.theme, AppTheme::Light);
+        assert_eq!(loaded.language, crate::i18n::Language::Turkish);
         assert_eq!(loaded.right_drawer, RightDrawerTab::Accounts);
         assert!((loaded.right_drawer_width - 310.0).abs() < 1e-4);
         assert!(loaded.toolbox_minimized);

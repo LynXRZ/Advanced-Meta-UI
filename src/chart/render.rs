@@ -120,11 +120,7 @@ pub fn render_chart(
 
     if params.bars.is_empty() {
         let msg = params.empty_status.map(str::to_string).unwrap_or_else(|| {
-            format!(
-                "Waiting for {} ({}) candles...\nEnsure MetaTrader 5 is running.",
-                params.symbol,
-                params.timeframe.as_str()
-            )
+            crate::i18n::chart_waiting_for_candles(params.lang, params.symbol, params.timeframe.as_str())
         });
         let text_pos = if params.can_retry {
             plot_rect.center() - egui::Vec2::new(0.0, 14.0)
@@ -148,7 +144,7 @@ pub fn render_chart(
                     .max_rect(btn_rect)
                     .id_salt(("chart_retry_btn", params.pane_id)),
             );
-            if btn_ui.button("Retry Load").clicked() {
+            if btn_ui.button(crate::i18n::chart_retry_load_btn(params.lang)).clicked() {
                 out.refresh_chart = true;
             }
         }
@@ -1240,9 +1236,9 @@ pub fn render_chart(
                                 td.preview_price < td.open_price
                             };
                             let (preview_color, kind_tag) = if is_tp {
-                                (tp_color, "SET TP")
+                                (tp_color, crate::i18n::chart_set_stop_tag(params.lang, true))
                             } else {
-                                (sl_color, "SET SL")
+                                (sl_color, crate::i18n::chart_set_stop_tag(params.lang, false))
                             };
                             let pnl = estimate_price_pnl(
                                 spec.open_price,
@@ -1365,6 +1361,7 @@ pub fn render_chart(
         params.digits,
         price_to_y,
         &pal,
+        params.lang,
     );
 
     draw::draw_live_bid_line(
@@ -1453,6 +1450,7 @@ pub fn render_chart(
                                     up_color,
                                     down_color,
                                     &pal,
+                                    params.lang,
                                 );
                             }
                         }
@@ -1510,7 +1508,7 @@ pub fn render_chart(
                     painter.text(
                         hint_rect.center(),
                         Align2::CENTER_CENTER,
-                        "Add Alarm",
+                        crate::i18n::chart_add_alarm_hint(params.lang),
                         FontId::proportional(9.5),
                         pal.crosshair_badge_fg,
                     );
@@ -1571,7 +1569,7 @@ pub fn render_chart(
         }
     }
 
-    draw::draw_auto_pill(&painter, corner_rect, state.auto_price_scale, &pal);
+    draw::draw_auto_pill(&painter, corner_rect, state.auto_price_scale, &pal, params.lang);
 
     show_chart_context_menu(
         &response,

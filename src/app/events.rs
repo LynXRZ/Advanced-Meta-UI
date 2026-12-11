@@ -1,3 +1,8 @@
+use crate::i18n::{
+    alert_triggered_mail_subject, alert_triggered_msg, connected_account_mail_body,
+    connected_account_msg, multi_log_tag, order_executed_subject, order_rejected_subject,
+    order_result_msg,
+};
 use crate::indicators::{infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars};
 use crate::multi_account::MultiEvent;
 use crate::protocol::{DriverEvent, TickItem};
@@ -9,6 +14,7 @@ use super::{clock_now, AdvancedMetaApp};
 
 impl AdvancedMetaApp {
     pub(super) fn evaluate_alerts(&mut self, tick: &TickItem) {
+        let lang = self.language;
         let mut triggered = Vec::new();
         let spread = tick.ask - tick.bid;
         for alert in &mut self.alerts {
@@ -39,23 +45,27 @@ impl AdvancedMetaApp {
                 sound::play_alarm_sound();
             }
             save_alerts(&self.alerts);
+            let tag = self.s().tags.alert;
+            let from = self.s().events.price_alert_mail_from;
             for (sym, cond, val, note) in triggered {
-                let msg = format!(
-                    "Alert triggered: {} {} {} (Bid {}, Ask {})",
-                    sym, cond, val, tick.bid, tick.ask
-                );
-                self.push_log("Alert", msg.clone(), true, false);
+                let msg = alert_triggered_msg(lang, &sym, cond, val, tick.bid, tick.ask);
+                self.push_log(tag, msg.clone(), true, false);
                 let body = if note.is_empty() {
                     msg
                 } else {
-                    format!("{msg}\nNote: {note}")
+                    let note_lbl = match lang {
+                        crate::i18n::Language::English => "Note",
+                        crate::i18n::Language::Turkish => "Not",
+                    };
+                    format!("{msg}\n{note_lbl}: {note}")
                 };
-                self.push_mail("Price Alert", format!("{sym} Alert Triggered"), body);
+                self.push_mail(from, alert_triggered_mail_subject(lang, &sym), body);
             }
         }
     }
 
     pub(super) fn drain_worker_events(&mut self) {
+        let lang = self.language;
         while let Ok(ev) = self.worker.event_rx.try_recv() {
             match ev {
                 DriverEvent::IpcStatus {
@@ -76,18 +86,13 @@ impl AdvancedMetaApp {
                 DriverEvent::Hello(h) => {
                     self.mt5_connected = true;
                     let bridge_tag = self.active_primary_bridge.label();
-                    let msg = format!(
-                        "Connected Account #{} ({} • {}) [{}]",
-                        h.account, h.broker, h.trade_mode, bridge_tag
-                    );
-                    self.push_log("MT5 IPC", msg.clone(), true, false);
+                    let msg = connected_account_msg(lang, h.account, &h.broker, &h.trade_mode, bridge_tag);
+                    let tag = self.s().tags.mt5_ipc;
+                    self.push_log(tag, msg.clone(), true, false);
                     self.push_mail(
                         &h.broker,
                         msg,
-                        format!(
-                            "Server: {}\nCurrency: {}\nLeverage: 1:{}\nTerminal: {}",
-                            h.server, h.currency, h.leverage, h.terminal_path
-                        ),
+                        connected_account_mail_body(lang, &h.server, &h.currency, h.leverage, &h.terminal_path),
                     );
                     self.hello = Some(h);
                     for pane in &mut self.panes {
@@ -201,17 +206,15 @@ impl AdvancedMetaApp {
                     ..
                 } => {
                     let ticket = if order > 0 { order } else { deal };
-                    let summary = format!(
-                        "Order #{}: {} (retcode={}, price={})",
-                        ticket, comment, retcode, price
-                    );
-                    self.push_log("Trade", summary.clone(), ok, !ok);
+                    let summary = order_result_msg(lang, ticket, &comment, retcode, price);
+                    let trade_tag = self.s().tags.trade;
+                    self.push_log(trade_tag, summary.clone(), ok, !ok);
                     self.push_mail(
-                        "Trade Execution",
+                        self.s().events.trade_execution_mail_subject,
                         if ok {
-                            format!("Order Executed #{ticket}")
+                            order_executed_subject(lang, ticket)
                         } else {
-                            format!("Order Rejected ({retcode})")
+                            order_rejected_subject(lang, retcode)
                         },
                         summary,
                     );
@@ -233,7 +236,8 @@ impl AdvancedMetaApp {
                         }
                     }
                     self.history_loading = false;
-                    self.push_log("Worker", message, false, true);
+                    let worker_tag = self.s().tags.worker;
+                    self.push_log(worker_tag, message, false, true);
                 }
                 DriverEvent::SymbolSpec {
                     symbol,
@@ -264,6 +268,7 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn drain_multi_events(&mut self) {
+        let lang = self.language;
         while let Ok(ev) = self.multi_bridge.event_rx.try_recv() {
             match ev {
                 MultiEvent::Snapshot(slots) => {
@@ -275,7 +280,7 @@ impl AdvancedMetaApp {
                 MultiEvent::BatchLog { title, results } => {
                     for r in results {
                         self.push_log(
-                            &format!("Multi • {}", r.label),
+                            &multi_log_tag(lang, &r.label),
                             format!("{title}: {}", r.message),
                             r.ok,
                             !r.ok,
