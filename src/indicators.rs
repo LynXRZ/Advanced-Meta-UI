@@ -76,6 +76,25 @@ pub fn merge_tick_into_bars(
     }
 }
 
+/// How many multiples of a timeframe's own candle length a jump between two
+/// adjacent bars must exceed before it's treated as a suspicious hole in the
+/// data -- most often MT5 still finishing its background history sync for a
+/// symbol/timeframe it hadn't fully cached yet, which can return an
+/// incomplete chunk instead of erring -- rather than a normal single-candle
+/// step or a real, lasting market closure.
+const SUSPICIOUS_GAP_MULTIPLE: i64 = 3;
+
+/// Whether a freshly-fetched chunk of bars has an abnormally large time jump
+/// between two adjacent entries. Used to decide whether to re-request the
+/// same chunk once more, on the theory that MT5 will have finished syncing
+/// by then; callers bound how many times they retry so a gap that's real
+/// (e.g. a forex weekend) doesn't get retried forever.
+pub fn find_suspicious_gap(bars: &[BarItem], tf: Timeframe) -> bool {
+    let tf_sec = tf.seconds().max(1);
+    let threshold = tf_sec * SUSPICIOUS_GAP_MULTIPLE;
+    bars.windows(2).any(|w| w[1].time - w[0].time > threshold)
+}
+
 fn merge_bars_ordered(existing: &mut Vec<BarItem>, incoming: Vec<BarItem>, existing_wins: bool) -> usize {
     if incoming.is_empty() {
         return 0;
@@ -150,5 +169,21 @@ mod tests {
         assert!(ema2[0].is_none());
         assert!(ema2[1].is_some());
         assert!(ema2[2].is_some());
+    }
+
+    #[test]
+    fn find_suspicious_gap_flags_oversized_jumps_only() {
+        let tf = Timeframe::M15;
+        let tf_sec = tf.seconds();
+        let bar = |time: i64| BarItem { time, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1 };
+
+        let clean = vec![bar(0), bar(tf_sec), bar(tf_sec * 2)];
+        assert!(!find_suspicious_gap(&clean, tf));
+
+        let gappy = vec![bar(0), bar(tf_sec), bar(tf_sec * 10)];
+        assert!(find_suspicious_gap(&gappy, tf));
+
+        assert!(!find_suspicious_gap(&[], tf));
+        assert!(!find_suspicious_gap(&[bar(0)], tf));
     }
 }

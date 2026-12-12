@@ -23,6 +23,14 @@ pub(super) struct ChartPane {
     pub(super) last_history_req_at: Instant,
     pub(super) pending_bars_req: Option<(String, Instant)>,
     pub(super) bars_error: Option<String>,
+    /// Set when the most recently fetched chunk of bars had a suspicious
+    /// internal gap (see `indicators::find_suspicious_gap`), most likely
+    /// MT5 still finishing its background history sync rather than a real
+    /// market closure. Re-requests the same `start_pos` once the deadline
+    /// passes. Bounded by `gap_retry_count` so a genuine extended closure
+    /// doesn't get retried forever.
+    pub(super) gap_retry: Option<(Instant, u32)>,
+    pub(super) gap_retry_count: u32,
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,
     pub(super) last_rect: Option<egui::Rect>,
@@ -48,6 +56,8 @@ impl ChartPane {
             last_history_req_at: Instant::now() - Duration::from_secs(10),
             pending_bars_req: None,
             bars_error: None,
+            gap_retry: None,
+            gap_retry_count: 0,
             symbol_filter: String::new(),
             chart_state: ChartState::default(),
             last_rect: None,
@@ -226,6 +236,8 @@ impl AdvancedMetaApp {
             pane.loading_history = false;
             pane.pending_bars_req = None;
             pane.bars_error = None;
+            pane.gap_retry = None;
+            pane.gap_retry_count = 0;
             pane.bars.clear();
             if changed_sym {
                 pane.chart_state.auto_price_scale = true;

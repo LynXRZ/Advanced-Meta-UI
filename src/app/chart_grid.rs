@@ -815,6 +815,27 @@ impl AdvancedMetaApp {
             }
         }
 
+        // Fire any pending gap-retry re-fetches (see DriverEvent::Bars in
+        // events.rs) whose delay has elapsed.
+        let now = Instant::now();
+        let gap_retries_due: Vec<(usize, u32)> = self
+            .panes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, pane)| {
+                pane.gap_retry
+                    .filter(|(deadline, _)| now >= *deadline)
+                    .map(|(_, start_pos)| (idx, start_pos))
+            })
+            .collect();
+        for (idx, start_pos) in gap_retries_due {
+            if let Some(pane) = self.panes.get_mut(idx) {
+                pane.gap_retry = None;
+                pane.loading_history = true;
+            }
+            self.request_pane_bars(idx, start_pos);
+        }
+
         if let Some((idx, sym)) = sym_change {
             let tf = self.panes.get(idx).map(|p| p.timeframe).unwrap_or(Timeframe::M15);
             self.set_pane_symbol_or_tf(idx, sym, tf);
