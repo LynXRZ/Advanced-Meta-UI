@@ -23,13 +23,16 @@ pub(super) struct ChartPane {
     pub(super) last_history_req_at: Instant,
     pub(super) pending_bars_req: Option<(String, Instant)>,
     pub(super) bars_error: Option<String>,
-    /// Set when the most recently fetched chunk of bars had a suspicious
-    /// internal gap (see `indicators::find_suspicious_gap`), most likely
-    /// MT5 still finishing its background history sync rather than a real
-    /// market closure. Re-requests the same `start_pos` once the deadline
-    /// passes. Bounded by `gap_retry_count` so a genuine extended closure
-    /// doesn't get retried forever.
-    pub(super) gap_retry: Option<(Instant, u32)>,
+    /// Set when the most recently fetched chunk of bars looked incomplete --
+    /// either a suspicious internal gap (see `indicators::find_suspicious_gap`)
+    /// or a historical (`start_pos > 0`) fetch that came back empty/claiming
+    /// no more history -- most likely MT5 still finishing its background
+    /// history sync rather than real gaps/a real end of history. Re-requests
+    /// once the deadline passes (the bool is whether to recompute a fresh
+    /// historical `start_pos` from the pane's current bar count, vs. just
+    /// re-asking for the latest window). Bounded by `gap_retry_count` so a
+    /// genuine gap/closure/end-of-history doesn't get retried forever.
+    pub(super) gap_retry: Option<(Instant, bool)>,
     pub(super) gap_retry_count: u32,
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,

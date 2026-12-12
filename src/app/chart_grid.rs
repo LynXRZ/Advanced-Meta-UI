@@ -816,7 +816,11 @@ impl AdvancedMetaApp {
         }
 
         // Fire any pending gap-retry re-fetches (see DriverEvent::Bars in
-        // events.rs) whose delay has elapsed.
+        // events.rs) whose delay has elapsed. A historical retry recomputes
+        // start_pos fresh from the pane's current bar count (mirroring the
+        // need_more_panes request above) rather than reusing the original
+        // request's value, since new live bars arriving in the meantime
+        // shift what a given start_pos position actually refers to.
         let now = Instant::now();
         let gap_retries_due: Vec<(usize, u32)> = self
             .panes
@@ -825,7 +829,14 @@ impl AdvancedMetaApp {
             .filter_map(|(idx, pane)| {
                 pane.gap_retry
                     .filter(|(deadline, _)| now >= *deadline)
-                    .map(|(_, start_pos)| (idx, start_pos))
+                    .map(|(_, is_historical)| {
+                        let start_pos = if is_historical {
+                            pane.bars.len().saturating_sub(10) as u32
+                        } else {
+                            0
+                        };
+                        (idx, start_pos)
+                    })
             })
             .collect();
         for (idx, start_pos) in gap_retries_due {
