@@ -37,7 +37,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, IsZoomed, PostMessageW, SetWindowLongPtrW, GWLP_WNDPROC, HTCLOSE,
         HTMAXBUTTON, HTMINBUTTON, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_NCHITTEST,
-        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
+        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
     };
 
     thread_local! {
@@ -82,6 +82,16 @@ mod imp {
             HOVERING_BUTTON.with(|h| h.set(false));
         } else if msg == WM_NCMOUSELEAVE {
             HOVERING_BUTTON.with(|h| h.set(false));
+        } else if msg == WM_NCLBUTTONDOWN {
+            // DefWindowProc's default WM_NCLBUTTONDOWN handling for a
+            // caption button calls SetCapture, which hijacks the matching
+            // mouse-up into a plain client WM_LBUTTONUP instead of
+            // WM_NCLBUTTONUP -- so the WM_NCLBUTTONUP branch below never
+            // ran. Swallow the down-click for our 3 buttons so DefWindowProc
+            // never sees it and never captures the mouse.
+            if matches!(wparam as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
+                return 0;
+            }
         } else if msg == WM_NCLBUTTONUP {
             let sc = match wparam as u32 {
                 HTMINBUTTON => Some(SC_MINIMIZE),
