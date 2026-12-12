@@ -83,23 +83,15 @@ impl AdvancedMetaApp {
     }
 
     /// Custom window chrome: since the native OS titlebar is disabled
-    /// (`with_decorations(false)` in `main.rs`), this draws the app icon, the
-    /// existing File/View/Insert/... menu, a drag-to-move region over the remaining
-    /// empty space, and minimize/maximize/close buttons -- all inside the same top
-    /// strip that used to just hold the menu.
-    pub(super) fn render_menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
-        let primary_terminal_exe = self.active_terminal_exe();
-        let panes_summary: Vec<(String, Timeframe)> = self
-            .panes
-            .iter()
-            .map(|p| (p.symbol.clone(), p.timeframe))
-            .collect();
-        let active_pane_idx = self.active_pane.min(self.panes.len().saturating_sub(1));
-        let active_sym = self.active_symbol().to_string();
-        let active_tf = self.active_timeframe();
-        let active_auto_scroll = self.active_pane().chart_state.auto_scroll;
-        let active_chart_shift = self.active_pane().chart_state.chart_shift;
-        let mut pending_menu_cmd: Option<MenuCommand> = None;
+    /// (`with_decorations(false)` in `main.rs`), this draws the app icon, a
+    /// drag-to-move region over the remaining empty space, and
+    /// minimize/maximize/close buttons -- always visible, regardless of
+    /// hover state, so the window stays operable at all times. The
+    /// File/View/Insert/... menu itself now lives in the hover-reveal top
+    /// drawer alongside the toolbar (see `render_menu_items`,
+    /// `shell.rs::render_top_toolbar_overlay`) so it doesn't permanently take
+    /// up space either.
+    pub(super) fn render_menu_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let icon_tex = self.titlebar_icon_texture(ctx);
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         egui::Panel::top("menubar").show(ui, |ui| {
@@ -108,41 +100,8 @@ impl AdvancedMetaApp {
                 ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(18.0, 18.0)));
                 ui.add_space(4.0);
 
-                let menu_state = MenuBarState {
-                    active_symbol: &active_sym,
-                    timeframe: active_tf,
-                    watchlist: &self.watchlist,
-                    all_symbols,
-                    terminals: &self.terminals,
-                    selected_terminal: &self.selected_terminal,
-                    primary_terminal: &primary_terminal_exe,
-                    multi_slots: &self.multi_slots,
-                    show_toolbar: self.show_toolbar,
-                    show_drawing_toolbar: self.show_drawing_toolbar,
-                    show_status_bar: self.show_status_bar,
-                    show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
-                    show_accounts: self.right_drawer == RightDrawerTab::Accounts,
-                    show_toolbox: self.show_toolbox,
-                    theme: self.theme,
-                    language: self.language,
-                    fullscreen: self.fullscreen,
-                    chart_layout: self.chart_layout,
-                    panes_summary: &panes_summary,
-                    active_pane: active_pane_idx,
-                    chart_style: self.chart_style,
-                    show_grid: self.show_grid,
-                    auto_scroll: active_auto_scroll,
-                    chart_shift: active_chart_shift,
-                    show_volume: self.show_volume,
-                    show_ema20: self.show_ema20,
-                    show_ema50: self.show_ema50,
-                    show_trade_lines: self.show_trade_lines,
-                    hide_sensitive_info: self.hide_sensitive_info,
-                };
-                pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
-
                 // Window buttons (right-aligned) + drag-to-move region filling
-                // whatever empty space is left between the menu and the buttons.
+                // whatever empty space is left between the icon and the buttons.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
                     let m = &self.s().menu;
@@ -200,6 +159,57 @@ impl AdvancedMetaApp {
             });
         });
         self.handle_titlebar_edge_resize(ctx);
+    }
+
+    /// The File/View/Insert/... menu itself -- rendered inside the
+    /// hover-reveal top drawer (`shell.rs::render_top_toolbar_overlay`)
+    /// rather than the always-visible titlebar strip above, so it only takes
+    /// up space while that drawer is open.
+    pub(super) fn render_menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
+        let primary_terminal_exe = self.active_terminal_exe();
+        let panes_summary: Vec<(String, Timeframe)> = self
+            .panes
+            .iter()
+            .map(|p| (p.symbol.clone(), p.timeframe))
+            .collect();
+        let active_pane_idx = self.active_pane.min(self.panes.len().saturating_sub(1));
+        let active_sym = self.active_symbol().to_string();
+        let active_tf = self.active_timeframe();
+        let active_auto_scroll = self.active_pane().chart_state.auto_scroll;
+        let active_chart_shift = self.active_pane().chart_state.chart_shift;
+
+        let menu_state = MenuBarState {
+            active_symbol: &active_sym,
+            timeframe: active_tf,
+            watchlist: &self.watchlist,
+            all_symbols,
+            terminals: &self.terminals,
+            selected_terminal: &self.selected_terminal,
+            primary_terminal: &primary_terminal_exe,
+            multi_slots: &self.multi_slots,
+            show_toolbar: self.show_toolbar,
+            show_drawing_toolbar: self.show_drawing_toolbar,
+            show_status_bar: self.show_status_bar,
+            show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
+            show_accounts: self.right_drawer == RightDrawerTab::Accounts,
+            show_toolbox: self.show_toolbox,
+            theme: self.theme,
+            language: self.language,
+            fullscreen: self.fullscreen,
+            chart_layout: self.chart_layout,
+            panes_summary: &panes_summary,
+            active_pane: active_pane_idx,
+            chart_style: self.chart_style,
+            show_grid: self.show_grid,
+            auto_scroll: active_auto_scroll,
+            chart_shift: active_chart_shift,
+            show_volume: self.show_volume,
+            show_ema20: self.show_ema20,
+            show_ema50: self.show_ema50,
+            show_trade_lines: self.show_trade_lines,
+            hide_sensitive_info: self.hide_sensitive_info,
+        };
+        let pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
         if let Some(cmd) = pending_menu_cmd {
             self.handle_menu_command(cmd, ctx);
         }

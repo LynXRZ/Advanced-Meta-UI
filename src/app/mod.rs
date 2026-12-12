@@ -500,11 +500,11 @@ impl eframe::App for AdvancedMetaApp {
             set.into_iter().collect()
         };
 
-        self.render_menu_bar(ui, &ctx, &all_symbols);
+        self.render_menu_bar(ui, &ctx);
 
         let pal = crate::theme::ThemePalette::for_theme(self.theme);
 
-        self.render_top_toolbar(ui);
+        self.render_top_toolbar(ui, &all_symbols);
         self.render_right_rail_and_drawer(ui, &pal, &all_symbols);
         self.render_drawing_toolbar_panel(ui, &pal);
         self.render_status_bar(ui, &pal);
