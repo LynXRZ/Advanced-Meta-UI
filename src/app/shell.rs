@@ -71,17 +71,42 @@ impl AdvancedMetaApp {
     /// non-resizing overlay.
     fn render_top_toolbar_docked(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
         let ctx = ui.ctx().clone();
+        egui::Panel::top("topbar").show(ui, |ui| {
+            self.render_toolbar_row(ui, &ctx, all_symbols);
+        });
+    }
+
+    /// The combined menu/toolbar/window-controls row, shared by the docked
+    /// panel above and the floating overlay below.
+    ///
+    /// The window control buttons are rendered right-aligned via
+    /// `Layout::right_to_left`, which places them flush against the row's
+    /// right edge regardless of how much width the content before them
+    /// consumed -- so without reserving their width up front, a narrow
+    /// window let the flexible content run right underneath them instead
+    /// of stopping short, which is what actually produced the reported
+    /// overlapping text. `render_toolbar_body` is given the true remaining
+    /// width after that reservation so it can collapse (see there) instead.
+    fn render_toolbar_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
         let mut chosen_tf = None;
         let mut chosen_layout = None;
-        egui::Panel::top("topbar").show(ui, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-            ui.horizontal(|ui| {
-                self.render_menu_items(ui, &ctx, all_symbols);
-                ui.separator();
-                self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.render_window_controls(ui, &ctx);
-                });
+        ui.horizontal(|ui| {
+            self.render_menu_items(ui, ctx, all_symbols);
+            ui.separator();
+
+            const WINDOW_CONTROLS_RESERVED_W: f32 = 120.0;
+            let body_w = (ui.available_width() - WINDOW_CONTROLS_RESERVED_W).max(0.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(body_w, ui.available_height()),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
+                },
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.render_window_controls(ui, ctx);
             });
         });
         self.apply_toolbar_choices(chosen_tf, chosen_layout);
@@ -100,9 +125,31 @@ impl AdvancedMetaApp {
         let cur_tf = self.active_timeframe();
         let s = self.s();
         ui.horizontal_wrapped(|ui| {
-            for tf in crate::protocol::Timeframe::ALL {
-                if ui.selectable_label(cur_tf == tf, tf.as_str()).clicked() {
-                    *chosen_tf = Some(tf);
+            // Collapse the full 9-button timeframe row into a single
+            // expandable/selectable combo once there isn't room left for
+            // it *and* everything that still has to follow in this row
+            // (Vol/Orders toggles, the chart-layout combo, the account
+            // combo) -- otherwise that full row either wrapped onto a
+            // second line or ran out past the row's edge, landing right
+            // under/through the other labels and the window buttons.
+            const TF_FULL_ROW_W: f32 = 290.0;
+            const REST_OF_ROW_MIN_W: f32 = 160.0;
+            if ui.available_width() < TF_FULL_ROW_W + REST_OF_ROW_MIN_W {
+                egui::ComboBox::from_id_salt("tf_select_compact")
+                    .selected_text(cur_tf.as_str())
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        for tf in crate::protocol::Timeframe::ALL {
+                            if ui.selectable_label(cur_tf == tf, tf.as_str()).clicked() {
+                                *chosen_tf = Some(tf);
+                            }
+                        }
+                    });
+            } else {
+                for tf in crate::protocol::Timeframe::ALL {
+                    if ui.selectable_label(cur_tf == tf, tf.as_str()).clicked() {
+                        *chosen_tf = Some(tf);
+                    }
                 }
             }
 
@@ -131,7 +178,11 @@ impl AdvancedMetaApp {
 
             if !self.terminals.is_empty() || !self.multi_slots.is_empty() {
                 ui.separator();
-                self.render_primary_account_combo(ui, "term_select", 180.0, false);
+                // Shrink to whatever's actually left instead of a fixed
+                // 180px, for the same reason the timeframe row collapses
+                // above: so it never gets pushed past the row's edge.
+                let account_w = ui.available_width().clamp(70.0, 180.0);
+                self.render_primary_account_combo(ui, "term_select", account_w, false);
             }
         });
     }
@@ -224,8 +275,6 @@ impl AdvancedMetaApp {
         }
 
         let pal = ThemePalette::for_theme(self.theme);
-        let mut chosen_tf = None;
-        let mut chosen_layout = None;
         floating_slide_panel(
             ui,
             egui::Id::unique("top_toolbar_overlay_panel"),
@@ -234,22 +283,13 @@ impl AdvancedMetaApp {
             SlideFrom::Top,
             &pal,
             |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
-                ui.horizontal(|ui| {
-                    self.render_menu_items(ui, &ctx, all_symbols);
-                    ui.separator();
-                    self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.render_window_controls(ui, &ctx);
-                    });
-                });
+                self.render_toolbar_row(ui, &ctx, all_symbols);
             },
         );
         // Accurate now: the combo box above, if open, just registered
         // itself in this pass's popup registry. Captured for *next*
         // frame's check at the top of this function.
         self.top_overlay_locked = ctx.any_popup_open();
-        self.apply_toolbar_choices(chosen_tf, chosen_layout);
     }
 
     /// By default the right rail is permanently docked (icon rail always
