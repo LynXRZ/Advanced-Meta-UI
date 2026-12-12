@@ -19,12 +19,20 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-        WM_NCHITTEST,
+        WM_NCHITTEST, WM_NCMOUSELEAVE,
     };
 
     thread_local! {
         static ORIGINAL_WNDPROC: Cell<isize> = Cell::new(0);
         static BUTTON_RECTS: Cell<[RECT; 3]> = Cell::new([RECT { left: 0, top: 0, right: 0, bottom: 0 }; 3]);
+        // egui/winit only track hover via client-area WM_MOUSEMOVE, but once a
+        // point hit-tests as HTMINBUTTON/HTMAXBUTTON/HTCLOSE, Windows stops
+        // sending those for it (and even fires WM_MOUSELEAVE on the
+        // client-to-non-client transition) -- so egui's own pointer position
+        // goes stale/None while hovering these buttons. Track it here instead,
+        // from the WM_NCHITTEST stream that keeps firing regardless, so the
+        // top drawer's hover-to-stay-open check can fall back to this.
+        static HOVERING_BUTTON: Cell<bool> = Cell::new(false);
     }
 
     fn point_in_rect(r: RECT, x: i32, y: i32) -> bool {
@@ -42,14 +50,20 @@ mod imp {
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let rects = BUTTON_RECTS.with(|r| r.get());
             if point_in_rect(rects[0], x, y) {
+                HOVERING_BUTTON.with(|h| h.set(true));
                 return HTMINBUTTON as LRESULT;
             }
             if point_in_rect(rects[1], x, y) {
+                HOVERING_BUTTON.with(|h| h.set(true));
                 return HTMAXBUTTON as LRESULT;
             }
             if point_in_rect(rects[2], x, y) {
+                HOVERING_BUTTON.with(|h| h.set(true));
                 return HTCLOSE as LRESULT;
             }
+            HOVERING_BUTTON.with(|h| h.set(false));
+        } else if msg == WM_NCMOUSELEAVE {
+            HOVERING_BUTTON.with(|h| h.set(false));
         }
         let original = ORIGINAL_WNDPROC.with(|p| p.get());
         if original != 0 {
@@ -102,10 +116,14 @@ mod imp {
         });
         BUTTON_RECTS.with(|r| r.set(screen_rects));
     }
+
+    pub(in crate::app) fn is_hovering_any_button() -> bool {
+        HOVERING_BUTTON.with(|h| h.get())
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub(super) use imp::{install, update_button_rects};
+pub(super) use imp::{install, is_hovering_any_button, update_button_rects};
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn install(_hwnd: isize) {}
@@ -116,4 +134,9 @@ pub(super) fn update_button_rects(
     _logical_rects: [eframe::egui::Rect; 3],
     _pixels_per_point: f32,
 ) {
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn is_hovering_any_button() -> bool {
+    false
 }
