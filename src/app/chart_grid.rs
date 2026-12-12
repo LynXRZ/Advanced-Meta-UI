@@ -70,7 +70,7 @@ impl AdvancedMetaApp {
     /// space by default so the chart gets the full window width. Hovering
     /// near the left edge reveals it as a floating, non-resizing overlay.
     pub(super) fn render_drawing_toolbar_panel(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        if !self.show_drawing_toolbar {
+        if !self.show_drawing_toolbar || (self.wide_mode && self.wide_mode_hide_left) {
             return;
         }
         let ctx = ui.ctx().clone();
