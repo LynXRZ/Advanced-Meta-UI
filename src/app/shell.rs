@@ -161,6 +161,7 @@ impl AdvancedMetaApp {
         // without the lock, the drawer closing would itself stop the combo
         // from rendering, and the popup could never report back on later
         // frames either, a real race rather than a one-off glitch.
+        let was_locked = self.top_overlay_locked;
         if ctx.any_popup_open() {
             self.top_overlay_locked = true;
         } else if self.top_overlay_locked {
@@ -168,10 +169,21 @@ impl AdvancedMetaApp {
         }
 
         // Grace period for brief excursions in general (not tied to a
-        // popup), e.g. a quick wobble off the drawer and back.
+        // popup), e.g. a quick wobble off the drawer and back -- and also
+        // kept fresh the whole time the lock above was holding the drawer
+        // open (`was_locked`, the pre-update value, so the exact frame the
+        // lock releases still gets one more refresh). That second part
+        // matters: the pointer is typically still down over the (now-closed)
+        // dropdown option, nowhere near the drawer, the instant a selection
+        // is made and the lock releases. Without a freshly-refreshed grace
+        // window to fall back to right at that handoff, the drawer would
+        // read "not hovered, not locked" on that very frame and snap shut
+        // immediately instead of lingering open for a moment after the
+        // selection, which is what was actually being reported as "still
+        // not fixed" here.
         const HOVER_GRACE_SECONDS: f64 = 0.6;
         let now = ctx.input(|i| i.time);
-        if hovering_now {
+        if hovering_now || was_locked {
             self.top_overlay_grace_until = Some(now + HOVER_GRACE_SECONDS);
         }
         let in_grace = self.top_overlay_grace_until.is_some_and(|until| now < until);
