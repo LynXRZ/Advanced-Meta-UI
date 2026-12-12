@@ -9,12 +9,14 @@ use crate::chart::{
 };
 use crate::config::ChartHoverStyle;
 use crate::drawings::{
-    render_left_drawing_toolbar, ChartDrawing, DrawingTool, LeftToolbarAction, PlannedOrder,
+    render_left_drawing_toolbar, render_left_drawing_toolbar_expanded, ChartDrawing, DrawingTool,
+    LeftToolbarAction, PlannedOrder,
 };
 use crate::protocol::{OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
+use super::overlay::{floating_slide_panel, SlideFrom};
 use super::pane::ChartPane;
 use super::AdvancedMetaApp;
 
@@ -75,7 +77,7 @@ impl AdvancedMetaApp {
         let mut cleared = false;
         let mut next_tool = None;
         let mut magnifier_turned_on = false;
-        egui::Panel::left("drawing_tools")
+        let rail_resp = egui::Panel::left("drawing_tools")
             .resizable(false)
             .exact_size(40.0)
             .frame(
@@ -105,6 +107,75 @@ impl AdvancedMetaApp {
                     magnifier_turned_on = true;
                 }
             });
+        let _ = cleared;
+        if let Some(tool) = next_tool {
+            for pane in &mut self.panes {
+                pane.chart_state.drawings.select_tool(tool);
+            }
+        }
+        if magnifier_turned_on {
+            self.request_magnifier_bars(self.active_pane);
+        }
+
+        self.render_drawing_toolbar_overlay(ui, pal, rail_resp.response.rect);
+    }
+
+    /// Hover-expanded floating preview of the drawing-toolbar rail: same
+    /// tools, same click behavior, but with icon+label rows instead of
+    /// icon-only, shown as a non-resizing overlay while the pointer is over
+    /// the rail (or the overlay itself).
+    fn render_drawing_toolbar_overlay(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, rail_rect: egui::Rect) {
+        let ctx = ui.ctx().clone();
+        let anim_id = egui::Id::unique("left_drawing_overlay_anim");
+
+        const OVERLAY_W: f32 = 190.0;
+        let overlay_rect = egui::Rect::from_min_max(
+            egui::pos2(rail_rect.max.x, rail_rect.min.y),
+            egui::pos2(rail_rect.max.x + OVERLAY_W, rail_rect.max.y),
+        );
+
+        let pointer_pos = ctx.pointer_latest_pos();
+        let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p));
+        let hovering_rail = pointer_pos.is_some_and(|p| rail_rect.contains(p));
+        let target_open = hovering_rail || hovering_overlay;
+        let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
+        if t <= 0.001 {
+            return;
+        }
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+
+        let active_sym = self.active_symbol().to_string();
+        let theme = self.theme;
+        let lang = self.language;
+        let mut cleared = false;
+        let mut next_tool = None;
+        let mut magnifier_turned_on = false;
+
+        floating_slide_panel(ui, egui::Id::unique("left_drawing_overlay_panel"), overlay_rect, t, SlideFrom::Left, pal, |ui| {
+            let pane = self.active_pane_mut();
+            let prev_tool = pane.chart_state.drawings.active_tool;
+            let prev_magnifier = pane.chart_state.magnifier_enabled;
+            if let Some(LeftToolbarAction::DeleteSelectedOrClear) = render_left_drawing_toolbar_expanded(
+                ui,
+                &mut pane.chart_state.drawings,
+                &active_sym,
+                theme,
+                &mut pane.chart_state.magnifier_enabled,
+                lang,
+            ) {
+                pane.chart_state.drawings.delete_selected_or_clear(&active_sym);
+                cleared = true;
+            }
+            if pane.chart_state.drawings.active_tool != prev_tool {
+                next_tool = Some(pane.chart_state.drawings.active_tool);
+            }
+            if pane.chart_state.magnifier_enabled && !prev_magnifier {
+                magnifier_turned_on = true;
+            }
+        });
+
         let _ = cleared;
         if let Some(tool) = next_tool {
             for pane in &mut self.panes {
