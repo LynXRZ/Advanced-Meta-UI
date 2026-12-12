@@ -8,6 +8,65 @@ use crate::protocol::Timeframe;
 use super::AdvancedMetaApp;
 
 const TITLEBAR_RESIZE_BORDER_PX: f32 = 6.0;
+const TITLEBAR_BTN_SIZE: egui::Vec2 = egui::vec2(34.0, 24.0);
+
+fn titlebar_icon_box(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0))
+}
+
+/// One native-Windows-style titlebar button: a fixed-size rectangular hit area with a
+/// solid hover highlight behind a small 1px vector icon. Replaces the previous emoji
+/// glyphs ("✕"/"🗕"/"🗖"/"🗗"), which rendered as blocky fallback boxes rather than
+/// real icons since this app's bundled fonts have no pretty glyph for them.
+fn titlebar_button(
+    ui: &mut egui::Ui,
+    hover_bg: egui::Color32,
+    hover_fg: egui::Color32,
+    hover_text: &str,
+    draw_icon: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32, bool),
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(TITLEBAR_BTN_SIZE, egui::Sense::click());
+    let hovered = response.hovered();
+    let fg = if hovered { hover_fg } else { ui.visuals().text_color() };
+    if hovered {
+        ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, hover_bg);
+    }
+    draw_icon(ui.painter(), titlebar_icon_box(rect), fg, hovered);
+    response.on_hover_text(hover_text)
+}
+
+fn draw_minimize_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::Color32) {
+    let y = box_rect.center().y;
+    painter.line_segment(
+        [egui::pos2(box_rect.left(), y), egui::pos2(box_rect.right(), y)],
+        egui::Stroke::new(1.0, color),
+    );
+}
+
+fn draw_maximize_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::Color32) {
+    painter.rect_stroke(box_rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.0, color), egui::StrokeKind::Outside);
+}
+
+/// Two overlapping square outlines, matching the native "restore down" glyph.
+/// `erase_bg` blanks out the corner where the front square occludes the back
+/// one -- it must match whatever's currently painted behind the icon (the
+/// button's hover highlight, or the titlebar's own background otherwise).
+fn draw_restore_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::Color32, erase_bg: egui::Color32) {
+    let offset = 3.0;
+    let size = box_rect.size() - egui::vec2(offset, offset);
+    let stroke = egui::Stroke::new(1.0, color);
+    let back = egui::Rect::from_min_size(box_rect.min + egui::vec2(offset, 0.0), size);
+    let front = egui::Rect::from_min_size(box_rect.min + egui::vec2(0.0, offset), size);
+    painter.rect_stroke(back, egui::CornerRadius::ZERO, stroke, egui::StrokeKind::Outside);
+    painter.rect_filled(front, egui::CornerRadius::ZERO, erase_bg);
+    painter.rect_stroke(front, egui::CornerRadius::ZERO, stroke, egui::StrokeKind::Outside);
+}
+
+fn draw_close_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.0, color);
+    painter.line_segment([box_rect.left_top(), box_rect.right_bottom()], stroke);
+    painter.line_segment([box_rect.right_top(), box_rect.left_bottom()], stroke);
+}
 
 impl AdvancedMetaApp {
     /// Lazily uploads the app icon as an egui texture for the custom titlebar (there's
@@ -87,25 +146,41 @@ impl AdvancedMetaApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
                     let m = &self.s().menu;
-                    if ui
-                        .button(egui::RichText::new("✕").size(13.0))
-                        .on_hover_text(m.titlebar_close)
-                        .clicked()
+                    let pal = crate::theme::ThemePalette::for_theme(self.theme);
+                    let panel_bg = ui.visuals().panel_fill;
+                    let hover_fg = ui.visuals().text_color();
+
+                    if titlebar_button(
+                        ui,
+                        pal.err_fg,
+                        egui::Color32::WHITE,
+                        m.titlebar_close,
+                        |p, r, c, _| draw_close_icon(p, r, c),
+                    )
+                    .clicked()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    let max_label = if is_maximized { "🗗" } else { "🗖" };
-                    if ui
-                        .button(egui::RichText::new(max_label).size(13.0))
-                        .on_hover_text(if is_maximized { m.titlebar_restore } else { m.titlebar_maximize })
+
+                    let clicked_max = if is_maximized {
+                        titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_restore, |p, r, c, hovered| {
+                            draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
+                        })
                         .clicked()
-                    {
+                    } else {
+                        titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_maximize, |p, r, c, _| {
+                            draw_maximize_icon(p, r, c);
+                        })
+                        .clicked()
+                    };
+                    if clicked_max {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                     }
-                    if ui
-                        .button(egui::RichText::new("🗕").size(13.0))
-                        .on_hover_text(m.titlebar_minimize)
-                        .clicked()
+
+                    if titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_minimize, |p, r, c, _| {
+                        draw_minimize_icon(p, r, c);
+                    })
+                    .clicked()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                     }
