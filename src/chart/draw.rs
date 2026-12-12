@@ -2,9 +2,11 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stro
 
 use crate::i18n::{
     chart_alarm_armed_label, chart_alarm_drag_label, chart_alarm_paused_label, chart_auto_pill_label,
-    chart_magnifier_loading, chart_magnifier_no_data, Language,
+    chart_magnifier_loading, chart_magnifier_no_data, chart_market_closed_label, Language,
 };
-use crate::protocol::{candle_countdown_seconds, format_candle_countdown, BarItem, TickItem, Timeframe};
+use crate::protocol::{
+    candle_countdown_seconds, format_candle_countdown, is_market_closed, BarItem, TickItem, Timeframe,
+};
 use crate::theme::{contrast_text, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
@@ -429,6 +431,7 @@ pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
     server_now_sec: i64,
     price_to_y: FY,
     pal: &ThemePalette,
+    lang: Language,
 ) {
     if let Some(tk) = tick {
         if tk.bid >= min_p && tk.bid <= max_p {
@@ -449,8 +452,13 @@ pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
                 pal.bid_badge_fg,
             );
             if show_countdown {
-                let rem_sec = candle_countdown_seconds(timeframe, bars.last().map(|b| b.time), server_now_sec);
-                let cd_text = format_candle_countdown(timeframe, rem_sec);
+                let cd_text = if is_market_closed(tk.time_msc, server_now_sec) {
+                    chart_market_closed_label(lang).to_string()
+                } else {
+                    let rem_sec =
+                        candle_countdown_seconds(timeframe, bars.last().map(|b| b.time), server_now_sec);
+                    format_candle_countdown(timeframe, rem_sec)
+                };
                 let cd_font = if cd_text.len() > 8 { 10.5 } else { 11.5 };
                 painter.text(
                     Pos2::new(badge_rect.center().x, y + 16.0),

@@ -1378,6 +1378,7 @@ pub fn render_chart(
         params.server_now_sec,
         price_to_y,
         &pal,
+        params.lang,
     );
 
     // Crosshair + synced crosshair + hovered candle lookup + '+' alarm button left of price

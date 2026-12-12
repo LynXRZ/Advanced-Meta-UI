@@ -263,6 +263,25 @@ pub fn format_pnl_badge(pnl: Option<f64>, hide_sensitive: bool) -> String {
     }
 }
 
+/// How long a symbol's last tick can go stale before its market is treated as
+/// closed (weekend/holiday) rather than just quiet. Forex pairs tick at
+/// least this often while actually trading, even thin crosses, so a gap past
+/// this is a reliable "no new candle is really forming" signal.
+pub const MARKET_CLOSED_STALE_SECS: i64 = 120;
+
+/// Whether a symbol's market should be treated as closed right now, based on
+/// how long ago its last tick arrived relative to the live clock. Used to
+/// suppress the per-candle countdown (which would otherwise keep ticking
+/// down and resetting over a weekend/holiday even though no new candle is
+/// actually about to form) in favor of just showing the latest known price.
+pub fn is_market_closed(last_tick_time_msc: i64, server_now_sec: i64) -> bool {
+    if last_tick_time_msc <= 0 {
+        return true;
+    }
+    let last_tick_sec = last_tick_time_msc / 1000;
+    server_now_sec - last_tick_sec > MARKET_CLOSED_STALE_SECS
+}
+
 /// Computes seconds remaining until the current candle closes for `tf`.
 pub fn candle_countdown_seconds(
     tf: Timeframe,
@@ -581,6 +600,18 @@ mod tests {
         let ev2: DriverEvent = serde_json::from_str(bars).unwrap();
         assert!(matches!(ev2, DriverEvent::Bars { .. }));
         assert_eq!(Timeframe::M45.seconds(), 2700);
+    }
+
+    #[test]
+    fn is_market_closed_detects_stale_ticks() {
+        // Fresh tick: market open.
+        assert!(!is_market_closed(1_000_000, 1000));
+        // Just inside the staleness threshold: still open.
+        assert!(!is_market_closed(1_000_000, 1000 + MARKET_CLOSED_STALE_SECS));
+        // Past the threshold: closed.
+        assert!(is_market_closed(1_000_000, 1000 + MARKET_CLOSED_STALE_SECS + 1));
+        // No tick ever received: treated as closed.
+        assert!(is_market_closed(0, 1000));
     }
 
     #[test]
