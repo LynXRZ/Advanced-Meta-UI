@@ -203,6 +203,9 @@ pub struct AdvancedMetaApp {
     /// Set once a click lands inside the floating preview; keeps it open
     /// regardless of hover until the same rail icon is clicked again.
     right_overlay_locked: bool,
+    /// Which of the top/left/right hover-reveal bars currently owns the
+    /// screen -- only one may be open at a time. See `overlay::HoverBar`.
+    active_hover_bar: Option<overlay::HoverBar>,
 }
 
 impl AdvancedMetaApp {
@@ -367,6 +370,7 @@ impl AdvancedMetaApp {
             tray_menu_on_left_click: true,
             right_overlay_tab: None,
             right_overlay_locked: false,
+            active_hover_bar: None,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
         // (it's an independent process so this app closing never takes it down).

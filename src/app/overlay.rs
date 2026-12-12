@@ -2,10 +2,10 @@
 //! versions of the top toolbar, the left drawing-toolbar rail, and the right
 //! icon rail: unlike the app's normal docked panels (`egui::Panel`), these
 //! never resize or reflow the rest of the layout -- they paint on top of the
-//! chart in the foreground layer instead. Mirrors the floating-popup pattern
-//! already used for the chart magnifier popup (`src/app/chart_grid.rs`,
-//! `egui::Area` + a painted `Shadow` + solid background), just generalized to
-//! slide in from any edge and driven by an externally-animated reveal amount.
+//! chart in the `Order::Middle` layer, same as the chart magnifier popup
+//! (`src/app/chart_grid.rs`, the pattern this generalizes), which keeps them
+//! below `Order::Foreground` menu/combo popups so an open File/View/Insert
+//! dropdown never gets painted over by a sliding drawer underneath it.
 
 use eframe::egui::{self, Color32};
 
@@ -18,6 +18,16 @@ pub(super) enum SlideFrom {
     Left,
     Right,
     Top,
+}
+
+/// Which of the three hover-reveal bars currently "owns" the screen -- only
+/// one may be open at a time, so hovering a second bar while a first is
+/// still showing does nothing until the first closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoverBar {
+    Top,
+    Left,
+    Right,
 }
 
 /// Draws `content` inside a floating, non-resizing area covering
@@ -57,7 +67,7 @@ pub(super) fn floating_slide_panel(
     };
 
     egui::Area::new(id)
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .fixed_pos(target_rect.min)
         .interactable(true)
         .show(ui.ctx(), |ui| {
