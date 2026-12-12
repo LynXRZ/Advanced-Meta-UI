@@ -233,11 +233,14 @@ pub struct WorkspaceConfig {
     pub show_status_bar: bool,
     pub right_drawer: RightDrawerTab,
     pub right_drawer_width: f32,
-    /// "Wide mode": when on, forces the top toolbar / left drawing toolbar /
-    /// right rail-and-drawer fully hidden (not even hover-revealable) for
-    /// whichever of `wide_mode_hide_top/left/right` are set, to free up
-    /// the maximum chart area. Purely a render-time override -- doesn't
-    /// touch `show_toolbar`/`show_drawing_toolbar`/`right_drawer` itself, so
+    /// "Wide mode": by default the top toolbar / left drawing toolbar /
+    /// right rail-and-drawer are all permanently docked, taking real
+    /// layout space (the chart grid resizes to fit around them). Turning
+    /// this on switches whichever of `wide_mode_hide_top/left/right` are
+    /// set to taking zero permanent space instead, revealed only as a
+    /// floating overlay on hover, to free up the maximum chart area.
+    /// Purely a render-time override -- doesn't touch
+    /// `show_toolbar`/`show_drawing_toolbar`/`right_drawer` itself, so
     /// turning wide mode back off restores whatever those were set to.
     pub wide_mode: bool,
     pub wide_mode_hide_top: bool,
