@@ -407,6 +407,149 @@ fn draw_tool_button(
     resp
 }
 
+/// Icon + text-label variant of `draw_tool_button`, used only inside the
+/// hover-expanded floating left toolbar (`render_left_drawing_toolbar_expanded`)
+/// -- same look and click behavior, but with the label text that today only
+/// shows up as a hover tooltip, inline instead, since the floating overlay
+/// has the room for it.
+fn draw_tool_button_labeled(
+    ui: &mut egui::Ui,
+    active: bool,
+    pal: &ThemePalette,
+    label: impl ToString,
+    paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let size = Vec2::new(ui.available_width(), 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    let bg = if active {
+        pal.rail_btn_active_bg
+    } else if hovered {
+        pal.rail_btn_hover_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        pal.rail_btn_active_fg
+    } else if !ui.is_enabled() {
+        pal.rail_btn_disabled_fg
+    } else if hovered {
+        pal.rail_btn_hover_fg
+    } else {
+        pal.rail_btn_idle_fg
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    if active {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, pal.rail_btn_active_border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_rect = Rect::from_min_size(rect.min, Vec2::splat(28.0));
+    paint_icon(ui.painter(), icon_rect.shrink(6.0), fg);
+    ui.painter().text(
+        egui::pos2(rect.min.x + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        fg,
+    );
+    resp
+}
+
+/// Icon+label variant of `render_left_drawing_toolbar`, used only inside the
+/// hover-expanded floating overlay (`src/app/chart_grid.rs`) -- same tools
+/// and click behavior, just with inline labels instead of hover tooltips,
+/// since the floating overlay has room for them.
+pub fn render_left_drawing_toolbar_expanded(
+    ui: &mut egui::Ui,
+    mgr: &mut DrawingManager,
+    active_symbol: &str,
+    theme: AppTheme,
+    magnifier_enabled: &mut bool,
+    lang: crate::i18n::Language,
+) -> Option<LeftToolbarAction> {
+    let pal = ThemePalette::for_theme(theme);
+    let mut action = None;
+
+    ui.add_space(4.0);
+
+    for tool in DrawingTool::ALL {
+        let selected = mgr.active_tool == tool;
+        let resp = draw_tool_button_labeled(
+            ui,
+            selected,
+            &pal,
+            crate::i18n::drawing_tool_label(lang, tool),
+            |painter, rect, stroke_col| paint_tool_icon(painter, rect, tool, stroke_col),
+        );
+        if resp.clicked() {
+            mgr.select_tool(tool);
+        }
+        ui.add_space(2.0);
+    }
+
+    ui.separator();
+    ui.add_space(2.0);
+
+    let lock_resp = draw_tool_button_labeled(
+        ui,
+        mgr.lock_tool,
+        &pal,
+        crate::i18n::drawing_lock_tool_hover(lang),
+        |painter, rect, stroke_col| paint_lock_icon(painter, rect, mgr.lock_tool, stroke_col),
+    );
+    if lock_resp.clicked() {
+        mgr.lock_tool = !mgr.lock_tool;
+    }
+    ui.add_space(2.0);
+
+    let vis_resp = draw_tool_button_labeled(
+        ui,
+        !mgr.show_drawings,
+        &pal,
+        crate::i18n::drawing_toggle_all_hover(lang, mgr.show_drawings),
+        |painter, rect, stroke_col| paint_eye_icon(painter, rect, mgr.show_drawings, stroke_col),
+    );
+    if vis_resp.clicked() {
+        mgr.show_drawings = !mgr.show_drawings;
+    }
+    ui.add_space(2.0);
+
+    let mag_resp = draw_tool_button_labeled(
+        ui,
+        *magnifier_enabled,
+        &pal,
+        crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled),
+        |painter, rect, stroke_col| paint_magnifier_icon(painter, rect, stroke_col),
+    );
+    if mag_resp.clicked() {
+        *magnifier_enabled = !*magnifier_enabled;
+    }
+    ui.add_space(2.0);
+
+    let count = mgr.count_for(active_symbol);
+    let del_tip = if mgr.selected_id.is_some() {
+        crate::i18n::drawing_remove_selected_hover(lang).to_string()
+    } else {
+        crate::i18n::drawing_remove_all_hover(lang, count)
+    };
+    let del_resp = ui
+        .add_enabled_ui(count > 0 || mgr.measure.is_some(), |ui| {
+            draw_tool_button_labeled(ui, false, &pal, del_tip, |painter, rect, stroke_col| {
+                paint_trash_icon(painter, rect, stroke_col);
+            })
+        })
+        .inner;
+    if del_resp.clicked() {
+        action = Some(LeftToolbarAction::DeleteSelectedOrClear);
+    }
+
+    action
+}
+
 fn paint_tool_icon(painter: &egui::Painter, r: Rect, tool: DrawingTool, col: Color32) {
     let s = Stroke::new(1.4, col);
     let c = r.center();

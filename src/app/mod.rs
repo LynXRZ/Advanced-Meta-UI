@@ -5,6 +5,7 @@ mod events;
 mod guardian;
 mod menu_commands;
 mod order_ticket;
+mod overlay;
 mod pane;
 mod persistence;
 mod shell;
@@ -193,6 +194,15 @@ pub struct AdvancedMetaApp {
     tray_hidden: Arc<AtomicBool>,
     tray_hwnd: Arc<AtomicIsize>,
     tray_menu_on_left_click: bool,
+
+    /// Hover-triggered floating preview of the right rail's drawer content,
+    /// independent of `right_drawer` (the classic docked drawer) -- see
+    /// `render_right_overlay_preview` in `shell.rs`. Transient UI state, not
+    /// persisted.
+    right_overlay_tab: Option<RightDrawerTab>,
+    /// Set once a click lands inside the floating preview; keeps it open
+    /// regardless of hover until the same rail icon is clicked again.
+    right_overlay_locked: bool,
 }
 
 impl AdvancedMetaApp {
@@ -355,6 +365,8 @@ impl AdvancedMetaApp {
             tray_hidden: Arc::new(AtomicBool::new(false)),
             tray_hwnd: Arc::new(AtomicIsize::new(tray::extract_hwnd(cc))),
             tray_menu_on_left_click: true,
+            right_overlay_tab: None,
+            right_overlay_locked: false,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
         // (it's an independent process so this app closing never takes it down).
