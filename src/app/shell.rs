@@ -53,11 +53,11 @@ impl AdvancedMetaApp {
     /// default so the chart gets the full window height. Hovering near the
     /// top edge (just below the menu bar) reveals it as a floating,
     /// non-resizing overlay.
-    pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
         if !self.show_toolbar {
             return;
         }
-        self.render_top_toolbar_overlay(ui);
+        self.render_top_toolbar_overlay(ui, all_symbols);
     }
 
     /// The toolbar's actual controls (timeframe buttons, Vol/Orders toggles,
@@ -125,13 +125,16 @@ impl AdvancedMetaApp {
 
     /// Hover-expanded floating preview of the toolbar -- the toolbar is never
     /// docked anymore, so hovering a band just below the menu bar reveals the
-    /// same toolbar content as a non-resizing overlay instead.
-    fn render_top_toolbar_overlay(&mut self, ui: &mut egui::Ui) {
+    /// same toolbar content as a non-resizing overlay instead. Also includes
+    /// the File/View/Insert/... menu (`render_menu_items`), which otherwise
+    /// has no home now that it no longer lives in the always-visible
+    /// titlebar strip (`render_menu_bar` in `menu_commands.rs`).
+    fn render_top_toolbar_overlay(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("top_toolbar_overlay_anim");
 
         let full_rect = ui.available_rect_before_wrap();
-        const OVERLAY_H: f32 = 34.0;
+        const OVERLAY_H: f32 = 80.0;
         let overlay_rect =
             egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
 
@@ -163,6 +166,8 @@ impl AdvancedMetaApp {
             SlideFrom::Top,
             &pal,
             |ui| {
+                self.render_menu_items(ui, &ctx, all_symbols);
+                ui.separator();
                 self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
             },
         );
