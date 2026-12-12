@@ -500,7 +500,7 @@ impl eframe::App for AdvancedMetaApp {
             set.into_iter().collect()
         };
 
-        self.render_menu_bar(ui, &ctx);
+        self.render_menu_bar(&ctx);
 
         let pal = crate::theme::ThemePalette::for_theme(self.theme);
 

@@ -134,7 +134,7 @@ impl AdvancedMetaApp {
         let anim_id = egui::Id::unique("top_toolbar_overlay_anim");
 
         let full_rect = ui.available_rect_before_wrap();
-        const OVERLAY_H: f32 = 80.0;
+        const OVERLAY_H: f32 = 88.0;
         let overlay_rect =
             egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
 
