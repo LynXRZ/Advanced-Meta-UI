@@ -151,39 +151,23 @@ impl AdvancedMetaApp {
         // A combo box's (chart layout, account, File/View/Insert submenus)
         // open dropdown list can extend below this drawer's own thin rect,
         // so the pointer moving down into it reads as "left the drawer."
-        // A plain grace period alone isn't a hard enough guarantee for
-        // that -- cover it explicitly: the moment any popup opens, lock the
-        // drawer open outright (regardless of pointer position) until a
-        // later frame reports no popup open anymore. The lock is also what
-        // makes that check reliable to begin with: forcing the drawer to
-        // keep rendering is what keeps the combo box itself rendering
-        // (and thus able to re-assert "I'm still open") every frame --
-        // without the lock, the drawer closing would itself stop the combo
-        // from rendering, and the popup could never report back on later
-        // frames either, a real race rather than a one-off glitch.
-        let was_locked = self.top_overlay_locked;
-        if ctx.any_popup_open() {
-            self.top_overlay_locked = true;
-        } else if self.top_overlay_locked {
-            self.top_overlay_locked = false;
-        }
-
-        // Grace period for brief excursions in general (not tied to a
-        // popup), e.g. a quick wobble off the drawer and back -- and also
-        // kept fresh the whole time the lock above was holding the drawer
-        // open (`was_locked`, the pre-update value, so the exact frame the
-        // lock releases still gets one more refresh). That second part
-        // matters: the pointer is typically still down over the (now-closed)
-        // dropdown option, nowhere near the drawer, the instant a selection
-        // is made and the lock releases. Without a freshly-refreshed grace
-        // window to fall back to right at that handoff, the drawer would
-        // read "not hovered, not locked" on that very frame and snap shut
-        // immediately instead of lingering open for a moment after the
-        // selection, which is what was actually being reported as "still
-        // not fixed" here.
+        // `self.top_overlay_locked` covers that: it mirrors
+        // `ctx.any_popup_open()` as of the END of the PREVIOUS frame (see
+        // the bottom of this function, where it's actually set) and forces
+        // the drawer open here regardless of pointer position.
+        //
+        // That one-frame lag is deliberate, not an oversight: `any_popup_open`
+        // reads this pass's in-progress popup registry
+        // (`Context::pass_state_mut`), which is empty until the combo box
+        // itself has run *later in this same frame* -- querying it here,
+        // before that happens, would always read false (which is exactly
+        // why the previous same-frame version of this check never actually
+        // caught anything, despite looking right). Reading last frame's
+        // settled result instead, and using it to decide *this* frame's
+        // open/closed state, is what makes it accurate.
         const HOVER_GRACE_SECONDS: f64 = 0.6;
         let now = ctx.input(|i| i.time);
-        if hovering_now || was_locked {
+        if hovering_now || self.top_overlay_locked {
             self.top_overlay_grace_until = Some(now + HOVER_GRACE_SECONDS);
         }
         let in_grace = self.top_overlay_grace_until.is_some_and(|until| now < until);
@@ -201,6 +185,10 @@ impl AdvancedMetaApp {
             self.active_hover_bar = None;
         }
         if t <= 0.001 {
+            // Nothing is being rendered this frame, so nothing (e.g. a
+            // combo box) can be re-registering a popup as open either --
+            // don't let a stale `true` here keep this permanently locked.
+            self.top_overlay_locked = false;
             return;
         }
         if t < 1.0 {
@@ -229,6 +217,10 @@ impl AdvancedMetaApp {
                 });
             },
         );
+        // Accurate now: the combo box above, if open, just registered
+        // itself in this pass's popup registry. Captured for *next*
+        // frame's check at the top of this function.
+        self.top_overlay_locked = ctx.any_popup_open();
         self.apply_toolbar_choices(chosen_tf, chosen_layout);
     }
 
