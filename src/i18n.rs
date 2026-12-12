@@ -1499,6 +1499,23 @@ pub fn daily_drawdown_breach_desc(lang: Language, current: f64, limit: f64) -> S
     }
 }
 
+/// Masked [`daily_loss_breach_desc`] for the Guardian panel's status readout
+/// while hiding sensitive info -- same wording, no dollar figures.
+pub fn daily_loss_breach_desc_masked(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "daily loss limit reached",
+        Language::Turkish => "günlük zarar limitine ulaşıldı",
+    }
+}
+
+/// Masked [`daily_drawdown_breach_desc`] for the same reason.
+pub fn daily_drawdown_breach_desc_masked(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "daily drawdown limit reached",
+        Language::Turkish => "günlük düşüş (drawdown) limitine ulaşıldı",
+    }
+}
+
 /// `GuardianBreach::Cooldown` description, e.g. "post-win cooldown active (5m remaining)".
 pub fn cooldown_breach_desc(lang: Language, mins: i64) -> String {
     match lang {
@@ -1560,6 +1577,22 @@ pub fn floating_drawdown_line(lang: Language, current: f64, limit: f64) -> Strin
     match lang {
         Language::English => format!("Floating drawdown: ${current:.2}  (limit ${limit:.2})"),
         Language::Turkish => format!("Değişken düşüş: ${current:.2}  (limit ${limit:.2})"),
+    }
+}
+
+/// Masked [`realized_today_line`] for hide-sensitive-info mode.
+pub fn realized_today_line_masked(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Realized today: ••••  (limit ••••)",
+        Language::Turkish => "Bugün gerçekleşen: ••••  (limit ••••)",
+    }
+}
+
+/// Masked [`floating_drawdown_line`] for hide-sensitive-info mode.
+pub fn floating_drawdown_line_masked(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Floating drawdown: ••••  (limit ••••)",
+        Language::Turkish => "Değişken düşüş: ••••  (limit ••••)",
     }
 }
 
@@ -2642,5 +2675,22 @@ mod tests {
         assert!(!masked.contains("RoboForex"));
         assert_eq!(masked, "Terminal 1");
         assert_eq!(terminal_display_label(Language::English, real, 2, true), "Terminal 3");
+    }
+
+    #[test]
+    fn guardian_masked_lines_drop_the_dollar_figures() {
+        let visible = floating_drawdown_line(Language::English, 123.45, 500.0);
+        assert!(visible.contains("123.45"));
+        let masked = floating_drawdown_line_masked(Language::English);
+        assert!(!masked.contains("123"));
+        assert!(!masked.contains('$'));
+
+        let visible = realized_today_line(Language::English, 50.0, 100.0);
+        assert!(visible.contains("50.00"));
+        assert!(!realized_today_line_masked(Language::English).contains('$'));
+
+        let visible = daily_drawdown_breach_desc(Language::English, 300.0, 200.0);
+        assert!(visible.contains("300.00"));
+        assert!(!daily_drawdown_breach_desc_masked(Language::English).contains('$'));
     }
 }

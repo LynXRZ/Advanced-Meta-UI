@@ -7,8 +7,9 @@ use eframe::egui::{self, RichText};
 use crate::config::{GuardianConfig, GuardianLimitMode, GuardianMode};
 use crate::i18n::{
     closing_position_msg, cooldown_active_line, cooldown_breach_desc, daily_drawdown_breach_desc,
-    daily_loss_breach_desc, floating_drawdown_line, guardian_block_reason_msg, no_sl_countdown_line,
-    no_sl_warning_msg, realized_today_line, sl_reverted_msg, Language,
+    daily_drawdown_breach_desc_masked, daily_loss_breach_desc, daily_loss_breach_desc_masked,
+    floating_drawdown_line, floating_drawdown_line_masked, guardian_block_reason_msg, no_sl_countdown_line,
+    no_sl_warning_msg, realized_today_line, realized_today_line_masked, sl_reverted_msg, Language,
 };
 use crate::protocol::{DriverCommand, HistoryDealItem, PositionItem};
 use crate::theme::ThemePalette;
@@ -56,11 +57,25 @@ pub(super) enum GuardianBreach {
 }
 
 impl GuardianBreach {
-    fn describe(&self, lang: Language) -> String {
+    /// `hidden` masks away the dollar figures for the panel's live status
+    /// readout under Hide Sensitive Info; `guardian_block_reason()`'s log
+    /// message always passes `false` since logs show full detail elsewhere
+    /// in this codebase too.
+    fn describe(&self, lang: Language, hidden: bool) -> String {
         match self {
-            GuardianBreach::DailyLoss { limit, current } => daily_loss_breach_desc(lang, *current, *limit),
+            GuardianBreach::DailyLoss { limit, current } => {
+                if hidden {
+                    daily_loss_breach_desc_masked(lang).to_string()
+                } else {
+                    daily_loss_breach_desc(lang, *current, *limit)
+                }
+            }
             GuardianBreach::DailyDrawdown { limit, current } => {
-                daily_drawdown_breach_desc(lang, *current, *limit)
+                if hidden {
+                    daily_drawdown_breach_desc_masked(lang).to_string()
+                } else {
+                    daily_drawdown_breach_desc(lang, *current, *limit)
+                }
             }
             GuardianBreach::Cooldown { remaining_secs } => {
                 let mins = ((*remaining_secs).max(0) + 59) / 60;
@@ -440,7 +455,7 @@ impl AdvancedMetaApp {
             return None;
         }
         let lang = self.language;
-        let parts: Vec<String> = self.guardian_state.breaches.iter().map(|b| b.describe(lang)).collect();
+        let parts: Vec<String> = self.guardian_state.breaches.iter().map(|b| b.describe(lang, false)).collect();
         Some(guardian_block_reason_msg(lang, &parts.join("; ")))
     }
 
@@ -477,12 +492,12 @@ impl AdvancedMetaApp {
         } else if self.guardian_config.mode == GuardianMode::Block {
             ui.colored_label(pal.err_fg, s.guardian.blocked_heading);
             for b in &self.guardian_state.breaches {
-                ui.colored_label(pal.err_fg, format!("  - {}", b.describe(lang)));
+                ui.colored_label(pal.err_fg, format!("  - {}", b.describe(lang, self.hide_sensitive_info)));
             }
         } else {
             ui.colored_label(pal.warn_fg, s.guardian.warning_heading);
             for b in &self.guardian_state.breaches {
-                ui.colored_label(pal.warn_fg, format!("  - {}", b.describe(lang)));
+                ui.colored_label(pal.warn_fg, format!("  - {}", b.describe(lang, self.hide_sensitive_info)));
             }
         }
         ui.separator();
@@ -515,9 +530,13 @@ impl AdvancedMetaApp {
             }
         });
         if let Some(reference) = reference_balance {
-            let limit = resolve_limit_dollar(self.guardian_config.daily_loss_mode, reference);
-            let current = -self.guardian_state.realized_pnl_today;
-            ui.weak(realized_today_line(lang, current, limit));
+            if self.hide_sensitive_info {
+                ui.weak(realized_today_line_masked(lang));
+            } else {
+                let limit = resolve_limit_dollar(self.guardian_config.daily_loss_mode, reference);
+                let current = -self.guardian_state.realized_pnl_today;
+                ui.weak(realized_today_line(lang, current, limit));
+            }
         }
         ui.add_space(4.0);
         ui.separator();
@@ -552,9 +571,13 @@ impl AdvancedMetaApp {
             }
         });
         if let (Some(reference), Some(account)) = (reference_balance, &self.account) {
-            let limit = resolve_limit_dollar(self.guardian_config.daily_drawdown_mode, reference);
-            let current = reference - account.equity;
-            ui.weak(floating_drawdown_line(lang, current, limit));
+            if self.hide_sensitive_info {
+                ui.weak(floating_drawdown_line_masked(lang));
+            } else {
+                let limit = resolve_limit_dollar(self.guardian_config.daily_drawdown_mode, reference);
+                let current = reference - account.equity;
+                ui.weak(floating_drawdown_line(lang, current, limit));
+            }
         }
         ui.add_space(4.0);
         ui.separator();
