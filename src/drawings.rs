@@ -284,19 +284,18 @@ pub enum LeftToolbarAction {
     DeleteSelectedOrClear,
 }
 
-/// Icon + text-label variant of the drawing-toolbar button, used only inside the
-/// hover-expanded floating left toolbar (`render_left_drawing_toolbar_expanded`)
-/// -- same look and click behavior, but with the label text that today only
-/// shows up as a hover tooltip, inline instead, since the floating overlay
-/// has the room for it.
-fn draw_tool_button_labeled(
+/// Draws a single 28x28 icon-only drawing-tool button. Used only inside the
+/// hover-expanded floating left toolbar (`render_left_drawing_toolbar_expanded`);
+/// the tool's name is shown as a hover tooltip (with a longer-than-default
+/// delay, set by the caller) rather than an inline label, to keep the rail
+/// narrow.
+fn draw_tool_button(
     ui: &mut egui::Ui,
     active: bool,
     pal: &ThemePalette,
-    label: impl ToString,
     paint_icon: impl FnOnce(&egui::Painter, Rect, Color32),
 ) -> egui::Response {
-    let size = Vec2::new(ui.available_width(), 28.0);
+    let size = Vec2::splat(28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let bg = if active {
@@ -324,22 +323,13 @@ fn draw_tool_button_labeled(
             egui::StrokeKind::Inside,
         );
     }
-    let icon_rect = Rect::from_min_size(rect.min, Vec2::splat(28.0));
-    paint_icon(ui.painter(), icon_rect.shrink(6.0), fg);
-    ui.painter().text(
-        egui::pos2(rect.min.x + 34.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.0),
-        fg,
-    );
+    paint_icon(ui.painter(), rect.shrink(6.0), fg);
     resp
 }
 
-/// Icon+label variant of `render_left_drawing_toolbar`, used only inside the
+/// Icon-only variant of the drawing toolbar, used only inside the
 /// hover-expanded floating overlay (`src/app/chart_grid.rs`) -- same tools
-/// and click behavior, just with inline labels instead of hover tooltips,
-/// since the floating overlay has room for them.
+/// and click behavior as the old always-docked rail, just floating instead.
 pub fn render_left_drawing_toolbar_expanded(
     ui: &mut egui::Ui,
     mgr: &mut DrawingManager,
@@ -351,17 +341,15 @@ pub fn render_left_drawing_toolbar_expanded(
     let pal = ThemePalette::for_theme(theme);
     let mut action = None;
 
+    ui.vertical_centered(|ui| {
     ui.add_space(4.0);
 
     for tool in DrawingTool::ALL {
         let selected = mgr.active_tool == tool;
-        let resp = draw_tool_button_labeled(
-            ui,
-            selected,
-            &pal,
-            crate::i18n::drawing_tool_label(lang, tool),
-            |painter, rect, stroke_col| paint_tool_icon(painter, rect, tool, stroke_col),
-        );
+        let resp = draw_tool_button(ui, selected, &pal, |painter, rect, stroke_col| {
+            paint_tool_icon(painter, rect, tool, stroke_col)
+        })
+        .on_hover_text(crate::i18n::drawing_tool_label(lang, tool));
         if resp.clicked() {
             mgr.select_tool(tool);
         }
@@ -371,37 +359,28 @@ pub fn render_left_drawing_toolbar_expanded(
     ui.separator();
     ui.add_space(2.0);
 
-    let lock_resp = draw_tool_button_labeled(
-        ui,
-        mgr.lock_tool,
-        &pal,
-        crate::i18n::drawing_lock_tool_hover(lang),
-        |painter, rect, stroke_col| paint_lock_icon(painter, rect, mgr.lock_tool, stroke_col),
-    );
+    let lock_resp = draw_tool_button(ui, mgr.lock_tool, &pal, |painter, rect, stroke_col| {
+        paint_lock_icon(painter, rect, mgr.lock_tool, stroke_col)
+    })
+    .on_hover_text(crate::i18n::drawing_lock_tool_hover(lang));
     if lock_resp.clicked() {
         mgr.lock_tool = !mgr.lock_tool;
     }
     ui.add_space(2.0);
 
-    let vis_resp = draw_tool_button_labeled(
-        ui,
-        !mgr.show_drawings,
-        &pal,
-        crate::i18n::drawing_toggle_all_hover(lang, mgr.show_drawings),
-        |painter, rect, stroke_col| paint_eye_icon(painter, rect, mgr.show_drawings, stroke_col),
-    );
+    let vis_resp = draw_tool_button(ui, !mgr.show_drawings, &pal, |painter, rect, stroke_col| {
+        paint_eye_icon(painter, rect, mgr.show_drawings, stroke_col)
+    })
+    .on_hover_text(crate::i18n::drawing_toggle_all_hover(lang, mgr.show_drawings));
     if vis_resp.clicked() {
         mgr.show_drawings = !mgr.show_drawings;
     }
     ui.add_space(2.0);
 
-    let mag_resp = draw_tool_button_labeled(
-        ui,
-        *magnifier_enabled,
-        &pal,
-        crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled),
-        |painter, rect, stroke_col| paint_magnifier_icon(painter, rect, stroke_col),
-    );
+    let mag_resp = draw_tool_button(ui, *magnifier_enabled, &pal, |painter, rect, stroke_col| {
+        paint_magnifier_icon(painter, rect, stroke_col)
+    })
+    .on_hover_text(crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled));
     if mag_resp.clicked() {
         *magnifier_enabled = !*magnifier_enabled;
     }
@@ -415,14 +394,16 @@ pub fn render_left_drawing_toolbar_expanded(
     };
     let del_resp = ui
         .add_enabled_ui(count > 0 || mgr.measure.is_some(), |ui| {
-            draw_tool_button_labeled(ui, false, &pal, del_tip, |painter, rect, stroke_col| {
+            draw_tool_button(ui, false, &pal, |painter, rect, stroke_col| {
                 paint_trash_icon(painter, rect, stroke_col);
             })
         })
-        .inner;
+        .inner
+        .on_hover_text(del_tip);
     if del_resp.clicked() {
         action = Some(LeftToolbarAction::DeleteSelectedOrClear);
     }
+    });
 
     action
 }

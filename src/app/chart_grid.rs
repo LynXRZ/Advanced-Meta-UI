@@ -15,7 +15,7 @@ use crate::protocol::{OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
-use super::overlay::{floating_slide_panel, SlideFrom};
+use super::overlay::{floating_slide_panel, HoverBar, SlideFrom};
 use super::pane::ChartPane;
 use super::AdvancedMetaApp;
 
@@ -76,7 +76,7 @@ impl AdvancedMetaApp {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("left_drawing_overlay_anim");
 
-        const OVERLAY_W: f32 = 210.0;
+        const OVERLAY_W: f32 = 44.0;
         let full_rect = ui.available_rect_before_wrap();
         let overlay_rect = egui::Rect::from_min_max(
             full_rect.min,
@@ -85,7 +85,14 @@ impl AdvancedMetaApp {
 
         let pointer_pos = ctx.pointer_latest_pos();
         let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p));
-        let t = ctx.animate_bool_with_time(anim_id, hovering_overlay, 0.15);
+        let can_open = matches!(self.active_hover_bar, None | Some(HoverBar::Left));
+        let target_open = can_open && hovering_overlay;
+        let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
+        if t > 0.001 {
+            self.active_hover_bar = Some(HoverBar::Left);
+        } else if self.active_hover_bar == Some(HoverBar::Left) {
+            self.active_hover_bar = None;
+        }
         if t <= 0.001 {
             return;
         }
@@ -108,6 +115,7 @@ impl AdvancedMetaApp {
             SlideFrom::Left,
             pal,
             |ui| {
+                ui.style_mut().interaction.tooltip_delay = 1.5;
                 let pane = self.active_pane_mut();
                 let prev_tool = pane.chart_state.drawings.active_tool;
                 let prev_magnifier = pane.chart_state.magnifier_enabled;
