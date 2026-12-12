@@ -148,7 +148,16 @@ impl AdvancedMetaApp {
             show_trade_lines: self.show_trade_lines,
             hide_sensitive_info: self.hide_sensitive_info,
         };
-        let pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
+        // `egui::MenuBar` greedily claims its *entire* given `ui`'s available
+        // width for itself (`ui.set_min_size(vec2(ui.available_width(), ..))`
+        // internally) -- fine when it's the sole content of its row, but
+        // fatal now that the timeframe toolbar and window buttons share this
+        // same row after it: without bounding its width here, it would eat
+        // all the remaining space and push everything after it off-screen.
+        const MENU_WIDTH_BUDGET: f32 = 480.0;
+        let pending_menu_cmd = ui
+            .allocate_ui(egui::vec2(MENU_WIDTH_BUDGET, 24.0), |ui| render_mt5_menubar(ui, &menu_state))
+            .inner;
         if let Some(cmd) = pending_menu_cmd {
             self.handle_menu_command(cmd, ctx);
         }
