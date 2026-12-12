@@ -1,33 +1,35 @@
 //! Windows-only: lets the custom-drawn minimize/maximize/close buttons behave
-//! like the real system ones, specifically so hovering the maximize button
-//! shows Windows 11's Snap Layout flyout. `winit`'s `with_decorations(false)`
-//! already keeps `WS_SYSMENU | WS_MAXIMIZEBOX | WS_MINIMIZEBOX` (it only
-//! strips `WS_CAPTION`/`WS_SIZEBOX`) and already shrinks the non-client area
-//! to nothing via its own `WM_NCCALCSIZE` handling, so per Microsoft's own
-//! documented recipe (learn.microsoft.com, "Apply the snap layout menu"),
-//! the only thing needed is answering `WM_NCHITTEST` with `HTMINBUTTON`/
-//! `HTMAXBUTTON`/`HTCLOSE` whenever the cursor is inside the matching
-//! button's screen rect (updated every frame from wherever egui actually
-//! painted it) -- `DefWindowProc` (reached by forwarding everything else to
-//! winit's own WndProc unchanged) handles the actual hover/press/click
-//! behavior for those hit-test values on its own.
+//! like the real system ones. `winit`'s `with_decorations(false)` already
+//! keeps `WS_MAXIMIZEBOX | WS_MINIMIZEBOX` (it only strips
+//! `WS_CAPTION`/`WS_SIZEBOX`) and already shrinks the non-client area to
+//! nothing via its own `WM_NCCALCSIZE` handling. On top of that, this
+//! subclasses the window's WndProc to:
 //!
-//! `DefWindowProc` turned out NOT to auto-wire a click on those hit-test
-//! values into an actual minimize/maximize/close for a window with no real
-//! `WS_CAPTION` (confirmed by testing -- Microsoft's own docs for this
-//! feature don't cover the click path at all), so `WM_NCLBUTTONUP` is
-//! handled explicitly below by posting the matching `WM_SYSCOMMAND`
-//! (`SC_MINIMIZE`/`SC_MAXIMIZE`/`SC_RESTORE`/`SC_CLOSE`) -- `winit`'s own
-//! WndProc already has a `WM_SYSCOMMAND` case that forwards those to
-//! `DefWindowProc`, which performs the real action.
+//! - Answer `WM_NCHITTEST` with `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`
+//!   whenever the cursor is inside the matching button's screen rect
+//!   (updated every frame from wherever egui actually painted it) -- this
+//!   alone is what makes Windows offer the Snap Layout flyout on hover.
+//! - Swallow `WM_NCLBUTTONDOWN` for those same hit-test values (returning 0
+//!   without forwarding it): `DefWindowProc`'s default handling of a
+//!   caption-button press calls `SetCapture`, which hijacks the matching
+//!   mouse-release into a plain client `WM_LBUTTONUP` instead of
+//!   `WM_NCLBUTTONUP` -- so without this, the click-up handler below never
+//!   actually received its message.
+//! - Handle `WM_NCLBUTTONUP` for those hit-test values by posting the
+//!   matching `WM_SYSCOMMAND` (`SC_MINIMIZE`/`SC_MAXIMIZE`/`SC_RESTORE`/
+//!   `SC_CLOSE`) ourselves -- `DefWindowProc` doesn't auto-wire a caption
+//!   button click into the real action for a window with no true
+//!   `WS_CAPTION`. `winit`'s own WndProc already has a `WM_SYSCOMMAND` case
+//!   that forwards those to `DefWindowProc`, which performs it.
+//! - Strip `WS_SYSMENU` from the window style (keeping `WS_MAXIMIZEBOX`,
+//!   which Snap Layouts specifically need) -- otherwise DWM briefly flashes
+//!   its own default hover-highlight box (red for close) over the
+//!   custom-painted buttons the instant a point hit-tests as one of them.
+//!   Safe to do now that clicks no longer rely on `DefWindowProc`'s default
+//!   button behavior at all.
 //!
-//! An earlier version also called `DwmDefWindowProc` first on every message
-//! (mirroring Firefox's Gecko) and stripped `WS_SYSMENU` to stop DWM
-//! drawing its own button glyphs. That broke clicking entirely --
-//! `DwmDefWindowProc` very likely swallowed the posted `WM_SYSCOMMAND`
-//! (and/or the original `WM_NCLBUTTONUP`) before it reached winit's own
-//! handling, and the "ghost glyphs" it was meant to fix turned out to just
-//! be the (correct, expected) Snap Layout flyout itself. Both were removed.
+//! Everything not claimed by the above is forwarded to winit's own WndProc
+//! unchanged.
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -35,9 +37,11 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, IsZoomed, PostMessageW, SetWindowLongPtrW, GWLP_WNDPROC, HTCLOSE,
-        HTMAXBUTTON, HTMINBUTTON, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_NCHITTEST,
-        WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
+        CallWindowProcW, GetWindowLongPtrW, IsZoomed, PostMessageW, SetWindowLongPtrW,
+        SetWindowPos, GWLP_WNDPROC, GWL_STYLE, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, SC_CLOSE,
+        SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+        WM_SYSCOMMAND, WS_SYSMENU,
     };
 
     thread_local! {
@@ -123,11 +127,29 @@ mod imp {
             return;
         }
         unsafe {
-            let prev =
-                SetWindowLongPtrW(hwnd as HWND, GWLP_WNDPROC, subclass_proc as *const () as isize);
+            let hwnd = hwnd as HWND;
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as *const () as isize);
             if prev != 0 {
                 ORIGINAL_WNDPROC.with(|p| p.set(prev));
             }
+            // Stop DWM from flashing its own default hover-highlight box
+            // (red for close) over the custom-painted buttons the instant a
+            // point hit-tests as one of them -- it only does that for a
+            // window that still advertises WS_SYSMENU. WS_MAXIMIZEBOX and
+            // WS_MINIMIZEBOX must stay (Snap Layouts need WS_MAXIMIZEBOX);
+            // clicks no longer depend on WS_SYSMENU since WM_NCLBUTTONDOWN/
+            // WM_NCLBUTTONUP for our 3 buttons are handled explicitly above.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_SYSMENU as isize));
+            SetWindowPos(
+                hwnd,
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 
