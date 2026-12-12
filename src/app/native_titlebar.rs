@@ -50,11 +50,16 @@ mod imp {
         // egui/winit only track hover via client-area WM_MOUSEMOVE, but once a
         // point hit-tests as HTMINBUTTON/HTMAXBUTTON/HTCLOSE, Windows stops
         // sending those for it (and even fires WM_MOUSELEAVE on the
-        // client-to-non-client transition) -- so egui's own pointer position
-        // goes stale/None while hovering these buttons. Track it here instead,
-        // from the WM_NCHITTEST stream that keeps firing regardless, so the
-        // top drawer's hover-to-stay-open check can fall back to this.
-        static HOVERING_BUTTON: Cell<bool> = Cell::new(false);
+        // client-to-non-client transition) -- so egui's own `Response::hovered()`
+        // for these buttons flickers true for one frame (whatever the last
+        // client-side pointer position was) and then stays stuck false even
+        // though the cursor is still sitting right there, which is why the
+        // button's own hover-highlight painted a brief flash-then-vanish box.
+        // Track hover here instead (0 = minimize, 1 = maximize, 2 = close),
+        // from the WM_NCHITTEST stream that keeps firing regardless, so both
+        // the top drawer's hover-to-stay-open check AND the buttons' own
+        // paint code can use this instead of egui's stale pointer state.
+        static HOVERED_INDEX: Cell<Option<u8>> = Cell::new(None);
     }
 
     fn point_in_rect(r: RECT, x: i32, y: i32) -> bool {
@@ -72,20 +77,20 @@ mod imp {
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let rects = BUTTON_RECTS.with(|r| r.get());
             if point_in_rect(rects[0], x, y) {
-                HOVERING_BUTTON.with(|h| h.set(true));
+                HOVERED_INDEX.with(|h| h.set(Some(0)));
                 return HTMINBUTTON as LRESULT;
             }
             if point_in_rect(rects[1], x, y) {
-                HOVERING_BUTTON.with(|h| h.set(true));
+                HOVERED_INDEX.with(|h| h.set(Some(1)));
                 return HTMAXBUTTON as LRESULT;
             }
             if point_in_rect(rects[2], x, y) {
-                HOVERING_BUTTON.with(|h| h.set(true));
+                HOVERED_INDEX.with(|h| h.set(Some(2)));
                 return HTCLOSE as LRESULT;
             }
-            HOVERING_BUTTON.with(|h| h.set(false));
+            HOVERED_INDEX.with(|h| h.set(None));
         } else if msg == WM_NCMOUSELEAVE {
-            HOVERING_BUTTON.with(|h| h.set(false));
+            HOVERED_INDEX.with(|h| h.set(None));
         } else if msg == WM_NCLBUTTONDOWN {
             // DefWindowProc's default WM_NCLBUTTONDOWN handling for a
             // caption button calls SetCapture, which hijacks the matching
@@ -179,12 +184,19 @@ mod imp {
     }
 
     pub(in crate::app) fn is_hovering_any_button() -> bool {
-        HOVERING_BUTTON.with(|h| h.get())
+        HOVERED_INDEX.with(|h| h.get().is_some())
+    }
+
+    /// 0 = minimize, 1 = maximize/restore, 2 = close -- whichever of those
+    /// screen rects (from the previous frame's `update_button_rects` call)
+    /// the cursor currently sits in, per the live `WM_NCHITTEST` stream.
+    pub(in crate::app) fn hovered_button_index() -> Option<u8> {
+        HOVERED_INDEX.with(|h| h.get())
     }
 }
 
 #[cfg(target_os = "windows")]
-pub(super) use imp::{install, is_hovering_any_button, update_button_rects};
+pub(super) use imp::{hovered_button_index, install, is_hovering_any_button, update_button_rects};
 
 #[cfg(not(target_os = "windows"))]
 pub(super) fn install(_hwnd: isize) {}
@@ -200,4 +212,9 @@ pub(super) fn update_button_rects(
 #[cfg(not(target_os = "windows"))]
 pub(super) fn is_hovering_any_button() -> bool {
     false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn hovered_button_index() -> Option<u8> {
+    None
 }
