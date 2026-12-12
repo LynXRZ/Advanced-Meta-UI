@@ -49,17 +49,15 @@ impl AdvancedMetaApp {
         let _ = frame;
     }
 
+    /// The toolbar is never permanently docked -- it takes zero space by
+    /// default so the chart gets the full window height. Hovering near the
+    /// top edge (just below the menu bar) reveals it as a floating,
+    /// non-resizing overlay.
     pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui) {
-        if self.show_toolbar {
-            let mut chosen_layout: Option<ChartLayout> = None;
-            let mut chosen_tf: Option<crate::protocol::Timeframe> = None;
-            egui::Panel::top("topbar").show(ui, |ui| {
-                self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
-            });
-            self.apply_toolbar_choices(chosen_tf, chosen_layout);
-        } else {
-            self.render_top_toolbar_overlay(ui);
+        if !self.show_toolbar {
+            return;
         }
+        self.render_top_toolbar_overlay(ui);
     }
 
     /// The toolbar's actual controls (timeframe buttons, Vol/Orders toggles,
@@ -125,28 +123,21 @@ impl AdvancedMetaApp {
         }
     }
 
-    /// Hover-expanded floating preview of the toolbar, shown only while
-    /// `show_toolbar` is off (today's "fully hidden, 0 height" state) --
-    /// hovering a thin band just below the menu bar (or the overlay itself)
-    /// reveals the exact same toolbar content as a non-resizing overlay
-    /// instead of needing to turn the toolbar back on permanently.
+    /// Hover-expanded floating preview of the toolbar -- the toolbar is never
+    /// docked anymore, so hovering a band just below the menu bar reveals the
+    /// same toolbar content as a non-resizing overlay instead.
     fn render_top_toolbar_overlay(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("top_toolbar_overlay_anim");
 
         let full_rect = ui.available_rect_before_wrap();
         const OVERLAY_H: f32 = 34.0;
-        const TRIGGER_H: f32 = 6.0;
         let overlay_rect =
             egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
-        let trigger_rect =
-            egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + TRIGGER_H));
 
         let pointer_pos = ctx.pointer_latest_pos();
-        let hovering_trigger = pointer_pos.is_some_and(|p| trigger_rect.contains(p));
         let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p));
-        let target_open = hovering_trigger || hovering_overlay;
-        let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
+        let t = ctx.animate_bool_with_time(anim_id, hovering_overlay, 0.15);
         if t <= 0.001 {
             return;
         }
@@ -171,16 +162,27 @@ impl AdvancedMetaApp {
         self.apply_toolbar_choices(chosen_tf, chosen_layout);
     }
 
+    /// The right rail + drawer is never permanently docked unless a tab has
+    /// explicitly been pinned open (`right_drawer != None`) -- by default it
+    /// takes zero space so the chart gets the full window width. Hovering
+    /// near the right edge reveals the rail, and hovering a rail icon
+    /// further reveals its content, both as floating, non-resizing overlays.
     pub(super) fn render_right_rail_and_drawer(
         &mut self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
         all_symbols: &[String],
     ) {
-        let s = self.s();
-        let mut hovered_tab: Option<RightDrawerTab> = None;
+        if self.right_drawer == RightDrawerTab::None {
+            self.render_right_hover_region(ui, pal, all_symbols);
+            return;
+        }
+
+        self.right_overlay_tab = None;
+        self.right_overlay_locked = false;
+
         // 2a. Right Edge Icon Rail (Watchlist + Alarms under Watchlist)
-        let rail_resp = egui::Panel::right("right_rail")
+        egui::Panel::right("right_rail")
             .resizable(false)
             .exact_size(40.0)
             .frame(
@@ -189,89 +191,12 @@ impl AdvancedMetaApp {
                     .inner_margin(egui::Margin::same(5)),
             )
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(4.0);
-                    let wl_active = self.right_drawer == RightDrawerTab::Watchlist;
-                    let wl_resp = draw_right_rail_button(ui, wl_active, false, pal, paint_watchlist_icon)
-                        .on_hover_text(s.shell.rail_watchlist_hover);
-                    if wl_resp.hovered() {
-                        hovered_tab = Some(RightDrawerTab::Watchlist);
-                    }
-                    if wl_resp.clicked() {
-                        self.right_drawer = if wl_active {
-                            RightDrawerTab::None
-                        } else {
-                            RightDrawerTab::Watchlist
-                        };
-                    }
-
-                    ui.add_space(4.0);
-
-                    let al_active = self.right_drawer == RightDrawerTab::Alarms;
-                    let has_armed = self.alerts.iter().any(|a| a.enabled);
-                    let al_resp = draw_right_rail_button(ui, al_active, has_armed, pal, paint_alarm_icon)
-                        .on_hover_text(s.shell.rail_alarms_hover);
-                    if al_resp.hovered() {
-                        hovered_tab = Some(RightDrawerTab::Alarms);
-                    }
-                    if al_resp.clicked() {
-                        self.right_drawer = if al_active {
-                            RightDrawerTab::None
-                        } else {
-                            RightDrawerTab::Alarms
-                        };
-                    }
-
-                    ui.add_space(4.0);
-
-                    let acc_active = self.right_drawer == RightDrawerTab::Accounts;
-                    let has_multi_pipe = self.multi_slots.iter().filter(|s| s.connected).count() > 1;
-                    let acc_resp = draw_right_rail_button(ui, acc_active, has_multi_pipe, pal, paint_accounts_icon)
-                        .on_hover_text(s.shell.rail_accounts_hover);
-                    if acc_resp.hovered() {
-                        hovered_tab = Some(RightDrawerTab::Accounts);
-                    }
-                    if acc_resp.clicked() {
-                        self.right_drawer = if acc_active {
-                            RightDrawerTab::None
-                        } else {
-                            RightDrawerTab::Accounts
-                        };
-                    }
-
-                    ui.add_space(4.0);
-
-                    let guardian_active = self.right_drawer == RightDrawerTab::Guardian;
-                    let has_guardian_breach =
-                        self.guardian_config.enabled && !self.guardian_state.breaches.is_empty();
-                    let guardian_resp =
-                        draw_right_rail_button(ui, guardian_active, has_guardian_breach, pal, paint_guardian_icon)
-                            .on_hover_text(s.shell.rail_guardian_hover);
-                    if guardian_resp.hovered() {
-                        hovered_tab = Some(RightDrawerTab::Guardian);
-                    }
-                    if guardian_resp.clicked() {
-                        self.right_drawer = if guardian_active {
-                            RightDrawerTab::None
-                        } else {
-                            RightDrawerTab::Guardian
-                        };
-                    }
-                });
+                self.render_right_rail_icons(ui, pal);
             });
 
-        if self.right_drawer == RightDrawerTab::None {
-            if let Some(tab) = hovered_tab {
-                if !self.right_overlay_locked {
-                    self.right_overlay_tab = Some(tab);
-                }
-            }
-        }
-        let rail_rect = rail_resp.response.rect;
-        self.render_right_overlay_preview(ui, pal, all_symbols, rail_rect);
-
         // 2b. Expandable Right Drawer (Watchlist or Alarms)
-        if self.right_drawer != RightDrawerTab::None {
+        {
+            let s = self.s();
             let active_tab = self.right_drawer;
             let mut collapse = false;
             let mut alarm_actions = Vec::new();
@@ -369,30 +294,160 @@ impl AdvancedMetaApp {
         }
     }
 
-    /// Hover-triggered floating preview of the right rail's drawer content,
-    /// independent of the classic docked drawer above -- never resizes the
-    /// chart. Hovering the rail (or the preview itself) shows it; a click
-    /// landing inside the preview's content "locks" it open regardless of
-    /// hover; clicking the same rail icon again while locked promotes it to
-    /// the classic docked drawer via the unchanged toggle above, which this
-    /// function then detects next frame and steps aside for.
+    /// Renders the 4 rail icon buttons into whatever `ui` it's given (a
+    /// docked `Panel`'s inner `Ui`, or a floating overlay's inner `Ui`) --
+    /// the icons and their click behavior (pin/unpin the classic drawer) are
+    /// identical either way; only the surrounding chrome differs. Returns
+    /// whichever tab (if any) is hovered this frame, for the hover-reveal
+    /// path below to drive the content preview.
+    fn render_right_rail_icons(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) -> Option<RightDrawerTab> {
+        let s = self.s();
+        let mut hovered_tab: Option<RightDrawerTab> = None;
+        ui.vertical_centered(|ui| {
+            ui.add_space(4.0);
+            let wl_active = self.right_drawer == RightDrawerTab::Watchlist;
+            let wl_resp = draw_right_rail_button(ui, wl_active, false, pal, paint_watchlist_icon)
+                .on_hover_text(s.shell.rail_watchlist_hover);
+            if wl_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Watchlist);
+            }
+            if wl_resp.clicked() {
+                self.right_drawer = if wl_active {
+                    RightDrawerTab::None
+                } else {
+                    RightDrawerTab::Watchlist
+                };
+            }
+
+            ui.add_space(4.0);
+
+            let al_active = self.right_drawer == RightDrawerTab::Alarms;
+            let has_armed = self.alerts.iter().any(|a| a.enabled);
+            let al_resp = draw_right_rail_button(ui, al_active, has_armed, pal, paint_alarm_icon)
+                .on_hover_text(s.shell.rail_alarms_hover);
+            if al_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Alarms);
+            }
+            if al_resp.clicked() {
+                self.right_drawer = if al_active {
+                    RightDrawerTab::None
+                } else {
+                    RightDrawerTab::Alarms
+                };
+            }
+
+            ui.add_space(4.0);
+
+            let acc_active = self.right_drawer == RightDrawerTab::Accounts;
+            let has_multi_pipe = self.multi_slots.iter().filter(|s| s.connected).count() > 1;
+            let acc_resp = draw_right_rail_button(ui, acc_active, has_multi_pipe, pal, paint_accounts_icon)
+                .on_hover_text(s.shell.rail_accounts_hover);
+            if acc_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Accounts);
+            }
+            if acc_resp.clicked() {
+                self.right_drawer = if acc_active {
+                    RightDrawerTab::None
+                } else {
+                    RightDrawerTab::Accounts
+                };
+            }
+
+            ui.add_space(4.0);
+
+            let guardian_active = self.right_drawer == RightDrawerTab::Guardian;
+            let has_guardian_breach = self.guardian_config.enabled && !self.guardian_state.breaches.is_empty();
+            let guardian_resp =
+                draw_right_rail_button(ui, guardian_active, has_guardian_breach, pal, paint_guardian_icon)
+                    .on_hover_text(s.shell.rail_guardian_hover);
+            if guardian_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Guardian);
+            }
+            if guardian_resp.clicked() {
+                self.right_drawer = if guardian_active {
+                    RightDrawerTab::None
+                } else {
+                    RightDrawerTab::Guardian
+                };
+            }
+        });
+        hovered_tab
+    }
+
+    /// Nothing is pinned open (`right_drawer == None`): the rail itself takes
+    /// zero space by default. Hovering near the right edge of the window
+    /// reveals the rail icons as a floating overlay; hovering a specific icon
+    /// within that further reveals its content next to it. Both slide in/out
+    /// together, anchored to the same fixed geometry regardless of whether
+    /// they're currently visible, so hovering either region is a pure
+    /// geometry check that doesn't depend on render order.
+    fn render_right_hover_region(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, all_symbols: &[String]) {
+        let ctx = ui.ctx().clone();
+        let full_rect = ui.available_rect_before_wrap();
+        const RAIL_W: f32 = 40.0;
+        let rail_rect =
+            egui::Rect::from_min_max(egui::pos2(full_rect.max.x - RAIL_W, full_rect.min.y), full_rect.max);
+
+        let pointer_pos = ctx.pointer_latest_pos();
+        let hovering_rail = pointer_pos.is_some_and(|p| rail_rect.contains(p));
+
+        let rail_anim_id = egui::Id::unique("right_rail_overlay_anim");
+        let target_open_rail = hovering_rail || self.right_overlay_locked || self.right_overlay_tab.is_some();
+        let t_rail = ctx.animate_bool_with_time(rail_anim_id, target_open_rail, 0.15);
+
+        let mut hovered_tab = None;
+        if t_rail > 0.001 {
+            if t_rail < 1.0 {
+                ctx.request_repaint();
+            }
+            floating_slide_panel(
+                ui,
+                egui::Id::unique("right_rail_overlay_panel"),
+                rail_rect,
+                t_rail,
+                SlideFrom::Right,
+                pal,
+                |ui| {
+                    hovered_tab = self.render_right_rail_icons(ui, pal);
+                },
+            );
+        }
+
+        if let Some(tab) = hovered_tab {
+            if !self.right_overlay_locked {
+                self.right_overlay_tab = Some(tab);
+            }
+        }
+
+        // A rail click above may have just pinned a tab open (`right_drawer`
+        // is no longer `None`) -- step aside; the next frame takes the
+        // permanently-docked path in `render_right_rail_and_drawer`.
+        if self.right_drawer != RightDrawerTab::None {
+            self.right_overlay_tab = None;
+            self.right_overlay_locked = false;
+            return;
+        }
+
+        self.render_right_overlay_preview(ui, pal, all_symbols, rail_rect, hovering_rail);
+    }
+
+    /// Hover-triggered floating preview of the right rail's drawer content --
+    /// never resizes the chart. Hovering the rail (or the preview itself)
+    /// shows it; a click landing inside the preview's content "locks" it open
+    /// regardless of hover; clicking the same rail icon again while locked
+    /// promotes it to the classic docked drawer via the unchanged toggle in
+    /// `render_right_rail_icons`, which `render_right_hover_region` then
+    /// detects next frame and steps aside for.
     fn render_right_overlay_preview(
         &mut self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
         all_symbols: &[String],
         rail_rect: egui::Rect,
+        hovering_rail: bool,
     ) {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("right_overlay_anim");
-
-        if self.right_drawer != RightDrawerTab::None {
-            // The classic docked drawer owns the UI now -- drop any overlay state.
-            self.right_overlay_tab = None;
-            self.right_overlay_locked = false;
-            ctx.animate_bool_with_time(anim_id, false, 0.15);
-            return;
-        }
 
         const OVERLAY_W: f32 = 260.0;
         let overlay_rect = egui::Rect::from_min_max(
@@ -402,7 +457,6 @@ impl AdvancedMetaApp {
 
         let pointer_pos = ctx.pointer_latest_pos();
         let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p));
-        let hovering_rail = pointer_pos.is_some_and(|p| rail_rect.contains(p));
 
         let target_open =
             self.right_overlay_locked || hovering_overlay || (hovering_rail && self.right_overlay_tab.is_some());
