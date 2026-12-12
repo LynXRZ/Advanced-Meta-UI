@@ -93,15 +93,13 @@ impl AdvancedMetaApp {
         self.handle_titlebar_edge_resize(ctx);
     }
 
-    /// The full custom titlebar/menu row -- app icon, File/View/Insert/...
-    /// menu, drag-to-move region, and minimize/maximize/close buttons --
-    /// rendered inside the hover-reveal top drawer
-    /// (`shell.rs::render_top_toolbar_overlay`) rather than a
-    /// permanently-docked strip, so none of it takes up space until that
-    /// drawer is open.
+    /// The app icon + File/View/Insert/.../Help menu -- meant to be called
+    /// first inside the single combined row rendered by the hover-reveal top
+    /// drawer (`shell.rs::render_top_toolbar_overlay`), with the timeframe
+    /// toolbar continuing immediately to the right of "Help" and
+    /// `render_window_controls` flush against the row's right edge.
     pub(super) fn render_menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
         let icon_tex = self.titlebar_icon_texture(ctx);
-        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
         let primary_terminal_exe = self.active_terminal_exe();
         let panes_summary: Vec<(String, Timeframe)> = self
@@ -114,106 +112,103 @@ impl AdvancedMetaApp {
         let active_tf = self.active_timeframe();
         let active_auto_scroll = self.active_pane().chart_state.auto_scroll;
         let active_chart_shift = self.active_pane().chart_state.chart_shift;
-        let mut pending_menu_cmd: Option<MenuCommand> = None;
 
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(18.0, 18.0)));
-            ui.add_space(4.0);
+        ui.add_space(4.0);
+        ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(18.0, 18.0)));
+        ui.add_space(4.0);
 
-            let menu_state = MenuBarState {
-                active_symbol: &active_sym,
-                timeframe: active_tf,
-                watchlist: &self.watchlist,
-                all_symbols,
-                terminals: &self.terminals,
-                selected_terminal: &self.selected_terminal,
-                primary_terminal: &primary_terminal_exe,
-                multi_slots: &self.multi_slots,
-                show_toolbar: self.show_toolbar,
-                show_drawing_toolbar: self.show_drawing_toolbar,
-                show_status_bar: self.show_status_bar,
-                show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
-                show_accounts: self.right_drawer == RightDrawerTab::Accounts,
-                show_toolbox: self.show_toolbox,
-                theme: self.theme,
-                language: self.language,
-                fullscreen: self.fullscreen,
-                chart_layout: self.chart_layout,
-                panes_summary: &panes_summary,
-                active_pane: active_pane_idx,
-                chart_style: self.chart_style,
-                show_grid: self.show_grid,
-                auto_scroll: active_auto_scroll,
-                chart_shift: active_chart_shift,
-                show_volume: self.show_volume,
-                show_ema20: self.show_ema20,
-                show_ema50: self.show_ema50,
-                show_trade_lines: self.show_trade_lines,
-                hide_sensitive_info: self.hide_sensitive_info,
-            };
-            pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
-
-            // Window buttons (right-aligned) + drag-to-move region filling
-            // whatever empty space is left between the menu and the buttons.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(4.0);
-                let m = &self.s().menu;
-                let pal = crate::theme::ThemePalette::for_theme(self.theme);
-                let panel_bg = ui.visuals().panel_fill;
-                let hover_fg = ui.visuals().text_color();
-
-                if titlebar_button(
-                    ui,
-                    pal.err_fg,
-                    egui::Color32::WHITE,
-                    m.titlebar_close,
-                    |p, r, c, _| draw_close_icon(p, r, c),
-                )
-                .clicked()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
-                let clicked_max = if is_maximized {
-                    titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_restore, |p, r, c, hovered| {
-                        draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
-                    })
-                    .clicked()
-                } else {
-                    titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_maximize, |p, r, c, _| {
-                        draw_maximize_icon(p, r, c);
-                    })
-                    .clicked()
-                };
-                if clicked_max {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                }
-
-                if titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_minimize, |p, r, c, _| {
-                    draw_minimize_icon(p, r, c);
-                })
-                .clicked()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-
-                let drag_rect = ui.available_rect_before_wrap();
-                let drag_resp = ui.interact(
-                    drag_rect,
-                    ui.scope_id().with("titlebar_drag_region"),
-                    egui::Sense::click_and_drag(),
-                );
-                if drag_resp.double_clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                } else if drag_resp.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-            });
-        });
-
+        let menu_state = MenuBarState {
+            active_symbol: &active_sym,
+            timeframe: active_tf,
+            watchlist: &self.watchlist,
+            all_symbols,
+            terminals: &self.terminals,
+            selected_terminal: &self.selected_terminal,
+            primary_terminal: &primary_terminal_exe,
+            multi_slots: &self.multi_slots,
+            show_toolbar: self.show_toolbar,
+            show_drawing_toolbar: self.show_drawing_toolbar,
+            show_status_bar: self.show_status_bar,
+            show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
+            show_accounts: self.right_drawer == RightDrawerTab::Accounts,
+            show_toolbox: self.show_toolbox,
+            theme: self.theme,
+            language: self.language,
+            fullscreen: self.fullscreen,
+            chart_layout: self.chart_layout,
+            panes_summary: &panes_summary,
+            active_pane: active_pane_idx,
+            chart_style: self.chart_style,
+            show_grid: self.show_grid,
+            auto_scroll: active_auto_scroll,
+            chart_shift: active_chart_shift,
+            show_volume: self.show_volume,
+            show_ema20: self.show_ema20,
+            show_ema50: self.show_ema50,
+            show_trade_lines: self.show_trade_lines,
+            hide_sensitive_info: self.hide_sensitive_info,
+        };
+        let pending_menu_cmd = render_mt5_menubar(ui, &menu_state);
         if let Some(cmd) = pending_menu_cmd {
             self.handle_menu_command(cmd, ctx);
+        }
+    }
+
+    /// Minimize/maximize/close buttons + the drag-to-move region filling
+    /// whatever space is left before them -- meant to be called last inside
+    /// the same combined row as `render_menu_items`/the toolbar body, via
+    /// `ui.with_layout(Layout::right_to_left(...), ...)` so it's flush
+    /// against the row's right edge regardless of how much the menu +
+    /// toolbar take up.
+    pub(super) fn render_window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.add_space(4.0);
+        let m = &self.s().menu;
+        let pal = crate::theme::ThemePalette::for_theme(self.theme);
+        let panel_bg = ui.visuals().panel_fill;
+        let hover_fg = ui.visuals().text_color();
+
+        if titlebar_button(ui, pal.err_fg, egui::Color32::WHITE, m.titlebar_close, |p, r, c, _| {
+            draw_close_icon(p, r, c)
+        })
+        .clicked()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        let clicked_max = if is_maximized {
+            titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_restore, |p, r, c, hovered| {
+                draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
+            })
+            .clicked()
+        } else {
+            titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_maximize, |p, r, c, _| {
+                draw_maximize_icon(p, r, c);
+            })
+            .clicked()
+        };
+        if clicked_max {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        }
+
+        if titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_minimize, |p, r, c, _| {
+            draw_minimize_icon(p, r, c);
+        })
+        .clicked()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        let drag_rect = ui.available_rect_before_wrap();
+        let drag_resp = ui.interact(
+            drag_rect,
+            ui.scope_id().with("titlebar_drag_region"),
+            egui::Sense::click_and_drag(),
+        );
+        if drag_resp.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        } else if drag_resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
     }
 
