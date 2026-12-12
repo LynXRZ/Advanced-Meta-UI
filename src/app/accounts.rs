@@ -6,9 +6,10 @@ use crate::i18n::{
     bridge_mode_switched_msg, copy_trader_bridge_line, copy_trader_copier_line,
     copy_trader_counts_line, copy_trader_master_line, launch_metaeditor_failed_msg,
     metaeditor_launched_msg, metaeditor_not_found_msg, open_data_folder_failed_msg,
-    open_data_folder_opened_msg, account_pos_pending_trade, switching_terminal_msg,
-    terminal_detail_masked, terminal_detail_with_equity, terminal_label_masked,
-    terminal_label_with_login,
+    open_data_folder_opened_msg, open_data_folder_opened_msg_masked, account_pos_pending_trade,
+    switching_terminal_msg,
+    terminal_detail_masked, terminal_detail_with_equity, terminal_display_label,
+    terminal_label_masked, terminal_label_with_login,
 };
 use crate::multi_account::{BroadcastLotMode, MultiCommand};
 use crate::protocol::{ActiveBridge, BridgeMode, DriverCommand};
@@ -81,52 +82,62 @@ impl AdvancedMetaApp {
             .unwrap_or_default()
     }
 
-    pub(super) fn terminal_short_label(&self, exe_path: &str, fallback_label: &str) -> String {
+    /// `idx` is this terminal's stable 0-based position among the currently
+    /// known terminals (see `collect_terminal_entries`), used to pick a
+    /// `Terminal {n}` placeholder while hiding sensitive info -- the real
+    /// label is derived from the MT5 install folder name, which can itself
+    /// reveal the broker, so masking just the login/equity around it isn't
+    /// enough.
+    pub(super) fn terminal_short_label(&self, exe_path: &str, fallback_label: &str, idx: usize) -> String {
         let lang = self.language;
+        let hidden = self.hide_sensitive_info;
         if let Some(slot) = self
             .multi_slots
             .iter()
             .find(|s| s.exe_path.eq_ignore_ascii_case(exe_path))
         {
+            let label = terminal_display_label(lang, &slot.label, idx, hidden);
             if let Some(acct) = &slot.account {
-                if self.hide_sensitive_info {
-                    return terminal_label_masked(lang, &slot.label);
+                if hidden {
+                    return terminal_label_masked(lang, &label);
                 }
-                return terminal_label_with_login(lang, &slot.label, acct.login);
+                return terminal_label_with_login(lang, &label, acct.login);
             }
-            return slot.label.clone();
+            return label;
         }
-        fallback_label.to_string()
+        terminal_display_label(lang, fallback_label, idx, hidden)
     }
 
-    pub(super) fn terminal_detail_label(&self, exe_path: &str, fallback_label: &str) -> String {
+    pub(super) fn terminal_detail_label(&self, exe_path: &str, fallback_label: &str, idx: usize) -> String {
         let lang = self.language;
+        let hidden = self.hide_sensitive_info;
         if let Some(slot) = self
             .multi_slots
             .iter()
             .find(|s| s.exe_path.eq_ignore_ascii_case(exe_path))
         {
+            let label = terminal_display_label(lang, &slot.label, idx, hidden);
             if let Some(acct) = &slot.account {
-                if self.hide_sensitive_info {
-                    return terminal_detail_masked(lang, &slot.label);
+                if hidden {
+                    return terminal_detail_masked(lang, &label);
                 }
-                return terminal_detail_with_equity(lang, &slot.label, acct.login, acct.equity, &acct.currency);
+                return terminal_detail_with_equity(lang, &label, acct.login, acct.equity, &acct.currency);
             }
             if slot.connected {
-                return format!("{} ({})", slot.label, slot.active_bridge.label());
+                return format!("{} ({})", label, slot.active_bridge.label());
             }
-            return account_row_offline(lang, &slot.label);
+            return account_row_offline(lang, &label);
         }
-        fallback_label.to_string()
+        terminal_display_label(lang, fallback_label, idx, hidden)
     }
 
     pub(super) fn collect_terminal_entries(&self, detailed: bool) -> Vec<(String, String)> {
         let mut entries: Vec<(String, String)> = Vec::new();
-        for t in &self.terminals {
+        for (idx, t) in self.terminals.iter().enumerate() {
             let lbl = if detailed {
-                self.terminal_detail_label(&t.exe_path, &t.label)
+                self.terminal_detail_label(&t.exe_path, &t.label, idx)
             } else {
-                self.terminal_short_label(&t.exe_path, &t.label)
+                self.terminal_short_label(&t.exe_path, &t.label, idx)
             };
             entries.push((t.exe_path.clone(), lbl));
         }
@@ -135,10 +146,11 @@ impl AdvancedMetaApp {
                 .iter()
                 .any(|(exe, _)| exe.eq_ignore_ascii_case(&slot.exe_path))
             {
+                let idx = entries.len();
                 let lbl = if detailed {
-                    self.terminal_detail_label(&slot.exe_path, &slot.label)
+                    self.terminal_detail_label(&slot.exe_path, &slot.label, idx)
                 } else {
-                    self.terminal_short_label(&slot.exe_path, &slot.label)
+                    self.terminal_short_label(&slot.exe_path, &slot.label, idx)
                 };
                 entries.push((slot.exe_path.clone(), lbl));
             }
@@ -277,6 +289,8 @@ impl AdvancedMetaApp {
         let tag = self.s().tags.system;
         if let Err(err) = std::process::Command::new("explorer").arg(&target).spawn() {
             self.push_log(tag, open_data_folder_failed_msg(lang, &err.to_string()), false, true);
+        } else if self.hide_sensitive_info {
+            self.push_log(tag, open_data_folder_opened_msg_masked(lang).to_string(), true, false);
         } else {
             self.push_log(tag, open_data_folder_opened_msg(lang, &target.display().to_string()), true, false);
         }
@@ -440,16 +454,17 @@ impl AdvancedMetaApp {
             .id_salt("right_accounts_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for slot in &self.multi_slots {
+                for (idx, slot) in self.multi_slots.iter().enumerate() {
                     let is_primary =
                         !primary_exe.is_empty() && primary_exe.eq_ignore_ascii_case(&slot.exe_path);
+                    let display_label = terminal_display_label(lang, &slot.label, idx, self.hide_sensitive_info);
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             let entry = self
                                 .multi_enabled
                                 .entry(slot.exe_path.clone())
                                 .or_insert(true);
-                            ui.checkbox(entry, RichText::new(&slot.label).strong());
+                            ui.checkbox(entry, RichText::new(&display_label).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let (col, txt) = if slot.connected {
                                     let c = if slot.active_bridge == ActiveBridge::PythonFallback {

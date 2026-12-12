@@ -1069,6 +1069,29 @@ pub fn active_terminal_label(lang: Language, label: &str) -> String {
     }
 }
 
+/// Generic placeholder for a terminal's own label when hiding sensitive
+/// info -- the real label is derived from the MT5 install folder name
+/// (`origin.txt`), which can itself reveal the broker, so masking just the
+/// login/equity numbers around it wasn't enough. `idx` is a stable 0-based
+/// position among the currently known terminals, shown 1-based.
+pub fn generic_terminal_label(lang: Language, idx: usize) -> String {
+    match lang {
+        Language::English => format!("Terminal {}", idx + 1),
+        Language::Turkish => format!("Terminal {}", idx + 1),
+    }
+}
+
+/// Picks the label to actually display for a terminal: the real one, or a
+/// [`generic_terminal_label`] placeholder while `hidden` (hide sensitive
+/// info) is on.
+pub fn terminal_display_label(lang: Language, label: &str, idx: usize, hidden: bool) -> String {
+    if hidden {
+        generic_terminal_label(lang, idx)
+    } else {
+        label.to_string()
+    }
+}
+
 /// Masked short terminal label, e.g. "Acme (#••••)".
 pub fn terminal_label_masked(lang: Language, label: &str) -> String {
     match lang {
@@ -1136,6 +1159,15 @@ pub fn open_data_folder_opened_msg(lang: Language, path: &str) -> String {
     match lang {
         Language::English => format!("Opened data folder: {path}"),
         Language::Turkish => format!("Veri klasörü açıldı: {path}"),
+    }
+}
+
+/// Masked variant of [`open_data_folder_opened_msg`] for hide-sensitive-info
+/// mode -- the folder path can itself reveal the broker/install location.
+pub fn open_data_folder_opened_msg_masked(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Opened data folder",
+        Language::Turkish => "Veri klasörü açıldı",
     }
 }
 
@@ -2596,3 +2628,19 @@ pub const TURKISH: Strings = Strings {
     setup_menu: SETUP_MENU_TR,
     tags: TAGS_TR,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_display_label_masks_the_real_folder_derived_label() {
+        let real = "RoboForex MT5 Terminal";
+        assert_eq!(terminal_display_label(Language::English, real, 0, false), real);
+        let masked = terminal_display_label(Language::English, real, 0, true);
+        assert_ne!(masked, real);
+        assert!(!masked.contains("RoboForex"));
+        assert_eq!(masked, "Terminal 1");
+        assert_eq!(terminal_display_label(Language::English, real, 2, true), "Terminal 3");
+    }
+}
