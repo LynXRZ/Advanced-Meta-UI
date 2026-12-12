@@ -8,7 +8,7 @@ use crate::protocol::Timeframe;
 use super::AdvancedMetaApp;
 
 const TITLEBAR_RESIZE_BORDER_PX: f32 = 6.0;
-const TITLEBAR_BTN_SIZE: egui::Vec2 = egui::vec2(34.0, 24.0);
+const TITLEBAR_BTN_SIZE: egui::Vec2 = egui::vec2(28.0, 20.0);
 
 fn titlebar_icon_box(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0))
@@ -113,9 +113,9 @@ impl AdvancedMetaApp {
         let active_auto_scroll = self.active_pane().chart_state.auto_scroll;
         let active_chart_shift = self.active_pane().chart_state.chart_shift;
 
-        ui.add_space(4.0);
-        ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(18.0, 18.0)));
-        ui.add_space(4.0);
+        ui.add_space(3.0);
+        ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(15.0, 15.0)));
+        ui.add_space(3.0);
 
         let menu_state = MenuBarState {
             active_symbol: &active_sym,
@@ -156,7 +156,7 @@ impl AdvancedMetaApp {
         // all the remaining space and push everything after it off-screen.
         const MENU_WIDTH_BUDGET: f32 = 480.0;
         let pending_menu_cmd = ui
-            .allocate_ui(egui::vec2(MENU_WIDTH_BUDGET, 24.0), |ui| render_mt5_menubar(ui, &menu_state))
+            .allocate_ui(egui::vec2(MENU_WIDTH_BUDGET, 20.0), |ui| render_mt5_menubar(ui, &menu_state))
             .inner;
         if let Some(cmd) = pending_menu_cmd {
             self.handle_menu_command(cmd, ctx);
