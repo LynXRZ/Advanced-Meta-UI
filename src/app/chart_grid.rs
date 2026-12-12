@@ -69,10 +69,71 @@ impl AdvancedMetaApp {
     /// The left drawing-toolbar is never permanently docked -- it takes zero
     /// space by default so the chart gets the full window width. Hovering
     /// near the left edge reveals it as a floating, non-resizing overlay.
+    /// By default the drawing toolbar is permanently docked, taking real
+    /// layout space and resizing the chart grid to fit around it. Only
+    /// while Wide Mode is hiding the left bar does it switch to taking zero
+    /// permanent space, revealed instead as a floating overlay on hover.
     pub(super) fn render_drawing_toolbar_panel(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        if !self.show_drawing_toolbar || (self.wide_mode && self.wide_mode_hide_left) {
+        if !self.show_drawing_toolbar {
             return;
         }
+        if self.wide_mode && self.wide_mode_hide_left {
+            self.render_drawing_toolbar_overlay(ui, pal);
+        } else {
+            self.render_drawing_toolbar_docked(ui, pal);
+        }
+    }
+
+    /// Docked counterpart of `render_drawing_toolbar_overlay` below -- same
+    /// content (`render_left_drawing_toolbar_expanded`), just inside a real
+    /// `Panel::left` that takes permanent space instead of a floating
+    /// non-resizing overlay.
+    fn render_drawing_toolbar_docked(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+        let active_sym = self.active_symbol().to_string();
+        let theme = self.theme;
+        let lang = self.language;
+        let mut next_tool = None;
+        let mut magnifier_turned_on = false;
+        egui::Panel::left("left_drawing_toolbar")
+            .resizable(false)
+            .exact_size(44.0)
+            .frame(
+                egui::Frame::side_top_panel(ui.style())
+                    .fill(pal.rail_fill)
+                    .inner_margin(egui::Margin::same(5)),
+            )
+            .show(ui, |ui| {
+                let pane = self.active_pane_mut();
+                let prev_tool = pane.chart_state.drawings.active_tool;
+                let prev_magnifier = pane.chart_state.magnifier_enabled;
+                if let Some(LeftToolbarAction::DeleteSelectedOrClear) = render_left_drawing_toolbar_expanded(
+                    ui,
+                    &mut pane.chart_state.drawings,
+                    &active_sym,
+                    theme,
+                    &mut pane.chart_state.magnifier_enabled,
+                    lang,
+                ) {
+                    pane.chart_state.drawings.delete_selected_or_clear(&active_sym);
+                }
+                if pane.chart_state.drawings.active_tool != prev_tool {
+                    next_tool = Some(pane.chart_state.drawings.active_tool);
+                }
+                if pane.chart_state.magnifier_enabled && !prev_magnifier {
+                    magnifier_turned_on = true;
+                }
+            });
+        if let Some(tool) = next_tool {
+            for pane in &mut self.panes {
+                pane.chart_state.drawings.select_tool(tool);
+            }
+        }
+        if magnifier_turned_on {
+            self.request_magnifier_bars(self.active_pane);
+        }
+    }
+
+    fn render_drawing_toolbar_overlay(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("left_drawing_overlay_anim");
 

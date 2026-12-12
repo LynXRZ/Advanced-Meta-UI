@@ -49,15 +49,42 @@ impl AdvancedMetaApp {
         let _ = frame;
     }
 
-    /// The toolbar is never permanently docked -- it takes zero space by
-    /// default so the chart gets the full window height. Hovering near the
-    /// top edge (just below the menu bar) reveals it as a floating,
-    /// non-resizing overlay.
+    /// By default the toolbar is permanently docked, taking real layout
+    /// space and resizing the chart grid to fit around it -- same as any
+    /// other panel. Only while Wide Mode is hiding the top bar does it
+    /// switch to taking zero permanent space, revealed instead as a
+    /// floating overlay on hover near the top edge.
     pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
-        if !self.show_toolbar || (self.wide_mode && self.wide_mode_hide_top) {
+        if !self.show_toolbar {
             return;
         }
-        self.render_top_toolbar_overlay(ui, all_symbols);
+        if self.wide_mode && self.wide_mode_hide_top {
+            self.render_top_toolbar_overlay(ui, all_symbols);
+        } else {
+            self.render_top_toolbar_docked(ui, all_symbols);
+        }
+    }
+
+    /// Docked counterpart of `render_top_toolbar_overlay` below -- identical
+    /// row of content (menu, toolbar, window buttons), just inside a real
+    /// `Panel::top` that takes permanent space instead of a floating
+    /// non-resizing overlay.
+    fn render_top_toolbar_docked(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
+        let ctx = ui.ctx().clone();
+        let mut chosen_tf = None;
+        let mut chosen_layout = None;
+        egui::Panel::top("topbar").show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+            ui.horizontal(|ui| {
+                self.render_menu_items(ui, &ctx, all_symbols);
+                ui.separator();
+                self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.render_window_controls(ui, &ctx);
+                });
+            });
+        });
+        self.apply_toolbar_choices(chosen_tf, chosen_layout);
     }
 
     /// The toolbar's actual controls (timeframe buttons, Vol/Orders toggles,
@@ -123,9 +150,10 @@ impl AdvancedMetaApp {
         }
     }
 
-    /// Hover-expanded floating preview of the toolbar -- the toolbar is never
-    /// docked anymore, so hovering a band just below the menu bar reveals the
-    /// same toolbar content as a non-resizing overlay instead. Also includes
+    /// Hover-expanded floating preview of the toolbar, used in place of the
+    /// docked panel above while Wide Mode is hiding the top bar: hovering a
+    /// band just below the menu bar reveals the same toolbar content as a
+    /// non-resizing overlay instead of it taking permanent space. Also includes
     /// the File/View/Insert/... menu (`render_menu_items`), which otherwise
     /// has no home now that it no longer lives in the always-visible
     /// titlebar strip (`render_menu_bar` in `menu_commands.rs`).
@@ -224,34 +252,36 @@ impl AdvancedMetaApp {
         self.apply_toolbar_choices(chosen_tf, chosen_layout);
     }
 
-    /// The right rail + drawer is never permanently docked unless a tab has
-    /// explicitly been pinned open (`right_drawer != None`) -- by default it
-    /// takes zero space so the chart gets the full window width. Hovering
-    /// near the right edge reveals the rail, and hovering a rail icon
-    /// further reveals its content, both as floating, non-resizing overlays.
+    /// By default the right rail is permanently docked (icon rail always
+    /// visible, drawer panel shown once a tab is pinned), same as any other
+    /// panel. Only while Wide Mode is hiding the right bar does it take zero
+    /// permanent space instead, revealed as a floating overlay on hover near
+    /// the right edge -- pinning a tab open from that overlay still promotes
+    /// it to this same permanently-docked path.
     pub(super) fn render_right_rail_and_drawer(
         &mut self,
         ui: &mut egui::Ui,
         pal: &ThemePalette,
         all_symbols: &[String],
     ) {
-        if self.wide_mode && self.wide_mode_hide_right {
-            self.right_drawer = RightDrawerTab::None;
-            self.right_overlay_tab = None;
-            self.right_overlay_locked = false;
-            if self.active_hover_bar == Some(HoverBar::Right) {
-                self.active_hover_bar = None;
-            }
-            return;
-        }
-
-        if self.right_drawer == RightDrawerTab::None {
+        let hide_right = self.wide_mode && self.wide_mode_hide_right;
+        if hide_right && self.right_drawer == RightDrawerTab::None {
+            // Auto-hide: the rail only appears via hover; pinning a tab open
+            // (a click inside the preview) promotes it to the permanently
+            // docked path below, same as always.
             self.render_right_hover_region(ui, pal, all_symbols);
             return;
         }
 
+        // Docked rail: either a tab is pinned open (possibly promoted from
+        // the hover overlay above), or Wide Mode isn't hiding the right bar
+        // at all, in which case the rail stays permanently visible -- and
+        // the chart grid resized to fit around it -- with or without a pin.
         self.right_overlay_tab = None;
         self.right_overlay_locked = false;
+        if self.active_hover_bar == Some(HoverBar::Right) {
+            self.active_hover_bar = None;
+        }
 
         // 2a. Right Edge Icon Rail (Watchlist + Alarms under Watchlist)
         egui::Panel::right("right_rail")
@@ -266,8 +296,9 @@ impl AdvancedMetaApp {
                 self.render_right_rail_icons(ui, pal, true);
             });
 
-        // 2b. Expandable Right Drawer (Watchlist or Alarms)
-        {
+        // 2b. Expandable Right Drawer (Watchlist or Alarms) -- only once a
+        // tab is actually pinned open; otherwise just the bare rail above.
+        if self.right_drawer != RightDrawerTab::None {
             let s = self.s();
             let active_tab = self.right_drawer;
             let mut collapse = false;
