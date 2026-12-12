@@ -3,7 +3,9 @@ use crate::i18n::{
     connected_account_msg, multi_log_tag, order_executed_subject, order_rejected_subject,
     order_result_msg,
 };
-use crate::indicators::{infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars};
+use crate::indicators::{
+    find_suspicious_gap, infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars,
+};
 use crate::multi_account::MultiEvent;
 use crate::protocol::{DriverEvent, TickItem};
 use crate::sound;
@@ -138,6 +140,8 @@ impl AdvancedMetaApp {
                     bars,
                     ..
                 } => {
+                    const MAX_GAP_RETRIES: u32 = 2;
+                    const GAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
                     for pane in &mut self.panes {
                         if pane.symbol == symbol && pane.timeframe.as_str() == timeframe {
                             pane.digits = infer_digits(&symbol, Some(digits));
@@ -153,6 +157,23 @@ impl AdvancedMetaApp {
                             pane.loading_history = false;
                             pane.pending_bars_req = None;
                             pane.bars_error = None;
+
+                            // This specific chunk just came back with an internal
+                            // hole -- most likely MT5 hadn't finished syncing this
+                            // symbol/timeframe's history yet. Re-request the same
+                            // start_pos once the deadline passes, so the gap
+                            // self-heals without needing the user to switch
+                            // timeframe/symbol to force a refetch. Bounded so a
+                            // real, lasting closure doesn't retry forever.
+                            if find_suspicious_gap(&bars, pane.timeframe) {
+                                if pane.gap_retry_count < MAX_GAP_RETRIES && pane.gap_retry.is_none() {
+                                    pane.gap_retry =
+                                        Some((std::time::Instant::now() + GAP_RETRY_DELAY, start_pos));
+                                    pane.gap_retry_count += 1;
+                                }
+                            } else {
+                                pane.gap_retry_count = 0;
+                            }
                         }
                         // Magnifier fetch for this pane's lower timeframe (a separate
                         // GetBars request/response, matched the same way as the main
