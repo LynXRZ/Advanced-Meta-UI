@@ -18,15 +18,23 @@ fn titlebar_icon_box(rect: egui::Rect) -> egui::Rect {
 /// solid hover highlight behind a small 1px vector icon. Replaces the previous emoji
 /// glyphs ("✕"/"🗕"/"🗖"/"🗗"), which rendered as blocky fallback boxes rather than
 /// real icons since this app's bundled fonts have no pretty glyph for them.
+///
+/// `force_hover` overrides `response.hovered()` for the paint decision only.
+/// It exists because this button's hit area is reported to Windows as a
+/// non-client button (see `native_titlebar.rs`), which makes egui's own
+/// pointer tracking go stale the moment the cursor enters it -- without
+/// this, the highlight flashed on for the one frame before that happened
+/// and then vanished even though the cursor was still sitting right there.
 fn titlebar_button(
     ui: &mut egui::Ui,
     hover_bg: egui::Color32,
     hover_fg: egui::Color32,
     hover_text: &str,
+    force_hover: bool,
     draw_icon: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32, bool),
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(TITLEBAR_BTN_SIZE, egui::Sense::click());
-    let hovered = response.hovered();
+    let hovered = response.hovered() || force_hover;
     let fg = if hovered { hover_fg } else { ui.visuals().text_color() };
     if hovered {
         ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, hover_bg);
@@ -177,23 +185,47 @@ impl AdvancedMetaApp {
         let panel_bg = ui.visuals().panel_fill;
         let hover_fg = ui.visuals().text_color();
 
-        let close_resp = titlebar_button(ui, pal.err_fg, egui::Color32::WHITE, m.titlebar_close, |p, r, c, _| {
-            draw_close_icon(p, r, c)
-        });
+        // Queried before painting (one frame behind the rects it's based on,
+        // which never move frame-to-frame -- see titlebar_button's doc).
+        let native_hovered = super::native_titlebar::hovered_button_index();
+        let force_min_hover = native_hovered == Some(0);
+        let force_max_hover = native_hovered == Some(1);
+        let force_close_hover = native_hovered == Some(2);
+
+        let close_resp = titlebar_button(
+            ui,
+            pal.err_fg,
+            egui::Color32::WHITE,
+            m.titlebar_close,
+            force_close_hover,
+            |p, r, c, _| draw_close_icon(p, r, c),
+        );
         if close_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         let (max_resp, clicked_max) = if is_maximized {
-            let r = titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_restore, |p, r, c, hovered| {
-                draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
-            });
+            let r = titlebar_button(
+                ui,
+                pal.widget_hovered_bg,
+                hover_fg,
+                m.titlebar_restore,
+                force_max_hover,
+                |p, r, c, hovered| {
+                    draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
+                },
+            );
             let clicked = r.clicked();
             (r, clicked)
         } else {
-            let r = titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_maximize, |p, r, c, _| {
-                draw_maximize_icon(p, r, c);
-            });
+            let r = titlebar_button(
+                ui,
+                pal.widget_hovered_bg,
+                hover_fg,
+                m.titlebar_maximize,
+                force_max_hover,
+                |p, r, c, _| draw_maximize_icon(p, r, c),
+            );
             let clicked = r.clicked();
             (r, clicked)
         };
@@ -201,9 +233,14 @@ impl AdvancedMetaApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
         }
 
-        let min_resp = titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_minimize, |p, r, c, _| {
-            draw_minimize_icon(p, r, c);
-        });
+        let min_resp = titlebar_button(
+            ui,
+            pal.widget_hovered_bg,
+            hover_fg,
+            m.titlebar_minimize,
+            force_min_hover,
+            |p, r, c, _| draw_minimize_icon(p, r, c),
+        );
         if min_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
