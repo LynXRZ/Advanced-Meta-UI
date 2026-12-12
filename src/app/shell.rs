@@ -54,7 +54,7 @@ impl AdvancedMetaApp {
     /// top edge (just below the menu bar) reveals it as a floating,
     /// non-resizing overlay.
     pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
-        if !self.show_toolbar {
+        if !self.show_toolbar || (self.wide_mode && self.wide_mode_hide_top) {
             return;
         }
         self.render_top_toolbar_overlay(ui, all_symbols);
@@ -235,6 +235,16 @@ impl AdvancedMetaApp {
         pal: &ThemePalette,
         all_symbols: &[String],
     ) {
+        if self.wide_mode && self.wide_mode_hide_right {
+            self.right_drawer = RightDrawerTab::None;
+            self.right_overlay_tab = None;
+            self.right_overlay_locked = false;
+            if self.active_hover_bar == Some(HoverBar::Right) {
+                self.active_hover_bar = None;
+            }
+            return;
+        }
+
         if self.right_drawer == RightDrawerTab::None {
             self.render_right_hover_region(ui, pal, all_symbols);
             return;
@@ -899,6 +909,17 @@ impl AdvancedMetaApp {
                 ui.checkbox(&mut self.show_drawing_toolbar, s.settings.left_drawing_toolbar);
                 ui.checkbox(&mut self.show_status_bar, s.settings.bottom_status_bar);
                 ui.checkbox(&mut self.show_toolbox, s.settings.bottom_toolbox);
+                ui.checkbox(&mut self.wide_mode, s.settings.wide_mode)
+                    .on_hover_text(s.settings.wide_mode_hover);
+                ui.indent("wide_mode_sides_indent", |ui| {
+                    ui.add_enabled_ui(self.wide_mode, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.wide_mode_hide_top, s.settings.wide_mode_hide_top);
+                            ui.checkbox(&mut self.wide_mode_hide_left, s.settings.wide_mode_hide_left);
+                            ui.checkbox(&mut self.wide_mode_hide_right, s.settings.wide_mode_hide_right);
+                        });
+                    });
+                });
 
                 ui.add_space(8.0);
                 ui.separator();

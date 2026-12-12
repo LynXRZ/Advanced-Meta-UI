@@ -233,6 +233,16 @@ pub struct WorkspaceConfig {
     pub show_status_bar: bool,
     pub right_drawer: RightDrawerTab,
     pub right_drawer_width: f32,
+    /// "Wide mode": when on, forces the top toolbar / left drawing toolbar /
+    /// right rail-and-drawer fully hidden (not even hover-revealable) for
+    /// whichever of `wide_mode_hide_top/left/right` are set, to free up
+    /// the maximum chart area. Purely a render-time override -- doesn't
+    /// touch `show_toolbar`/`show_drawing_toolbar`/`right_drawer` itself, so
+    /// turning wide mode back off restores whatever those were set to.
+    pub wide_mode: bool,
+    pub wide_mode_hide_top: bool,
+    pub wide_mode_hide_left: bool,
+    pub wide_mode_hide_right: bool,
     pub show_toolbox: bool,
     pub toolbox_minimized: bool,
     pub toolbox_height: f32,
@@ -290,6 +300,10 @@ impl Default for WorkspaceConfig {
             show_status_bar: true,
             right_drawer: RightDrawerTab::Watchlist,
             right_drawer_width: 250.0,
+            wide_mode: false,
+            wide_mode_hide_top: true,
+            wide_mode_hide_left: true,
+            wide_mode_hide_right: true,
             show_toolbox: true,
             toolbox_minimized: false,
             toolbox_height: 240.0,
@@ -536,6 +550,10 @@ mod tests {
             show_status_bar: true,
             right_drawer: RightDrawerTab::Accounts,
             right_drawer_width: 310.0,
+            wide_mode: true,
+            wide_mode_hide_top: false,
+            wide_mode_hide_left: true,
+            wide_mode_hide_right: false,
             show_toolbox: true,
             toolbox_minimized: true,
             toolbox_height: 190.0,
@@ -611,6 +629,10 @@ mod tests {
         assert_eq!(loaded.language, crate::i18n::Language::Turkish);
         assert_eq!(loaded.right_drawer, RightDrawerTab::Accounts);
         assert!((loaded.right_drawer_width - 310.0).abs() < 1e-4);
+        assert!(loaded.wide_mode);
+        assert!(!loaded.wide_mode_hide_top);
+        assert!(loaded.wide_mode_hide_left);
+        assert!(!loaded.wide_mode_hide_right);
         assert!(loaded.toolbox_minimized);
         assert_eq!(loaded.toolbox_tab, ToolboxTab::History);
         assert!(!loaded.show_chart_ohlc);
@@ -659,6 +681,10 @@ mod tests {
         assert_eq!(loaded.panes[0].timeframe, Timeframe::H4);
         assert!((loaded.panes[0].bar_spacing - 42.0).abs() < 1e-4);
         assert!(loaded.show_toolbar);
+        assert!(!loaded.wide_mode);
+        assert!(loaded.wide_mode_hide_top);
+        assert!(loaded.wide_mode_hide_left);
+        assert!(loaded.wide_mode_hide_right);
     }
 
     #[test]
