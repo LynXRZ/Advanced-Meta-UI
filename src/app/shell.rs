@@ -145,8 +145,16 @@ impl AdvancedMetaApp {
         // egui's own pointer position goes stale there; fall back to the
         // raw WM_NCHITTEST-driven flag so the drawer doesn't close under
         // the user's cursor while it sits on one of those buttons.
+        //
+        // A combo box's (chart layout, account, File/View/Insert submenus)
+        // open dropdown list can extend below this drawer's own thin rect,
+        // so the pointer moving down into it was also read as "left the
+        // drawer" and started closing it mid-selection. Keep it open for as
+        // long as any such popup is open, regardless of where the pointer
+        // physically is.
         let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p))
-            || super::native_titlebar::is_hovering_any_button();
+            || super::native_titlebar::is_hovering_any_button()
+            || ctx.any_popup_open();
         let can_open = matches!(self.active_hover_bar, None | Some(HoverBar::Top));
         let target_open = can_open && hovering_overlay;
         let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
