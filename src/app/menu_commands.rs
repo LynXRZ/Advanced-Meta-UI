@@ -8,7 +8,13 @@ use crate::protocol::Timeframe;
 use super::AdvancedMetaApp;
 
 const TITLEBAR_RESIZE_BORDER_PX: f32 = 6.0;
-const TITLEBAR_BTN_SIZE: egui::Vec2 = egui::vec2(28.0, 20.0);
+// Height matches the top drawer's full content area (34px drawer minus the
+// floating panel's 6px inset on top and bottom, see overlay.rs) so the
+// button -- and its hover highlight, and its native hit-test rect, all
+// driven by this same size -- fills the row edge-to-edge like a real
+// titlebar button, instead of floating as a small square with gaps above
+// and below it.
+const TITLEBAR_BTN_SIZE: egui::Vec2 = egui::vec2(34.0, 22.0);
 
 fn titlebar_icon_box(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0))
