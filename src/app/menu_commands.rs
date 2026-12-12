@@ -177,34 +177,34 @@ impl AdvancedMetaApp {
         let panel_bg = ui.visuals().panel_fill;
         let hover_fg = ui.visuals().text_color();
 
-        if titlebar_button(ui, pal.err_fg, egui::Color32::WHITE, m.titlebar_close, |p, r, c, _| {
+        let close_resp = titlebar_button(ui, pal.err_fg, egui::Color32::WHITE, m.titlebar_close, |p, r, c, _| {
             draw_close_icon(p, r, c)
-        })
-        .clicked()
-        {
+        });
+        if close_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        let clicked_max = if is_maximized {
-            titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_restore, |p, r, c, hovered| {
+        let (max_resp, clicked_max) = if is_maximized {
+            let r = titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_restore, |p, r, c, hovered| {
                 draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
-            })
-            .clicked()
+            });
+            let clicked = r.clicked();
+            (r, clicked)
         } else {
-            titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_maximize, |p, r, c, _| {
+            let r = titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_maximize, |p, r, c, _| {
                 draw_maximize_icon(p, r, c);
-            })
-            .clicked()
+            });
+            let clicked = r.clicked();
+            (r, clicked)
         };
         if clicked_max {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
         }
 
-        if titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_minimize, |p, r, c, _| {
+        let min_resp = titlebar_button(ui, pal.widget_hovered_bg, hover_fg, m.titlebar_minimize, |p, r, c, _| {
             draw_minimize_icon(p, r, c);
-        })
-        .clicked()
-        {
+        });
+        if min_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
 
@@ -219,6 +219,20 @@ impl AdvancedMetaApp {
         } else if drag_resp.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
+
+        // Windows-only: tell the OS these exact screen pixels ARE the system
+        // min/max/close buttons (via WM_NCHITTEST), so hovering the maximize
+        // button shows the native Snap Layout flyout and clicks are handled
+        // natively -- see `native_titlebar.rs`. The egui click handlers above
+        // stay as a fallback for whenever that hook isn't engaged (including
+        // non-Windows builds, where these calls are no-ops).
+        let hwnd = self.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+        super::native_titlebar::install(hwnd);
+        super::native_titlebar::update_button_rects(
+            hwnd,
+            [min_resp.rect, max_resp.rect, close_resp.rect],
+            ctx.pixels_per_point(),
+        );
     }
 
     /// Since the native OS titlebar/decorations are off, winit no longer gives us

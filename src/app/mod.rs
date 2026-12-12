@@ -4,6 +4,7 @@ mod copy_trader;
 mod events;
 mod guardian;
 mod menu_commands;
+mod native_titlebar;
 mod order_ticket;
 mod overlay;
 mod pane;
