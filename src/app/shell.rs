@@ -134,7 +134,7 @@ impl AdvancedMetaApp {
         let anim_id = egui::Id::unique("top_toolbar_overlay_anim");
 
         let full_rect = ui.available_rect_before_wrap();
-        const OVERLAY_H: f32 = 88.0;
+        const OVERLAY_H: f32 = 44.0;
         let overlay_rect =
             egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
 
@@ -166,9 +166,14 @@ impl AdvancedMetaApp {
             SlideFrom::Top,
             &pal,
             |ui| {
-                self.render_menu_items(ui, &ctx, all_symbols);
-                ui.separator();
-                self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
+                ui.horizontal(|ui| {
+                    self.render_menu_items(ui, &ctx, all_symbols);
+                    ui.separator();
+                    self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.render_window_controls(ui, &ctx);
+                    });
+                });
             },
         );
         self.apply_toolbar_choices(chosen_tf, chosen_layout);
