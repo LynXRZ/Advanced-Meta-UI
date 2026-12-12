@@ -209,13 +209,20 @@ pub struct AdvancedMetaApp {
     active_hover_bar: Option<overlay::HoverBar>,
     /// Logical time (`ctx.input(|i| i.time)`) until which the top drawer
     /// stays open even though the pointer isn't over it -- refreshed to
-    /// "now + grace period" every frame the pointer *is* over it. Opening a
-    /// combo box inside the drawer drops its options list below the
-    /// drawer's own thin rect, and `any_popup_open()` can't be trusted to
-    /// catch that reliably (the widget that would re-assert "I'm still
-    /// open" this frame never runs once the drawer itself stops rendering),
-    /// so a plain hover grace period is used instead.
+    /// "now + grace period" every frame the pointer *is* over it. Covers
+    /// brief excursions in general; `top_overlay_locked` (below) is the
+    /// hard guarantee for an open combo box/dropdown specifically.
     top_overlay_grace_until: Option<f64>,
+    /// Set true the moment a combo box/dropdown opens inside the top
+    /// drawer (`ctx.any_popup_open()`) and force-keeps the drawer open
+    /// every frame while true, which is what makes checking
+    /// `any_popup_open()` reliable here: the drawer no longer stops
+    /// rendering mid-selection (which would stop the combo box from
+    /// rendering too, and with it any chance of it re-asserting "I'm still
+    /// open" for a later frame -- the race that broke the plain-grace-period
+    /// attempt). Cleared once a frame reports no popup open anymore, i.e.
+    /// once a selection is actually made.
+    top_overlay_locked: bool,
 }
 
 impl AdvancedMetaApp {
@@ -382,6 +389,7 @@ impl AdvancedMetaApp {
             right_overlay_locked: false,
             active_hover_bar: None,
             top_overlay_grace_until: None,
+            top_overlay_locked: false,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
         // (it's an independent process so this app closing never takes it down).
