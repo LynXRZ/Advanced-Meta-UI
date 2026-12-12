@@ -139,7 +139,14 @@ impl AdvancedMetaApp {
             egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
 
         let pointer_pos = ctx.pointer_latest_pos();
-        let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p));
+        // Hovering the native min/max/close buttons reports the cursor as
+        // having left the client area to Windows (they hit-test as
+        // HTMINBUTTON/HTMAXBUTTON/HTCLOSE -- see `native_titlebar.rs`), so
+        // egui's own pointer position goes stale there; fall back to the
+        // raw WM_NCHITTEST-driven flag so the drawer doesn't close under
+        // the user's cursor while it sits on one of those buttons.
+        let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p))
+            || super::native_titlebar::is_hovering_any_button();
         let can_open = matches!(self.active_hover_bar, None | Some(HoverBar::Top));
         let target_open = can_open && hovering_overlay;
         let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
