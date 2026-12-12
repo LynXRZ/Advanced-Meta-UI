@@ -145,10 +145,20 @@ impl AdvancedMetaApp {
                     for pane in &mut self.panes {
                         if pane.symbol == symbol && pane.timeframe.as_str() == timeframe {
                             pane.digits = infer_digits(&symbol, Some(digits));
+                            // Either an internal hole inside this chunk, or (for a
+                            // historical start_pos>0 fetch) it coming back
+                            // empty/claiming no more history -- both are most
+                            // likely MT5 still finishing its background history
+                            // sync rather than a real gap/end of history, so both
+                            // get the same bounded self-healing retry below
+                            // instead of being trusted outright.
+                            let mut suspicious = find_suspicious_gap(&bars, pane.timeframe);
                             if start_pos > 0 {
                                 let added = prepend_historical_bars(&mut pane.bars, bars.clone());
                                 if added == 0 || !has_more {
-                                    pane.has_more_history = false;
+                                    suspicious = true;
+                                } else {
+                                    pane.has_more_history = true;
                                 }
                             } else {
                                 merge_latest_bars(&mut pane.bars, bars.clone());
@@ -158,18 +168,21 @@ impl AdvancedMetaApp {
                             pane.pending_bars_req = None;
                             pane.bars_error = None;
 
-                            // This specific chunk just came back with an internal
-                            // hole -- most likely MT5 hadn't finished syncing this
-                            // symbol/timeframe's history yet. Re-request the same
-                            // start_pos once the deadline passes, so the gap
-                            // self-heals without needing the user to switch
-                            // timeframe/symbol to force a refetch. Bounded so a
-                            // real, lasting closure doesn't retry forever.
-                            if find_suspicious_gap(&bars, pane.timeframe) {
+                            // Re-request once the deadline passes, so a transient
+                            // sync-in-progress hiccup self-heals without needing
+                            // the user to switch timeframe/symbol to force a
+                            // refetch. Bounded so a real, lasting gap/closure/end
+                            // of history doesn't get retried forever -- once the
+                            // budget runs out, a historical fetch's "no more"
+                            // claim is finally trusted.
+                            if suspicious {
                                 if pane.gap_retry_count < MAX_GAP_RETRIES && pane.gap_retry.is_none() {
                                     pane.gap_retry =
-                                        Some((std::time::Instant::now() + GAP_RETRY_DELAY, start_pos));
+                                        Some((std::time::Instant::now() + GAP_RETRY_DELAY, start_pos > 0));
                                     pane.gap_retry_count += 1;
+                                    pane.loading_history = true;
+                                } else if start_pos > 0 {
+                                    pane.has_more_history = false;
                                 }
                             } else {
                                 pane.gap_retry_count = 0;
