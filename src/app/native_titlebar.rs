@@ -12,14 +12,22 @@
 //! winit's own WndProc unchanged) handles the actual hover/press/click
 //! behavior for those hit-test values on its own.
 //!
-//! An earlier version of this also called `DwmDefWindowProc` first and
-//! manually posted `WM_SYSCOMMAND` on `WM_NCLBUTTONUP` (mirroring Firefox's
-//! Gecko, which does both) and stripped `WS_SYSMENU` to stop DWM drawing
-//! its own button glyphs. That broke clicking entirely -- `DwmDefWindowProc`
-//! likely swallowed the NC button-down/up messages before `DefWindowProc`'s
-//! own built-in handling ever saw them, and the "ghost glyphs" it was meant
-//! to fix turned out to just be the (correct, expected) Snap Layout flyout
-//! itself. All three were removed.
+//! `DefWindowProc` turned out NOT to auto-wire a click on those hit-test
+//! values into an actual minimize/maximize/close for a window with no real
+//! `WS_CAPTION` (confirmed by testing -- Microsoft's own docs for this
+//! feature don't cover the click path at all), so `WM_NCLBUTTONUP` is
+//! handled explicitly below by posting the matching `WM_SYSCOMMAND`
+//! (`SC_MINIMIZE`/`SC_MAXIMIZE`/`SC_RESTORE`/`SC_CLOSE`) -- `winit`'s own
+//! WndProc already has a `WM_SYSCOMMAND` case that forwards those to
+//! `DefWindowProc`, which performs the real action.
+//!
+//! An earlier version also called `DwmDefWindowProc` first on every message
+//! (mirroring Firefox's Gecko) and stripped `WS_SYSMENU` to stop DWM
+//! drawing its own button glyphs. That broke clicking entirely --
+//! `DwmDefWindowProc` very likely swallowed the posted `WM_SYSCOMMAND`
+//! (and/or the original `WM_NCLBUTTONUP`) before it reached winit's own
+//! handling, and the "ghost glyphs" it was meant to fix turned out to just
+//! be the (correct, expected) Snap Layout flyout itself. Both were removed.
 
 #[cfg(target_os = "windows")]
 mod imp {
@@ -27,8 +35,9 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, SetWindowLongPtrW, GWLP_WNDPROC, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
-        WM_NCHITTEST, WM_NCMOUSELEAVE,
+        CallWindowProcW, IsZoomed, PostMessageW, SetWindowLongPtrW, GWLP_WNDPROC, HTCLOSE,
+        HTMAXBUTTON, HTMINBUTTON, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_NCHITTEST,
+        WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_SYSCOMMAND,
     };
 
     thread_local! {
@@ -73,6 +82,17 @@ mod imp {
             HOVERING_BUTTON.with(|h| h.set(false));
         } else if msg == WM_NCMOUSELEAVE {
             HOVERING_BUTTON.with(|h| h.set(false));
+        } else if msg == WM_NCLBUTTONUP {
+            let sc = match wparam as u32 {
+                HTMINBUTTON => Some(SC_MINIMIZE),
+                HTMAXBUTTON => Some(if IsZoomed(hwnd) != 0 { SC_RESTORE } else { SC_MAXIMIZE }),
+                HTCLOSE => Some(SC_CLOSE),
+                _ => None,
+            };
+            if let Some(sc) = sc {
+                PostMessageW(hwnd, WM_SYSCOMMAND, sc as usize, 0);
+                return 0;
+            }
         }
         let original = ORIGINAL_WNDPROC.with(|p| p.get());
         if original != 0 {
