@@ -207,6 +207,15 @@ pub struct AdvancedMetaApp {
     /// Which of the top/left/right hover-reveal bars currently owns the
     /// screen -- only one may be open at a time. See `overlay::HoverBar`.
     active_hover_bar: Option<overlay::HoverBar>,
+    /// Logical time (`ctx.input(|i| i.time)`) until which the top drawer
+    /// stays open even though the pointer isn't over it -- refreshed to
+    /// "now + grace period" every frame the pointer *is* over it. Opening a
+    /// combo box inside the drawer drops its options list below the
+    /// drawer's own thin rect, and `any_popup_open()` can't be trusted to
+    /// catch that reliably (the widget that would re-assert "I'm still
+    /// open" this frame never runs once the drawer itself stops rendering),
+    /// so a plain hover grace period is used instead.
+    top_overlay_grace_until: Option<f64>,
 }
 
 impl AdvancedMetaApp {
@@ -372,6 +381,7 @@ impl AdvancedMetaApp {
             right_overlay_tab: None,
             right_overlay_locked: false,
             active_hover_bar: None,
+            top_overlay_grace_until: None,
         };
         // Config says Copy Trader should be running -> relaunch it minimized to tray
         // (it's an independent process so this app closing never takes it down).
