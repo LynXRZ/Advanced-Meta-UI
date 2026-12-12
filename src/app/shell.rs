@@ -145,16 +145,31 @@ impl AdvancedMetaApp {
         // egui's own pointer position goes stale there; fall back to the
         // raw WM_NCHITTEST-driven flag so the drawer doesn't close under
         // the user's cursor while it sits on one of those buttons.
-        //
+        let hovering_now = pointer_pos.is_some_and(|p| overlay_rect.contains(p))
+            || super::native_titlebar::is_hovering_any_button();
+
         // A combo box's (chart layout, account, File/View/Insert submenus)
         // open dropdown list can extend below this drawer's own thin rect,
-        // so the pointer moving down into it was also read as "left the
-        // drawer" and started closing it mid-selection. Keep it open for as
-        // long as any such popup is open, regardless of where the pointer
-        // physically is.
-        let hovering_overlay = pointer_pos.is_some_and(|p| overlay_rect.contains(p))
-            || super::native_titlebar::is_hovering_any_button()
-            || ctx.any_popup_open();
+        // so the pointer moving down into it reads as "left the drawer."
+        // `ctx.any_popup_open()` alone isn't a reliable fix here: once the
+        // drawer's reveal hits 0 it stops rendering entirely (including the
+        // combo box), so the popup can never re-assert "I'm still open" for
+        // a later frame either -- a real race, not just a one-off glitch.
+        // A plain hover grace period sidesteps that: the deadline keeps
+        // getting pushed out every frame the pointer *is* over the drawer,
+        // so a quick excursion down into an open dropdown (or back) never
+        // outruns it.
+        const HOVER_GRACE_SECONDS: f64 = 0.6;
+        let now = ctx.input(|i| i.time);
+        if hovering_now || ctx.any_popup_open() {
+            self.top_overlay_grace_until = Some(now + HOVER_GRACE_SECONDS);
+        }
+        let in_grace = self.top_overlay_grace_until.is_some_and(|until| now < until);
+        if in_grace {
+            let remaining = (self.top_overlay_grace_until.unwrap() - now).max(0.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        }
+        let hovering_overlay = hovering_now || in_grace;
         let can_open = matches!(self.active_hover_bar, None | Some(HoverBar::Top));
         let target_open = can_open && hovering_overlay;
         let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
