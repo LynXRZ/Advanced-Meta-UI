@@ -2530,6 +2530,15 @@ pub fn chart_alarm_paused_label(lang: Language, price: &str) -> String {
     }
 }
 
+/// Replaces the live-price badge's candle countdown when the symbol's
+/// market is detected as closed (stale ticks).
+pub fn chart_market_closed_label(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Closed",
+        Language::Turkish => "Kapalı",
+    }
+}
+
 /// Magnifier "Loading {timeframe}..." placeholder.
 pub fn chart_magnifier_loading(lang: Language, timeframe: &str) -> String {
     match lang {
