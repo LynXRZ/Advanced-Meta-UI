@@ -17,6 +17,28 @@ use crate::protocol::{
 };
 use crate::theme::{AppTheme, ThemePalette};
 
+fn parse_inline_stop_input(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    let v = trimmed.parse::<f64>().ok()?;
+    if v.is_finite() && v >= 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn parse_inline_positive_input(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolboxTab {
     Trades,
@@ -282,7 +304,7 @@ const ARTICLES_TR: [(&str, &str, &str, &str); 6] = [
     (
         "Mimari",
         "Çok Para Birimli Ticaret Sistemleri Geliştirme",
-        "Sembol senkronizasyonu, CopyRates indeksleme ve varlıklar arası spread/marjin hesaplama.",
+        "Sembol senkronizasyonu, CopyRates indeksleme ve varlıklar arası spread/teminat hesaplama.",
         "https://www.mql5.com/en/articles",
     ),
     (
@@ -777,12 +799,17 @@ fn render_trades(
                     10 => {
                         if is_editing {
                             if ui.small_button(t.btn_save).clicked() {
-                                actions.push(ToolboxAction::ModifyPosition {
-                                    ticket: pos.ticket,
-                                    sl: edit_sl.parse().unwrap_or(0.0),
-                                    tp: edit_tp.parse().unwrap_or(0.0),
-                                });
-                                *editing_ticket = None;
+                                if let (Some(sl), Some(tp)) = (
+                                    parse_inline_stop_input(edit_sl),
+                                    parse_inline_stop_input(edit_tp),
+                                ) {
+                                    actions.push(ToolboxAction::ModifyPosition {
+                                        ticket: pos.ticket,
+                                        sl,
+                                        tp,
+                                    });
+                                    *editing_ticket = None;
+                                }
                             }
                             if ui.small_button(t.btn_cancel).clicked() {
                                 *editing_ticket = None;
@@ -889,13 +916,19 @@ fn render_trades(
                     10 => {
                         if is_editing {
                             if ui.small_button(t.btn_save).clicked() {
-                                actions.push(ToolboxAction::ModifyOrder {
-                                    ticket: ord.ticket,
-                                    price: edit_price.parse().unwrap_or(ord.price),
-                                    sl: edit_sl.parse().unwrap_or(0.0),
-                                    tp: edit_tp.parse().unwrap_or(0.0),
-                                });
-                                *editing_ticket = None;
+                                if let (Some(price), Some(sl), Some(tp)) = (
+                                    parse_inline_positive_input(edit_price),
+                                    parse_inline_stop_input(edit_sl),
+                                    parse_inline_stop_input(edit_tp),
+                                ) {
+                                    actions.push(ToolboxAction::ModifyOrder {
+                                        ticket: ord.ticket,
+                                        price,
+                                        sl,
+                                        tp,
+                                    });
+                                    *editing_ticket = None;
+                                }
                             }
                             if ui.small_button(t.btn_cancel).clicked() {
                                 *editing_ticket = None;

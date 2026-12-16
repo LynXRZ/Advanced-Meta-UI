@@ -1,20 +1,54 @@
 use std::time::{Duration, Instant};
 
-use crate::config::{workspace_file_path, WorkspaceConfig};
+use crate::config::{workspace_file_path, ChartTabConfig, WorkspaceConfig};
 
 use super::pane::ChartPane;
 use super::AdvancedMetaApp;
 
 impl AdvancedMetaApp {
     pub(super) fn snapshot_config(&self) -> WorkspaceConfig {
+        let active_panes: Vec<_> = self.panes.iter().map(ChartPane::to_config).collect();
+        let active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
+        let chart_tabs: Vec<ChartTabConfig> = self
+            .chart_tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                if i == self.active_chart_tab {
+                    ChartTabConfig {
+                        name: tab.name.clone(),
+                        chart_layout: self.chart_layout,
+                        chart_row_weights: self.chart_row_weights.clone(),
+                        chart_col_weights: self.chart_col_weights.clone(),
+                        active_pane,
+                        panes: active_panes.clone(),
+                        layout_panes: self.layout_pane_cache.clone(),
+                    }
+                } else {
+                    ChartTabConfig {
+                        name: tab.name.clone(),
+                        chart_layout: tab.chart_layout,
+                        chart_row_weights: tab.chart_row_weights.clone(),
+                        chart_col_weights: tab.chart_col_weights.clone(),
+                        active_pane: tab.active_pane.min(tab.panes.len().saturating_sub(1)),
+                        panes: tab.panes.iter().map(ChartPane::to_config).collect(),
+                        layout_panes: tab.layout_pane_cache.clone(),
+                    }
+                }
+            })
+            .collect();
+
         let mut cfg = WorkspaceConfig {
+            chart_tabs,
+            active_chart_tab: self.active_chart_tab,
             chart_layout: self.chart_layout,
             chart_row_weights: self.chart_row_weights.clone(),
             chart_col_weights: self.chart_col_weights.clone(),
-            active_pane: self.active_pane.min(self.panes.len().saturating_sub(1)),
-            panes: self.panes.iter().map(ChartPane::to_config).collect(),
+            active_pane,
+            panes: active_panes,
             layout_panes: self.layout_pane_cache.clone(),
             chart_style: self.chart_style,
+            renko_brick_size: self.renko_brick_size,
             show_grid: self.show_grid,
             show_volume: self.show_volume,
             show_ema20: self.show_ema20,
@@ -24,6 +58,7 @@ impl AdvancedMetaApp {
             show_chart_bid_ask: self.show_chart_bid_ask,
             chart_hover_mode: self.chart_hover_mode,
             chart_hover_style: self.chart_hover_style,
+            chart_hover_deadzone_px: self.chart_hover_deadzone_px,
             hide_sensitive_info: self.hide_sensitive_info,
             selected_terminal: self.selected_terminal.clone(),
             bridge_mode: self.bridge_mode,
@@ -34,6 +69,7 @@ impl AdvancedMetaApp {
             order_kind: self.order_kind,
             order_volume: self.order_volume.clone(),
             theme: self.theme,
+            custom_theme: self.custom_theme.clone(),
             language: self.language,
             alarm_sound: self.alarm_sound,
             show_toolbar: self.show_toolbar,
@@ -56,8 +92,12 @@ impl AdvancedMetaApp {
             window_x: self.window_x,
             window_y: self.window_y,
             window_maximized: self.window_maximized,
+            always_on_top: self.always_on_top,
+            window_opacity: self.window_opacity,
+            magnifier_diameter: self.magnifier_diameter,
             copy_trader_activated: self.copy_trader_activated,
             guardian_config: self.guardian_config,
+            guardian_accounts: self.guardian_accounts.clone(),
         };
         cfg.sanitize();
         cfg

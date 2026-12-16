@@ -75,11 +75,18 @@ pub trait Mt5Worker {
         expiration: i64,
     ) -> TradeResult;
     fn cancel_pending(&mut self, order_ticket: i64) -> TradeResult;
+    fn reconnect(&mut self) -> Result<(), String> {
+        Err("Reconnect unsupported".to_string())
+    }
     fn shutdown(&mut self) {}
 }
 
 pub struct SubprocessMt5Worker {
     role: String,
+    python_exe: String,
+    worker_script: PathBuf,
+    terminal_path: String,
+    portable: bool,
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
@@ -172,6 +179,10 @@ impl SubprocessMt5Worker {
 
         Ok(Self {
             role: role.to_string(),
+            python_exe: python_exe.to_string(),
+            worker_script: worker_script.to_path_buf(),
+            terminal_path: terminal_path.to_string(),
+            portable,
             child,
             stdin,
             stdout,
@@ -382,6 +393,19 @@ impl Mt5Worker for SubprocessMt5Worker {
             "order_ticket": order_ticket,
         }));
         Self::parse_trade_result(res)
+    }
+
+    fn reconnect(&mut self) -> Result<(), String> {
+        self.shutdown();
+        let fresh = Self::spawn(
+            &self.python_exe,
+            &self.worker_script,
+            &self.terminal_path,
+            self.portable,
+            &self.role,
+        )?;
+        *self = fresh;
+        Ok(())
     }
 
     fn shutdown(&mut self) {

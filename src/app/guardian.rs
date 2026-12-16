@@ -9,8 +9,11 @@ use crate::i18n::{
     closing_position_msg, cooldown_active_line, cooldown_breach_desc, daily_drawdown_breach_desc,
     daily_drawdown_breach_desc_masked, daily_loss_breach_desc, daily_loss_breach_desc_masked,
     floating_drawdown_line, floating_drawdown_line_masked, guardian_block_reason_msg, no_sl_countdown_line,
-    no_sl_warning_msg, realized_today_line, realized_today_line_masked, sl_reverted_msg, Language,
+    no_sl_warning_msg, realized_today_line, realized_today_line_masked, sl_reverted_msg,
+    terminal_display_label, Language,
 };
+use crate::mt5_pipe::POS_TYPE_BUY;
+use crate::multi_account::MultiCommand;
 use crate::protocol::{DriverCommand, HistoryDealItem, PositionItem};
 use crate::theme::ThemePalette;
 use crate::toolbox::ToolboxAction;
@@ -25,6 +28,21 @@ const REQUIRE_SL_GRACE: Duration = Duration::from_secs(60);
 /// so a slow broker round-trip doesn't cause a flood of redundant modify requests.
 const SL_REVERT_DEBOUNCE: Duration = Duration::from_secs(3);
 
+/// Minimum spacing between repeated `ClosePosition` retries if a broker
+/// rejects or requotes a Guardian close.
+const CLOSE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct SlotGuardianState {
+    pub(super) label: String,
+    pub(super) day_start_balance: Option<f64>,
+    pub(super) breaches: Vec<GuardianBreach>,
+    pub(super) approved_sl: HashMap<u64, f64>,
+    pub(super) no_sl_warned_at: HashMap<u64, Instant>,
+    pub(super) close_requested: HashMap<u64, Instant>,
+    pub(super) sl_revert_sent_at: HashMap<u64, Instant>,
+}
+
 /// Runtime-only Guardian state -- not persisted (unlike `GuardianConfig`, which
 /// holds the user's settings). Rebuilt/derived every frame from the account
 /// snapshot and the periodic Guardian history poll.
@@ -36,15 +54,21 @@ pub(super) struct GuardianRuntimeState {
     pub(super) seen_deal_tickets: HashSet<u64>,
     pub(super) cooldown_until: Option<Instant>,
     pub(super) last_guardian_poll_at: Option<Instant>,
+    pub(super) last_position_count: usize,
     pub(super) breaches: Vec<GuardianBreach>,
     /// Last Guardian-approved stop-loss per open position ticket (protect-SL rule).
     pub(super) approved_sl: HashMap<u64, f64>,
     /// When a currently SL-less position's close-in-60s grace period started.
     pub(super) no_sl_warned_at: HashMap<u64, Instant>,
-    /// Tickets a close has already been requested for -- avoids re-sending every frame.
-    pub(super) close_requested: HashSet<u64>,
+    /// Tickets a close was last requested for -- allows retry after backoff if rejected.
+    pub(super) close_requested: HashMap<u64, Instant>,
     /// Last time an SL revert was sent for a ticket -- debounces repeated reverts.
     pub(super) sl_revert_sent_at: HashMap<u64, Instant>,
+    /// Last Guardian-tagged `GetHistory` request ID awaiting a response, so stale
+    /// history replies from a previous terminal are ignored after switching.
+    pub(super) pending_guardian_req_id: Option<String>,
+    /// Per-multi-slot Guardian runtime state (keyed by lowercase `exe_path`).
+    pub(super) slot_states: HashMap<String, SlotGuardianState>,
 }
 
 /// A currently-active Guardian breach, used both for the right-drawer status
@@ -270,9 +294,6 @@ fn plan_guardian_enforcement(
             Some(approved) => {
                 if sl_is_worse(&pos.side, approved, pos.sl) {
                     plan.to_revert.push((pos.ticket, approved, pos.tp));
-                } else if pos.sl != approved {
-                    // Tightened (safer) -- raise the approved baseline.
-                    approved_sl.insert(pos.ticket, pos.sl);
                 }
             }
         }
@@ -281,6 +302,14 @@ fn plan_guardian_enforcement(
 }
 
 impl AdvancedMetaApp {
+    pub(super) fn is_account_guarded(&self, exe_path: &str) -> bool {
+        self.guardian_accounts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(exe_path))
+            .map(|(_, v)| *v)
+            .unwrap_or(true)
+    }
+
     /// Once-per-frame, self-throttled Guardian tick: handles local-day rollover,
     /// sends the periodic background history poll (used to detect realized P&L
     /// and broker-side closes), and recomputes the current breach list.
@@ -291,33 +320,184 @@ impl AdvancedMetaApp {
             self.guardian_state.realized_pnl_today = 0.0;
             self.guardian_state.seen_deal_tickets.clear();
             self.guardian_state.cooldown_until = None;
-            // `day_start_balance` is deliberately NOT reset here -- it's
-            // recomputed below from `current_balance - realized_pnl_today`
-            // every poll, so the rollover plus a fresh history fetch (which
-            // will come back with zero deals for the new day) naturally
-            // settles on the correct value.
+            self.guardian_state.last_guardian_poll_at = None;
+            self.guardian_state.day_start_balance = None;
+            for slot_st in self.guardian_state.slot_states.values_mut() {
+                slot_st.day_start_balance = None;
+            }
         }
+
+        // Trigger an immediate history poll if an open position just closed so
+        // `realized_pnl_today` updates without waiting up to 30s.
+        let pos_count = self.positions.len();
+        let position_closed = pos_count < self.guardian_state.last_position_count;
+        self.guardian_state.last_position_count = pos_count;
 
         let should_send = self.guardian_config.enabled
             && self.mt5_connected
-            && self
-                .guardian_state
-                .last_guardian_poll_at
-                .map(|at| at.elapsed() >= Duration::from_secs(30))
-                .unwrap_or(true);
+            && (position_closed
+                || self
+                    .guardian_state
+                    .last_guardian_poll_at
+                    .map(|at| at.elapsed() >= Duration::from_secs(30))
+                    .unwrap_or(true));
         if should_send {
             self.guardian_state.last_guardian_poll_at = Some(Instant::now());
             let request_id = self.next_req_id("guardian");
+            self.guardian_state.pending_guardian_req_id = Some(request_id.clone());
             self.worker.send(&DriverCommand::GetHistory { request_id, days: 0 });
         }
 
-        self.guardian_state.day_start_balance = self
-            .account
-            .as_ref()
-            .map(|a| a.balance - self.guardian_state.realized_pnl_today);
+        if self.guardian_state.day_start_balance.is_none() {
+            self.guardian_state.day_start_balance = self
+                .account
+                .as_ref()
+                .map(|a| a.balance - self.guardian_state.realized_pnl_today);
+        }
 
         self.recompute_guardian_breaches();
-        self.enforce_guardian_actions();
+        if self.mt5_connected && !self.terminal_switching && self.account.is_some() {
+            self.enforce_guardian_actions();
+        }
+        self.poll_multi_slot_guardian();
+    }
+
+    fn poll_multi_slot_guardian(&mut self) {
+        if !self.guardian_config.enabled || !self.guardian_config.monitor_multi_accounts {
+            self.guardian_state.slot_states.clear();
+            return;
+        }
+        let primary_exe = self.active_terminal_exe();
+        let now = Instant::now();
+        let lang = self.language;
+        let tag = self.s().tags.guardian;
+        let close_reason_breach = self.s().guardian.close_reason_breach;
+        let close_reason_no_sl = self.s().guardian.close_reason_no_sl;
+
+        let mut active_keys: HashSet<String> = HashSet::new();
+        let slots_snapshot = self.multi_slots.clone();
+        let mut logs_to_push: Vec<String> = Vec::new();
+        let mut cmds_to_send: Vec<MultiCommand> = Vec::new();
+
+        for (idx, slot) in slots_snapshot.iter().enumerate() {
+            if !slot.connected || !self.is_account_guarded(&slot.exe_path) {
+                continue;
+            }
+            if !primary_exe.is_empty() && slot.exe_path.eq_ignore_ascii_case(&primary_exe) {
+                continue;
+            }
+            let key = slot.exe_path.to_lowercase();
+            active_keys.insert(key.clone());
+            let display_lbl = terminal_display_label(lang, &slot.label, idx, self.hide_sensitive_info);
+            let slot_st = self.guardian_state.slot_states.entry(key).or_default();
+            slot_st.label = display_lbl.clone();
+
+            if slot_st.day_start_balance.is_none() {
+                slot_st.day_start_balance = slot.account.as_ref().map(|a| a.balance);
+            }
+
+            let eq = slot.account.as_ref().map(|a| a.equity);
+            let ref_bal = slot_st.day_start_balance.unwrap_or(0.0);
+            slot_st.breaches = compute_breaches(
+                &self.guardian_config,
+                eq,
+                ref_bal,
+                0.0,
+                None,
+                now,
+            );
+
+            if self.guardian_config.mode != GuardianMode::Block {
+                continue;
+            }
+
+            let live_tickets: HashSet<u64> = slot.positions.iter().map(|p| p.ticket as u64).collect();
+            slot_st.approved_sl.retain(|t, _| live_tickets.contains(t));
+            slot_st.no_sl_warned_at.retain(|t, _| live_tickets.contains(t));
+            slot_st.close_requested.retain(|t, _| live_tickets.contains(t));
+            slot_st.sl_revert_sent_at.retain(|t, _| live_tickets.contains(t));
+
+            let pos_items: Vec<PositionItem> = slot
+                .positions
+                .iter()
+                .map(|p| PositionItem {
+                    ticket: p.ticket as u64,
+                    symbol: p.symbol.clone(),
+                    side: if p.pos_type == POS_TYPE_BUY { "BUY" } else { "SELL" }.into(),
+                    volume: p.volume,
+                    open_price: p.open_price,
+                    current_price: p.current_price,
+                    sl: p.sl,
+                    tp: p.tp,
+                    profit: p.profit,
+                    swap: p.swap,
+                    comment: p.comment.clone(),
+                    open_time: p.open_time,
+                    tick_value: 0.0,
+                    tick_size: 0.0,
+                })
+                .collect();
+
+            let breached = breach_triggers_closure(&slot_st.breaches);
+            let plan = plan_guardian_enforcement(
+                &pos_items,
+                &self.guardian_config,
+                breached,
+                now,
+                &mut slot_st.approved_sl,
+                &mut slot_st.no_sl_warned_at,
+            );
+
+            for ticket in plan.new_no_sl_warnings {
+                logs_to_push.push(format!("[{display_lbl}] {}", no_sl_warning_msg(lang, ticket)));
+            }
+            for (ticket, reason) in plan.to_close {
+                let can_close = slot_st
+                    .close_requested
+                    .get(&ticket)
+                    .map(|at| now.duration_since(*at) >= CLOSE_RETRY_BACKOFF)
+                    .unwrap_or(true);
+                if !can_close {
+                    continue;
+                }
+                slot_st.close_requested.insert(ticket, now);
+                let reason_txt = match reason {
+                    CloseReason::Breach => close_reason_breach,
+                    CloseReason::NoStopLoss => close_reason_no_sl,
+                };
+                logs_to_push.push(format!("[{display_lbl}] {}", closing_position_msg(lang, ticket, reason_txt)));
+                cmds_to_send.push(MultiCommand::CloseSlotPosition {
+                    exe_path: slot.exe_path.clone(),
+                    ticket,
+                });
+            }
+            for (ticket, sl, tp) in plan.to_revert {
+                let should_send = slot_st
+                    .sl_revert_sent_at
+                    .get(&ticket)
+                    .map(|at| now.duration_since(*at) >= SL_REVERT_DEBOUNCE)
+                    .unwrap_or(true);
+                if !should_send {
+                    continue;
+                }
+                slot_st.sl_revert_sent_at.insert(ticket, now);
+                logs_to_push.push(format!("[{display_lbl}] {}", sl_reverted_msg(lang, ticket, sl)));
+                cmds_to_send.push(MultiCommand::ModifySlotPosition {
+                    exe_path: slot.exe_path.clone(),
+                    ticket,
+                    sl,
+                    tp,
+                });
+            }
+        }
+
+        self.guardian_state.slot_states.retain(|k, _| active_keys.contains(k));
+        for msg in logs_to_push {
+            self.push_log(tag, msg, false, true);
+        }
+        for cmd in cmds_to_send {
+            self.multi_bridge.send(cmd);
+        }
     }
 
     /// Active enforcement: closing positions on breach, requiring a stop-loss, and
@@ -333,7 +513,7 @@ impl AdvancedMetaApp {
         let live_tickets: HashSet<u64> = self.positions.iter().map(|p| p.ticket).collect();
         self.guardian_state.approved_sl.retain(|t, _| live_tickets.contains(t));
         self.guardian_state.no_sl_warned_at.retain(|t, _| live_tickets.contains(t));
-        self.guardian_state.close_requested.retain(|t| live_tickets.contains(t));
+        self.guardian_state.close_requested.retain(|t, _| live_tickets.contains(t));
         self.guardian_state.sl_revert_sent_at.retain(|t, _| live_tickets.contains(t));
 
         let breached = breach_triggers_closure(&self.guardian_state.breaches);
@@ -357,9 +537,16 @@ impl AdvancedMetaApp {
         }
 
         for (ticket, reason) in plan.to_close {
-            if !self.guardian_state.close_requested.insert(ticket) {
+            let can_close = self
+                .guardian_state
+                .close_requested
+                .get(&ticket)
+                .map(|at| now.duration_since(*at) >= CLOSE_RETRY_BACKOFF)
+                .unwrap_or(true);
+            if !can_close {
                 continue;
             }
+            self.guardian_state.close_requested.insert(ticket, now);
             let reason_txt = match reason {
                 CloseReason::Breach => self.s().guardian.close_reason_breach,
                 CloseReason::NoStopLoss => self.s().guardian.close_reason_no_sl,
@@ -389,16 +576,21 @@ impl AdvancedMetaApp {
     /// start/extend the cooldown. Does NOT touch `history_deals`/`history_orders`
     /// -- those stay owned by the Toolbox's History tab poll.
     pub(super) fn handle_guardian_history(&mut self, deals: Vec<HistoryDealItem>) {
+        self.guardian_state.pending_guardian_req_id = None;
         self.guardian_state.realized_pnl_today = sum_net_realized_pnl(&deals);
+        if let Some(acct) = &self.account {
+            self.guardian_state.day_start_balance =
+                Some(acct.balance - self.guardian_state.realized_pnl_today);
+        }
         let cooldown_minutes = self.guardian_config.cooldown_minutes.max(1) as u64;
         let now_instant = Instant::now();
-        let now_unix = Local::now().timestamp();
+        let now_unix = self.current_server_now_sec();
         for deal in &deals {
             let is_new = self.guardian_state.seen_deal_tickets.insert(deal.ticket);
             if !is_new {
                 continue;
             }
-            if deal.entry == "OUT" && self.guardian_config.cooldown_enabled {
+            if (deal.entry == "OUT" || deal.entry == "IN_OUT") && self.guardian_config.cooldown_enabled {
                 let net = deal.profit + deal.commission + deal.swap;
                 if net > 0.0 {
                     if let Some(candidate) =
@@ -457,6 +649,39 @@ impl AdvancedMetaApp {
         let lang = self.language;
         let parts: Vec<String> = self.guardian_state.breaches.iter().map(|b| b.describe(lang, false)).collect();
         Some(guardian_block_reason_msg(lang, &parts.join("; ")))
+    }
+
+    pub(super) fn guardian_block_reason_for_targets(&self, targets: &[String]) -> Option<String> {
+        if let Some(reason) = self.guardian_block_reason() {
+            return Some(reason);
+        }
+        if !self.guardian_config.enabled
+            || self.guardian_config.mode != GuardianMode::Block
+            || !self.guardian_config.monitor_multi_accounts
+        {
+            return None;
+        }
+        let lang = self.language;
+        for exe in targets {
+            if !self.is_account_guarded(exe) {
+                continue;
+            }
+            if let Some(slot_st) = self.guardian_state.slot_states.get(&exe.to_lowercase()) {
+                if !slot_st.breaches.is_empty() {
+                    let parts: Vec<String> = slot_st
+                        .breaches
+                        .iter()
+                        .map(|b| b.describe(lang, self.hide_sensitive_info))
+                        .collect();
+                    return Some(format!(
+                        "[{}] {}",
+                        slot_st.label,
+                        guardian_block_reason_msg(lang, &parts.join("; "))
+                    ));
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn render_right_guardian(&mut self, ui: &mut egui::Ui) {
@@ -519,14 +744,18 @@ impl AdvancedMetaApp {
                 self.guardian_config.daily_loss_mode =
                     GuardianLimitMode::Dollar(self.guardian_config.daily_loss_mode.value());
             }
-            let mut val = self.guardian_config.daily_loss_mode.value();
-            if ui
-                .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
-                .changed()
-            {
-                let val = val.max(0.0);
-                self.guardian_config.daily_loss_mode = self.guardian_config.daily_loss_mode.with_value(val);
-                self.guardian_config.daily_loss_value = val;
+            if self.hide_sensitive_info && !self.guardian_config.daily_loss_mode.is_percent() {
+                ui.monospace("••••");
+            } else {
+                let mut val = self.guardian_config.daily_loss_mode.value();
+                if ui
+                    .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
+                    .changed()
+                {
+                    let val = val.max(0.0);
+                    self.guardian_config.daily_loss_mode = self.guardian_config.daily_loss_mode.with_value(val);
+                    self.guardian_config.daily_loss_value = val;
+                }
             }
         });
         if let Some(reference) = reference_balance {
@@ -559,15 +788,19 @@ impl AdvancedMetaApp {
                 self.guardian_config.daily_drawdown_mode =
                     GuardianLimitMode::Dollar(self.guardian_config.daily_drawdown_mode.value());
             }
-            let mut val = self.guardian_config.daily_drawdown_mode.value();
-            if ui
-                .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
-                .changed()
-            {
-                let val = val.max(0.0);
-                self.guardian_config.daily_drawdown_mode =
-                    self.guardian_config.daily_drawdown_mode.with_value(val);
-                self.guardian_config.daily_drawdown_value = val;
+            if self.hide_sensitive_info && !self.guardian_config.daily_drawdown_mode.is_percent() {
+                ui.monospace("••••");
+            } else {
+                let mut val = self.guardian_config.daily_drawdown_mode.value();
+                if ui
+                    .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
+                    .changed()
+                {
+                    let val = val.max(0.0);
+                    self.guardian_config.daily_drawdown_mode =
+                        self.guardian_config.daily_drawdown_mode.with_value(val);
+                    self.guardian_config.daily_drawdown_value = val;
+                }
             }
         });
         if let (Some(reference), Some(account)) = (reference_balance, &self.account) {
@@ -620,6 +853,34 @@ impl AdvancedMetaApp {
         ui.label(RichText::new(s.guardian.protect_sl_heading).strong());
         ui.checkbox(&mut self.guardian_config.protect_sl_enabled, s.guardian.enabled_checkbox);
         ui.weak(s.guardian.protect_sl_hint);
+        ui.add_space(4.0);
+        ui.separator();
+
+        // --- Guarded Accounts (Multi-Slot) ---
+        ui.label(RichText::new("Guarded Accounts").strong());
+        ui.checkbox(
+            &mut self.guardian_config.monitor_multi_accounts,
+            "Monitor multi-account slots",
+        );
+        if self.guardian_config.monitor_multi_accounts && !self.multi_slots.is_empty() {
+            let primary_exe = self.active_terminal_exe();
+            for (idx, slot) in self.multi_slots.iter().enumerate() {
+                let is_primary = !primary_exe.is_empty() && slot.exe_path.eq_ignore_ascii_case(&primary_exe);
+                let display_lbl = terminal_display_label(lang, &slot.label, idx, self.hide_sensitive_info);
+                if is_primary {
+                    ui.weak(format!("✓ {display_lbl} (Primary)"));
+                } else {
+                    let key = self
+                        .guardian_accounts
+                        .keys()
+                        .find(|k| k.eq_ignore_ascii_case(&slot.exe_path))
+                        .cloned()
+                        .unwrap_or_else(|| slot.exe_path.clone());
+                    let entry = self.guardian_accounts.entry(key).or_insert(true);
+                    ui.checkbox(entry, display_lbl);
+                }
+            }
+        }
     }
 }
 
@@ -657,6 +918,7 @@ mod tests {
         HistoryDealItem {
             ticket,
             order: ticket,
+            position_id: 0,
             time: 0,
             symbol: "EURUSD".into(),
             deal_type: "BUY".into(),
@@ -922,17 +1184,25 @@ mod tests {
     }
 
     #[test]
-    fn protect_sl_tightened_raises_the_baseline_without_reverting() {
+    fn protect_sl_tightened_allows_widening_back_up_to_initial_sl() {
         let cfg = cfg_with(false, true);
         let mut approved = HashMap::new();
         let mut warned = HashMap::new();
         let t0 = Instant::now();
         plan_guardian_enforcement(&[pos(1, "BUY", 1.0950, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
 
-        // SL tightened (raised closer to entry) -- safer, should just update the baseline.
+        // SL tightened (raised closer to entry) -- allowed, initial baseline stays 1.0950.
         let plan = plan_guardian_enforcement(&[pos(1, "BUY", 1.0980, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
         assert!(plan.to_revert.is_empty());
-        assert_eq!(approved.get(&1), Some(&1.0980));
+        assert_eq!(approved.get(&1), Some(&1.0950));
+
+        // Widened back to 1.0960 (still >= initial 1.0950) -- allowed without reverting.
+        let plan2 = plan_guardian_enforcement(&[pos(1, "BUY", 1.0960, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert!(plan2.to_revert.is_empty());
+
+        // Widened past initial 1.0950 -> reverts to 1.0950.
+        let plan3 = plan_guardian_enforcement(&[pos(1, "BUY", 1.0940, 1.1100)], &cfg, false, t0, &mut approved, &mut warned);
+        assert_eq!(plan3.to_revert, vec![(1, 1.0950, 1.1100)]);
     }
 
     #[test]

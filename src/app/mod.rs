@@ -23,7 +23,10 @@ use chrono::{Local, Utc};
 use eframe::egui;
 
 use crate::chart::{ChartLayout, ChartStyle, SharedCrosshair};
-use crate::config::{ChartHoverStyle, GuardianConfig, OrderKind, PaneConfig, RightDrawerTab, WorkspaceConfig};
+use crate::config::{
+    ChartHoverStyle, ChartTabConfig, GuardianConfig, OrderKind, PaneConfig, RightDrawerTab,
+    WorkspaceConfig,
+};
 use crate::multi_account::{AccountSlotState, BroadcastLotMode, MultiAccountBridge};
 use crate::protocol::{
     AccountPayload, ActiveBridge, BridgeMode, CalendarItem, CodebaseItem, DriverCommand,
@@ -31,7 +34,7 @@ use crate::protocol::{
     PositionItem, TerminalLogLine, TickItem, Timeframe,
 };
 use crate::i18n::{Language, Strings};
-use crate::theme::{apply_native_window_theme, apply_theme, AppTheme};
+use crate::theme::{apply_native_window_theme, apply_theme, AppTheme, CustomThemeConfig, ThemePalette};
 use crate::toolbox::{LogEntry, MailboxMessage, PriceAlert, ToolboxUiState};
 use crate::worker::{discover_mt5_terminals, Mt5TerminalInfo, WorkerBridge};
 
@@ -56,6 +59,35 @@ pub(super) struct SymbolSpecCached {
     pub(super) volume_step: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    General,
+    Theme,
+    Chart,
+    Workspace,
+    Connection,
+}
+
+impl SettingsTab {
+    pub(super) const ALL: [SettingsTab; 5] = [
+        SettingsTab::General,
+        SettingsTab::Theme,
+        SettingsTab::Chart,
+        SettingsTab::Workspace,
+        SettingsTab::Connection,
+    ];
+}
+
+pub(super) struct ChartTabState {
+    pub(super) name: String,
+    pub(super) chart_layout: ChartLayout,
+    pub(super) chart_row_weights: Vec<f32>,
+    pub(super) chart_col_weights: Vec<Vec<f32>>,
+    pub(super) panes: Vec<ChartPane>,
+    pub(super) active_pane: usize,
+    pub(super) layout_pane_cache: Vec<(ChartLayout, Vec<PaneConfig>)>,
+}
+
 pub struct AdvancedMetaApp {
     worker: WorkerBridge,
     multi_bridge: MultiAccountBridge,
@@ -70,6 +102,7 @@ pub struct AdvancedMetaApp {
     broadcast_lot_mode: BroadcastLotMode,
 
     mt5_connected: bool,
+    terminal_switching: bool,
 
     hello: Option<HelloPayload>,
     account: Option<AccountPayload>,
@@ -77,6 +110,9 @@ pub struct AdvancedMetaApp {
     watchlist_filter: String,
     custom_symbol_input: String,
 
+    chart_tabs: Vec<ChartTabState>,
+    active_chart_tab: usize,
+    renaming_chart_tab: Option<(usize, String)>,
     chart_layout: ChartLayout,
     chart_row_weights: Vec<f32>,
     chart_col_weights: Vec<Vec<f32>>,
@@ -108,6 +144,8 @@ pub struct AdvancedMetaApp {
     history_orders: Vec<HistoryOrderItem>,
     history_days: u32,
     history_loading: bool,
+    history_fetched_once: bool,
+    last_positions_count: usize,
 
     news: Vec<NewsItem>,
     news_error: String,
@@ -125,6 +163,7 @@ pub struct AdvancedMetaApp {
     alerts: Vec<PriceAlert>,
 
     chart_style: ChartStyle,
+    renko_brick_size: f64,
     show_grid: bool,
     show_volume: bool,
     show_ema20: bool,
@@ -134,6 +173,7 @@ pub struct AdvancedMetaApp {
     show_chart_bid_ask: bool,
     chart_hover_mode: bool,
     chart_hover_style: ChartHoverStyle,
+    chart_hover_deadzone_px: f32,
     hide_sensitive_info: bool,
     show_toolbar: bool,
     show_drawing_toolbar: bool,
@@ -145,6 +185,7 @@ pub struct AdvancedMetaApp {
     wide_mode_hide_left: bool,
     wide_mode_hide_right: bool,
     theme: AppTheme,
+    custom_theme: CustomThemeConfig,
     language: Language,
     alarm_sound: bool,
     show_order_window: bool,
@@ -154,6 +195,7 @@ pub struct AdvancedMetaApp {
     fullscreen: bool,
     show_about_modal: bool,
     show_settings_modal: bool,
+    settings_tab: SettingsTab,
     focus_watchlist_filter: bool,
 
     order_kind: OrderKind,
@@ -172,17 +214,31 @@ pub struct AdvancedMetaApp {
     window_y: Option<f32>,
     window_maximized: bool,
     pending_maximize: bool,
+    always_on_top: bool,
+    window_opacity: f32,
+    magnifier_diameter: f32,
+    click_through: bool,
+    last_applied_always_on_top: bool,
+    last_applied_window_opacity: f32,
+    last_applied_click_through: bool,
+    prev_click_through_hotkey: bool,
     native_theme_sync_frames: u8,
     last_saved_config_json: String,
     last_config_save_at: Instant,
     last_sent_sync_sig: String,
     server_clock_ref: Option<(i64, Instant)>,
+    was_window_minimized: bool,
+    last_candle_verify_at: Instant,
 
     copy_trader_activated: bool,
     copy_trader_status: Option<copy_trader::CopyTraderStatusView>,
     last_copy_trader_poll_at: Instant,
+    copy_trader_panel: ::copy_trader::gui::CopyTraderPanel,
+    show_copy_trader_window: bool,
+    pending_copy_trader_start: bool,
 
     guardian_config: GuardianConfig,
+    guardian_accounts: HashMap<String, bool>,
     guardian_state: GuardianRuntimeState,
 
     /// Lazily-created egui texture for the custom titlebar's app icon (there's no
@@ -197,6 +253,7 @@ pub struct AdvancedMetaApp {
     /// and let a pending `ViewportCommand::Close` actually close the app.
     tray_allow_exit: Arc<AtomicBool>,
     tray_hidden: Arc<AtomicBool>,
+    tray_was_maximized: Arc<AtomicBool>,
     tray_hwnd: Arc<AtomicIsize>,
     tray_menu_on_left_click: bool,
 
@@ -231,6 +288,7 @@ pub struct AdvancedMetaApp {
 
 impl AdvancedMetaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
         let cfg = WorkspaceConfig::load();
         let theme = cfg.theme;
         apply_theme(&cc.egui_ctx, theme);
@@ -257,20 +315,43 @@ impl AdvancedMetaApp {
 
         let watchlist = load_watchlist();
         let mut next_id = 1u64;
-        let panes: Vec<ChartPane> = cfg
-            .panes
+        let mut chart_tabs: Vec<ChartTabState> = cfg
+            .chart_tabs
             .iter()
-            .map(|p| {
-                let id = next_id;
-                next_id += 1;
-                ChartPane::from_config(id, p)
+            .map(|tab| {
+                let tab_panes = tab
+                    .panes
+                    .iter()
+                    .map(|p| {
+                        let id = next_id;
+                        next_id += 1;
+                        ChartPane::from_config(id, p)
+                    })
+                    .collect();
+                ChartTabState {
+                    name: tab.name.clone(),
+                    chart_layout: tab.chart_layout,
+                    chart_row_weights: tab.chart_row_weights.clone(),
+                    chart_col_weights: tab.chart_col_weights.clone(),
+                    panes: tab_panes,
+                    active_pane: tab.active_pane,
+                    layout_pane_cache: tab.layout_panes.clone(),
+                }
             })
             .collect();
+        let active_chart_tab = cfg.active_chart_tab.min(chart_tabs.len().saturating_sub(1));
+        let active_tab_state = &mut chart_tabs[active_chart_tab];
+        let chart_layout = active_tab_state.chart_layout;
+        let chart_row_weights = std::mem::take(&mut active_tab_state.chart_row_weights);
+        let chart_col_weights = std::mem::take(&mut active_tab_state.chart_col_weights);
+        let panes = std::mem::take(&mut active_tab_state.panes);
+        let active_pane = active_tab_state.active_pane;
+        let layout_pane_cache = std::mem::take(&mut active_tab_state.layout_pane_cache);
 
         let mut toolbox_state = ToolboxUiState::default();
         toolbox_state.active_tab = cfg.toolbox_tab;
         toolbox_state.col_widths = cfg.toolbox_col_widths.clone();
-        if let Some(first_pane) = panes.get(cfg.active_pane.min(panes.len().saturating_sub(1))) {
+        if let Some(first_pane) = panes.get(active_pane.min(panes.len().saturating_sub(1))) {
             toolbox_state.alert_symbol = first_pane.symbol.clone();
         }
 
@@ -291,23 +372,27 @@ impl AdvancedMetaApp {
             sync_linked_sltp_close: cfg.sync_linked_sltp_close,
             broadcast_lot_mode: cfg.broadcast_lot_mode,
             mt5_connected: false,
+            terminal_switching: false,
             hello: None,
             account: None,
             watchlist,
             watchlist_filter: String::new(),
             custom_symbol_input: String::new(),
-            chart_layout: cfg.chart_layout,
-            chart_row_weights: cfg.chart_row_weights.clone(),
-            chart_col_weights: cfg.chart_col_weights.clone(),
-            hover_row_weights: cfg.chart_row_weights,
-            hover_col_weights: cfg.chart_col_weights,
+            chart_tabs,
+            active_chart_tab,
+            renaming_chart_tab: None,
+            chart_layout,
+            chart_row_weights: chart_row_weights.clone(),
+            chart_col_weights: chart_col_weights.clone(),
+            hover_row_weights: chart_row_weights,
+            hover_col_weights: chart_col_weights,
             last_hovered_pane: None,
             last_hover_anim_at: Instant::now(),
             hover_popup_pane: None,
             hover_popup_rect: None,
             panes,
-            active_pane: cfg.active_pane,
-            layout_pane_cache: cfg.layout_panes,
+            active_pane,
+            layout_pane_cache,
             ticks: HashMap::new(),
             symbol_specs: HashMap::new(),
             symbol_spec_pending: HashMap::new(),
@@ -318,6 +403,8 @@ impl AdvancedMetaApp {
             history_orders: Vec::new(),
             history_days: cfg.history_days,
             history_loading: false,
+            history_fetched_once: false,
+            last_positions_count: 0,
             news: Vec::new(),
             news_error: String::new(),
             news_loading: false,
@@ -331,6 +418,7 @@ impl AdvancedMetaApp {
             mailbox: Vec::new(),
             alerts,
             chart_style: cfg.chart_style,
+            renko_brick_size: cfg.renko_brick_size,
             show_grid: cfg.show_grid,
             show_volume: cfg.show_volume,
             show_ema20: cfg.show_ema20,
@@ -340,6 +428,7 @@ impl AdvancedMetaApp {
             show_chart_bid_ask: cfg.show_chart_bid_ask,
             chart_hover_mode: cfg.chart_hover_mode,
             chart_hover_style: cfg.chart_hover_style,
+            chart_hover_deadzone_px: cfg.chart_hover_deadzone_px,
             hide_sensitive_info: cfg.hide_sensitive_info,
             show_toolbar: cfg.show_toolbar,
             show_drawing_toolbar: cfg.show_drawing_toolbar,
@@ -351,6 +440,7 @@ impl AdvancedMetaApp {
             wide_mode_hide_left: cfg.wide_mode_hide_left,
             wide_mode_hide_right: cfg.wide_mode_hide_right,
             theme,
+            custom_theme: cfg.custom_theme,
             language: cfg.language,
             alarm_sound: cfg.alarm_sound,
             show_order_window: false,
@@ -360,6 +450,7 @@ impl AdvancedMetaApp {
             fullscreen: false,
             show_about_modal: false,
             show_settings_modal: false,
+            settings_tab: SettingsTab::General,
             focus_watchlist_filter: false,
             order_kind: cfg.order_kind,
             order_volume: cfg.order_volume,
@@ -375,15 +466,29 @@ impl AdvancedMetaApp {
             window_y: cfg.window_y,
             window_maximized: cfg.window_maximized,
             pending_maximize: cfg.window_maximized,
+            always_on_top: cfg.always_on_top,
+            window_opacity: cfg.window_opacity,
+            magnifier_diameter: cfg.magnifier_diameter,
+            click_through: false,
+            last_applied_always_on_top: !cfg.always_on_top,
+            last_applied_window_opacity: -1.0,
+            last_applied_click_through: false,
+            prev_click_through_hotkey: false,
             native_theme_sync_frames: 4,
             last_saved_config_json: initial_json,
             last_config_save_at: Instant::now(),
             last_sent_sync_sig: String::new(),
             server_clock_ref: None,
+            was_window_minimized: false,
+            last_candle_verify_at: Instant::now() - Duration::from_secs(5),
             copy_trader_activated: cfg.copy_trader_activated,
             copy_trader_status: None,
             last_copy_trader_poll_at: Instant::now() - Duration::from_secs(5),
+            copy_trader_panel: ::copy_trader::gui::CopyTraderPanel::new(false),
+            show_copy_trader_window: false,
+            pending_copy_trader_start: cfg.copy_trader_activated,
             guardian_config: cfg.guardian_config,
+            guardian_accounts: cfg.guardian_accounts,
             guardian_state: GuardianRuntimeState::default(),
             titlebar_icon: None,
             tray_icon: None,
@@ -391,6 +496,7 @@ impl AdvancedMetaApp {
             tray_exit_item: None,
             tray_allow_exit: Arc::new(AtomicBool::new(false)),
             tray_hidden: Arc::new(AtomicBool::new(false)),
+            tray_was_maximized: Arc::new(AtomicBool::new(cfg.window_maximized)),
             tray_hwnd: Arc::new(AtomicIsize::new(tray::extract_hwnd(cc))),
             tray_menu_on_left_click: true,
             right_overlay_tab: None,
@@ -399,11 +505,12 @@ impl AdvancedMetaApp {
             top_overlay_grace_until: None,
             top_overlay_locked: false,
         };
-        // Config says Copy Trader should be running -> relaunch it minimized to tray
-        // (it's an independent process so this app closing never takes it down).
-        if app.copy_trader_activated {
-            app.activate_copy_trader();
-        }
+        tray::start_single_instance_listener(
+            cc.egui_ctx.clone(),
+            Arc::clone(&app.tray_hwnd),
+            Arc::clone(&app.tray_hidden),
+            Arc::clone(&app.tray_was_maximized),
+        );
         app
     }
 
@@ -418,6 +525,10 @@ impl AdvancedMetaApp {
         let id = self.next_id;
         self.next_id += 1;
         format!("{prefix}-{id}")
+    }
+
+    pub(super) fn palette(&self) -> ThemePalette {
+        ThemePalette::for_theme_with_custom(self.theme, &self.custom_theme)
     }
 
     pub(super) fn s(&self) -> &'static Strings {
@@ -507,6 +618,7 @@ impl eframe::App for AdvancedMetaApp {
         self.intercept_close_request(&ctx);
 
         self.drain_worker_events();
+        self.verify_pane_candles(&ctx);
         self.drain_multi_events();
         self.sync_multi_config_if_changed();
         self.poll_copy_trader_status();
@@ -529,7 +641,7 @@ impl eframe::App for AdvancedMetaApp {
 
         self.render_menu_bar(&ctx);
 
-        let pal = crate::theme::ThemePalette::for_theme(self.theme);
+        let pal = self.palette();
 
         self.render_top_toolbar(ui, &all_symbols);
         self.render_right_rail_and_drawer(ui, &pal, &all_symbols);
@@ -538,8 +650,29 @@ impl eframe::App for AdvancedMetaApp {
         self.render_toolbox_panel(ui, &pal, &all_symbols);
 
         // Center Multi-Chart Grid + Scroll-Left Pagination Trigger
+        let wide_margin = egui::Margin {
+            left: if self.wide_mode && self.wide_mode_hide_left && self.show_drawing_toolbar {
+                3
+            } else {
+                0
+            },
+            right: if self.wide_mode
+                && self.wide_mode_hide_right
+                && self.right_drawer == RightDrawerTab::None
+            {
+                3
+            } else {
+                0
+            },
+            top: if self.wide_mode && self.wide_mode_hide_top && self.show_toolbar {
+                3
+            } else {
+                0
+            },
+            bottom: 0,
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(pal.panel_fill))
+            .frame(egui::Frame::NONE.fill(pal.panel_fill).inner_margin(wide_margin))
             .show(ui, |ui| {
                 self.render_chart_grid_panel(ui, &all_symbols, &pal);
             });
@@ -547,6 +680,7 @@ impl eframe::App for AdvancedMetaApp {
         self.render_order_modal(&ctx);
         self.render_about_modal(&ctx);
         self.render_settings_window(&ctx);
+        self.render_copy_trader_window(&ctx);
 
         self.capture_window_geometry(&ctx);
         self.maybe_save_workspace_config(false);

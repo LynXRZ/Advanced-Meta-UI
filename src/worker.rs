@@ -13,9 +13,9 @@ use std::os::windows::process::CommandExt;
 use eframe::egui;
 
 use crate::mt5_pipe::{
-    resolve_symbol_for_account, round_to_digits, timeframe_to_mt5_code, DirectMt5Client,
-    MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT, ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT,
-    ORDER_TYPE_SELL_STOP, POS_TYPE_BUY, POS_TYPE_SELL,
+    pipe_exists_in_namespace, resolve_mt5_pipe_name, resolve_symbol_for_account, round_to_digits,
+    timeframe_to_mt5_code, DirectMt5Client, MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT,
+    ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT, ORDER_TYPE_SELL_STOP, POS_TYPE_BUY, POS_TYPE_SELL,
 };
 use crate::protocol::{
     AccountPayload, ActiveBridge, BarItem, BridgeMode, DriverCommand, DriverEvent, HelloPayload,
@@ -311,6 +311,32 @@ fn aggregate_m15_to_m45(
     (buckets, dropped_m15)
 }
 
+fn trim_m45_overlap(
+    bars: &mut Vec<BarItem>,
+    rates: &[BarItem],
+    m15_start: u32,
+    prev_cursor: Option<u32>,
+) {
+    let Some(prev_c) = prev_cursor else {
+        return;
+    };
+    let overlap = (prev_c as usize).saturating_sub(m15_start as usize);
+    if overlap == 0 {
+        return;
+    }
+    // `rates` is oldest-to-newest, while MT5 positions count backwards from
+    // the newest bar (`rates[len - 1]` is at `m15_start`), so the overlap sits
+    // at `rates.len() - overlap` from the end, not `overlap` from index 0.
+    let Some(boundary_idx) = rates.len().checked_sub(overlap) else {
+        bars.clear();
+        return;
+    };
+    if let Some(boundary_bar) = rates.get(boundary_idx) {
+        let boundary_bucket = boundary_bar.time - (boundary_bar.time % 2700);
+        bars.retain(|b| b.time < boundary_bucket);
+    }
+}
+
 fn is_pipe_transport_error(err: &str) -> bool {
     err.contains("NamedPipe")
         || err.contains("pipe")
@@ -377,6 +403,7 @@ fn fetch_bars_via_rust(
         }
         let reached_end = (rates.len() as u32) < m15_count;
         let (mut bars, dropped_m15) = aggregate_m15_to_m45(&rates, digits, !reached_end);
+        let prev_cursor = m45_cursors.get(&resolved).copied();
         if start_pos == 0 && bars.len() > count as usize {
             let keep_from = bars.len() - count as usize;
             let trimmed = bars.split_off(keep_from);
@@ -385,6 +412,11 @@ fn fetch_bars_via_rust(
             m45_cursors.insert(resolved, consumed_m15);
             bars = trimmed;
         } else {
+            // Trim any overlapping newest M45 bars that were already covered by
+            // the previous page (because m15_start backs up by ~30 M15 bars).
+            if start_pos > 0 {
+                trim_m45_overlap(&mut bars, &rates, m15_start, prev_cursor);
+            }
             m45_cursors.insert(
                 resolved,
                 m15_start + (rates.len() as u32).saturating_sub(dropped_m15),
@@ -906,9 +938,6 @@ impl WorkerBridge {
                         ActiveBridge::Python
                     }
                     BridgeMode::RustOnly | BridgeMode::Auto => {
-                        if let Some(py) = py_opt.as_mut() {
-                            py.set_telemetry(true, false);
-                        }
                         match try_connect_rust_primary(target_exe, &terminals) {
                             Ok((mut c, connected_exe, dpath, hello, all_syms)) => {
                                 *fb_reported = false;
@@ -955,22 +984,29 @@ impl WorkerBridge {
                                         subs,
                                         true,
                                     );
+                                    let was_py_conn = py_opt
+                                        .as_ref()
+                                        .is_some_and(|py| py.py_connected.load(Ordering::Relaxed));
                                     let py_conn = if let Some(py) = py_opt.as_mut() {
-                                        py.set_telemetry(false, true);
+                                        if !was_py_conn {
+                                            py.set_telemetry(false, true);
+                                        }
                                         py.py_connected.load(Ordering::Relaxed)
                                     } else {
                                         false
                                     };
-                                    let _ = event_tx.send(DriverEvent::IpcStatus {
-                                        connected: py_conn,
-                                        terminal_path: target_exe.to_string(),
-                                        active_bridge: if py_conn {
-                                            ActiveBridge::PythonFallback
-                                        } else {
-                                            ActiveBridge::None
-                                        },
-                                    });
-                                    ctx.request_repaint();
+                                    if !was_py_conn || !py_conn {
+                                        let _ = event_tx.send(DriverEvent::IpcStatus {
+                                            connected: py_conn,
+                                            terminal_path: target_exe.to_string(),
+                                            active_bridge: if py_conn {
+                                                ActiveBridge::PythonFallback
+                                            } else {
+                                                ActiveBridge::None
+                                            },
+                                        });
+                                        ctx.request_repaint();
+                                    }
                                     ActiveBridge::PythonFallback
                                 } else {
                                     let _ = event_tx.send(DriverEvent::IpcStatus {
@@ -1083,24 +1119,38 @@ impl WorkerBridge {
                     && last_rust_probe.elapsed() >= Duration::from_secs(2)
                 {
                     last_rust_probe = Instant::now();
-                    let _ = activate_bridge(
-                        bridge_mode,
-                        &resolve_rust_target_exe(&target_terminal, &terminals),
-                        &mut py_sidecar,
-                        &mut last_py_spawn_attempt,
-                        &mut py_spawn_err_reported,
-                        &subscribed_symbols,
-                        &mut rust_client,
-                        &mut rust_data_path,
-                        &mut rust_symbols,
-                        &mut rust_positions,
-                        &mut rust_orders,
-                        &mut rust_sym_specs,
-                        &mut rust_m45_cursors,
-                        &mut pending_rust_bars,
-                        &mut last_ticks,
-                        &mut fallback_reported,
-                    );
+                    let resolved_exe = resolve_rust_target_exe(&target_terminal, &terminals);
+                    let pipe_ready = if !resolved_exe.is_empty() {
+                        resolve_mt5_pipe_name(&resolved_exe)
+                            .map(|p| pipe_exists_in_namespace(&p))
+                            .unwrap_or(false)
+                    } else {
+                        terminals.iter().any(|t| {
+                            resolve_mt5_pipe_name(&t.exe_path)
+                                .map(|p| pipe_exists_in_namespace(&p))
+                                .unwrap_or(false)
+                        })
+                    };
+                    if pipe_ready {
+                        let _ = activate_bridge(
+                            bridge_mode,
+                            &resolved_exe,
+                            &mut py_sidecar,
+                            &mut last_py_spawn_attempt,
+                            &mut py_spawn_err_reported,
+                            &subscribed_symbols,
+                            &mut rust_client,
+                            &mut rust_data_path,
+                            &mut rust_symbols,
+                            &mut rust_positions,
+                            &mut rust_orders,
+                            &mut rust_sym_specs,
+                            &mut rust_m45_cursors,
+                            &mut pending_rust_bars,
+                            &mut last_ticks,
+                            &mut fallback_reported,
+                        );
+                    }
                 }
 
                 let mut trigger_pipe_err: Option<String> = None;
@@ -1343,7 +1393,7 @@ impl WorkerBridge {
                                         symbol,
                                         digits: si.digits,
                                         tick_value: si.tick_value,
-                                        tick_size: si.tick_size,
+                                        tick_size: if si.tick_size > 0.0 { si.tick_size } else { si.point },
                                         volume_min: si.volume_min,
                                         volume_max: si.volume_max,
                                         volume_step: si.volume_step,
@@ -1406,14 +1456,17 @@ impl WorkerBridge {
                                     &comment,
                                 )
                             };
+                            if is_pipe_transport_error(&res.error) {
+                                trigger_pipe_err = Some(res.error.clone());
+                            }
                             let _ = event_tx.send(DriverEvent::TradeResult {
                                 request_id,
                                 ok: res.ok,
                                 retcode: res.retcode.max(0) as u32,
-                                deal: res.pos_id.max(0) as u64,
+                                deal: if res.deal > 0 { res.deal as u64 } else { res.pos_id.max(0) as u64 },
                                 order: res.order.max(0) as u64,
-                                price,
-                                volume,
+                                price: if res.price > 0.0 { res.price } else { price },
+                                volume: if res.volume > 0.0 { res.volume } else { volume },
                                 comment: if !res.error.is_empty() {
                                     res.error
                                 } else {
@@ -1433,6 +1486,9 @@ impl WorkerBridge {
                             let c = rust_client.as_mut().unwrap();
                             if let Some(pos) = rust_positions.iter().find(|p| p.ticket == ticket as i64) {
                                 let res = c.modify_sltp(pos.ticket, &pos.symbol, sl, tp);
+                                if is_pipe_transport_error(&res.error) {
+                                    trigger_pipe_err = Some(res.error.clone());
+                                }
                                 let _ = event_tx.send(DriverEvent::TradeResult {
                                     request_id,
                                     ok: res.ok,
@@ -1468,6 +1524,9 @@ impl WorkerBridge {
                             if let Some(ord) = rust_orders.iter().find(|o| o.ticket == ticket as i64) {
                                 let target_price = if price > 0.0 { price } else { ord.open_price };
                                 let res = c.modify_pending(ord.ticket, &ord.symbol, target_price, sl, tp);
+                                if is_pipe_transport_error(&res.error) {
+                                    trigger_pipe_err = Some(res.error.clone());
+                                }
                                 let _ = event_tx.send(DriverEvent::TradeResult {
                                     request_id,
                                     ok: res.ok,
@@ -1508,6 +1567,9 @@ impl WorkerBridge {
                                     30,
                                     MAGIC_MULTI_TRADER,
                                 );
+                                if is_pipe_transport_error(&res.error) {
+                                    trigger_pipe_err = Some(res.error.clone());
+                                }
                                 let _ = event_tx.send(DriverEvent::TradeResult {
                                     request_id,
                                     ok: res.ok,
@@ -1537,6 +1599,9 @@ impl WorkerBridge {
                         {
                             let c = rust_client.as_mut().unwrap();
                             let res = c.cancel_pending(ticket as i64);
+                            if is_pipe_transport_error(&res.error) {
+                                trigger_pipe_err = Some(res.error.clone());
+                            }
                             let _ = event_tx.send(DriverEvent::TradeResult {
                                 request_id,
                                 ok: res.ok,
@@ -1554,6 +1619,13 @@ impl WorkerBridge {
                             fast_sync_until = Instant::now() + Duration::from_secs(2);
                             last_rust_state_sync = Instant::now() - Duration::from_secs(5);
                             ctx.request_repaint();
+                        }
+                        DriverCommand::Ping => {
+                            if rust_client.is_none() {
+                                if let Some(py) = py_sidecar.as_mut() {
+                                    let _ = send_cmd_to_python(&mut py.stdin, &DriverCommand::Ping);
+                                }
+                            }
                         }
                         other => {
                             let rust_owns = rust_client.is_some();
@@ -1833,5 +1905,29 @@ mod tests {
         assert!((bars[0].low - 1.0).abs() < 1e-6);
         assert!((bars[0].close - 1.16).abs() < 1e-6);
         assert_eq!(bars[0].volume, 90);
+    }
+
+    #[test]
+    fn trim_m45_overlap_drops_only_newest_overlap_and_keeps_older_bars() {
+        let base = 1796640300i64 - (1796640300i64 % 2700);
+        // 60 M15 bars = 20 M45 bars, oldest-to-newest.
+        let rates: Vec<BarItem> = (0..60)
+            .map(|i| BarItem {
+                time: base + i * 900,
+                open: 1.0,
+                high: 1.0,
+                low: 1.0,
+                close: 1.0,
+                volume: 1,
+            })
+            .collect();
+        let (mut bars, _) = aggregate_m15_to_m45(&rates, 5, false);
+        assert_eq!(bars.len(), 20);
+        // Previous page ended at cursor 90, and this page backed up by 30 (m15_start = 60).
+        // The newest 30 M15 bars (10 M45 bars) overlap and must be trimmed, leaving the 10 older ones.
+        trim_m45_overlap(&mut bars, &rates, 60, Some(90));
+        assert_eq!(bars.len(), 10);
+        assert_eq!(bars[0].time, base);
+        assert_eq!(bars[9].time, base + 9 * 2700);
     }
 }

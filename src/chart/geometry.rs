@@ -1,8 +1,10 @@
-use chrono::DateTime;
+use chrono::{DateTime, Datelike, Weekday};
 use eframe::egui::{self, Pos2, Rect, Stroke};
 
 use crate::drawings::{ChartPoint, DrawingGeometry, DrawingTool};
+use crate::i18n::Language;
 use crate::protocol::{BarItem, Timeframe};
+use crate::theme::LineStyle;
 use crate::toolbox::AlertCondition;
 
 use super::{ChartState, DragMode, SharedCrosshair};
@@ -11,14 +13,68 @@ pub(crate) fn fmt_price(v: f64, digits: usize) -> String {
     format!("{v:.digits$}")
 }
 
-pub(crate) fn fmt_time(ts: i64, tf: Timeframe) -> String {
+fn tr_weekday(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Mon => "Pazartesi",
+        Weekday::Tue => "Salı",
+        Weekday::Wed => "Çarşamba",
+        Weekday::Thu => "Perşembe",
+        Weekday::Fri => "Cuma",
+        Weekday::Sat => "Cumartesi",
+        Weekday::Sun => "Pazar",
+    }
+}
+
+fn tr_month_full(m: u32) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+        "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+    ];
+    MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
+}
+
+fn tr_month_short(m: u32) -> &'static str {
+    const MONTHS: [&str; 12] = [
+        "Oca", "Şub", "Mar", "Nis", "May", "Haz",
+        "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+    ];
+    MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
+}
+
+pub(crate) fn fmt_time(ts: i64, _tf: Timeframe, lang: Language) -> String {
     let Some(dt) = DateTime::from_timestamp(ts, 0) else {
         return String::new();
     };
-    if tf.seconds() >= 86400 {
-        dt.format("%Y-%m-%d").to_string()
-    } else {
-        dt.format("%m-%d %H:%M").to_string()
+    match lang {
+        Language::English => dt.format("%A %d %B %Y %H:%M").to_string(),
+        Language::Turkish => format!(
+            "{} {:02} {} {} {}",
+            tr_weekday(dt.weekday()),
+            dt.day(),
+            tr_month_full(dt.month()),
+            dt.year(),
+            dt.format("%H:%M")
+        ),
+    }
+}
+
+pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
+    let Some(dt) = DateTime::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    match (tf, lang) {
+        (Timeframe::D1, Language::English) => dt.format("%d %b").to_string(),
+        (Timeframe::D1, Language::Turkish) => {
+            format!("{:02} {}", dt.day(), tr_month_short(dt.month()))
+        }
+        (Timeframe::W1, Language::English) => dt.format("W%V %d %b").to_string(),
+        (Timeframe::W1, Language::Turkish) => format!(
+            "H{:02} {:02} {}",
+            dt.iso_week().week(),
+            dt.day(),
+            tr_month_short(dt.month())
+        ),
+        _ => dt.format("%H:%M").to_string(),
     }
 }
 
@@ -41,14 +97,75 @@ pub(crate) fn nice_step(range: f64, target_ticks: usize) -> f64 {
     nice * mag
 }
 
+pub(crate) fn draw_styled_hline(
+    painter: &egui::Painter,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    stroke: Stroke,
+    style: LineStyle,
+) {
+    match style {
+        LineStyle::Solid => {
+            painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+        }
+        LineStyle::Dashed | LineStyle::Dotted => {
+            let (dash, gap) = match style {
+                LineStyle::Dashed => (6.0, 4.0),
+                LineStyle::Dotted => (2.0, 3.0),
+                LineStyle::Solid => unreachable!(),
+            };
+            let mut x = x0;
+            while x < x1 {
+                let end = (x + dash).min(x1);
+                painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
+                x += dash + gap;
+            }
+        }
+    }
+}
+
 pub(crate) fn draw_dashed_hline(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke: Stroke) {
-    let mut x = x0;
-    let dash = 5.0;
-    let gap = 4.0;
-    while x < x1 {
-        let end = (x + dash).min(x1);
-        painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
-        x += dash + gap;
+    draw_styled_hline(painter, x0, x1, y, stroke, LineStyle::Dashed);
+}
+
+pub(crate) fn draw_dashed_segment(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p1: Pos2,
+    stroke: Stroke,
+) {
+    draw_patterned_segment(painter, p0, p1, stroke, 5.0, 4.0);
+}
+
+pub(crate) fn draw_dotted_segment(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p1: Pos2,
+    stroke: Stroke,
+) {
+    draw_patterned_segment(painter, p0, p1, stroke, 2.0, 3.0);
+}
+
+fn draw_patterned_segment(
+    painter: &egui::Painter,
+    p0: Pos2,
+    p1: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let diff = p1 - p0;
+    let len = diff.length();
+    if len <= 1e-3 {
+        return;
+    }
+    let dir = diff / len;
+    let mut d = 0.0;
+    while d < len {
+        let end = (d + dash).min(len);
+        painter.line_segment([p0 + dir * d, p0 + dir * end], stroke);
+        d += dash + gap;
     }
 }
 

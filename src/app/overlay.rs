@@ -87,9 +87,16 @@ pub(super) fn floating_slide_panel(
                 egui::StrokeKind::Outside,
             );
 
+            let child_rect = match from {
+                SlideFrom::Top => egui::Rect::from_min_max(
+                    target_rect.min + egui::vec2(6.0, 0.0),
+                    target_rect.max,
+                ),
+                SlideFrom::Left | SlideFrom::Right => target_rect.shrink(6.0),
+            };
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(target_rect.shrink(6.0))
+                    .max_rect(child_rect)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             child.set_clip_rect(visible_rect);

@@ -7,7 +7,7 @@ use crate::indicators::{
     find_suspicious_gap, infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars,
 };
 use crate::multi_account::MultiEvent;
-use crate::protocol::{DriverEvent, TickItem};
+use crate::protocol::{DriverCommand, DriverEvent, TickItem};
 use crate::sound;
 use crate::toolbox::AlertCondition;
 
@@ -16,11 +16,14 @@ use super::{clock_now, AdvancedMetaApp};
 
 impl AdvancedMetaApp {
     pub(super) fn evaluate_alerts(&mut self, tick: &TickItem) {
+        if !tick.bid.is_finite() || !tick.ask.is_finite() || tick.bid <= 0.0 || tick.ask <= 0.0 {
+            return;
+        }
         let lang = self.language;
         let mut triggered = Vec::new();
         let spread = tick.ask - tick.bid;
         for alert in &mut self.alerts {
-            if !alert.enabled || alert.symbol != tick.symbol {
+            if !alert.enabled || !alert.symbol.eq_ignore_ascii_case(&tick.symbol) {
                 continue;
             }
             let hit = match alert.condition {
@@ -83,19 +86,28 @@ impl AdvancedMetaApp {
                         self.positions.clear();
                         self.orders.clear();
                         self.exposure.clear();
+                        self.history_fetched_once = false;
+                        self.last_positions_count = 0;
                     }
                 }
                 DriverEvent::Hello(h) => {
                     self.mt5_connected = true;
+                    self.terminal_switching = false;
                     let bridge_tag = self.active_primary_bridge.label();
-                    let msg = connected_account_msg(lang, h.account, &h.broker, &h.trade_mode, bridge_tag);
+                    let msg = if self.hide_sensitive_info {
+                        format!("Connected ({}, {bridge_tag})", h.trade_mode)
+                    } else {
+                        connected_account_msg(lang, h.account, &h.broker, &h.trade_mode, bridge_tag)
+                    };
                     let tag = self.s().tags.mt5_ipc;
                     self.push_log(tag, msg.clone(), true, false);
-                    self.push_mail(
-                        &h.broker,
-                        msg,
-                        connected_account_mail_body(lang, &h.server, &h.currency, h.leverage, &h.terminal_path),
-                    );
+                    if !self.hide_sensitive_info {
+                        self.push_mail(
+                            &h.broker,
+                            msg,
+                            connected_account_mail_body(lang, &h.server, &h.currency, h.leverage, &h.terminal_path),
+                        );
+                    }
                     self.hello = Some(h);
                     for pane in &mut self.panes {
                         pane.has_more_history = true;
@@ -105,11 +117,24 @@ impl AdvancedMetaApp {
                     }
                     self.sync_subscriptions();
                     self.request_all_pane_bars();
+                    if !self.history_fetched_once {
+                        self.history_fetched_once = true;
+                        let req_id = self.next_req_id("chart-hist");
+                        self.worker.send(&DriverCommand::GetHistory {
+                            request_id: req_id,
+                            days: self.history_days,
+                        });
+                    }
                 }
                 DriverEvent::Account(a) => {
-                    self.account = Some(a);
+                    if !self.terminal_switching {
+                        self.account = Some(a);
+                    }
                 }
                 DriverEvent::Tick(t) => {
+                    if self.terminal_switching {
+                        continue;
+                    }
                     if t.time_msc > 0 {
                         let tick_sec = t.time_msc / 1000;
                         let cur = self.current_server_now_sec();
@@ -132,6 +157,7 @@ impl AdvancedMetaApp {
                     self.ticks.insert(t.symbol.clone(), t);
                 }
                 DriverEvent::Bars {
+                    request_id,
                     symbol,
                     timeframe,
                     digits,
@@ -144,67 +170,104 @@ impl AdvancedMetaApp {
                     const GAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
                     for pane in &mut self.panes {
                         if pane.symbol == symbol && pane.timeframe.as_str() == timeframe {
+                            if start_pos == 0
+                                && !request_id.is_empty()
+                                && request_id.starts_with("bars-")
+                                && pane
+                                    .pending_bars_req
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id != &request_id)
+                            {
+                                continue;
+                            }
                             pane.digits = infer_digits(&symbol, Some(digits));
-                            // Either an internal hole inside this chunk, or (for a
-                            // historical start_pos>0 fetch) it coming back
-                            // empty/claiming no more history -- both are most
-                            // likely MT5 still finishing its background history
-                            // sync rather than a real gap/end of history, so both
-                            // get the same bounded self-healing retry below
-                            // instead of being trusted outright.
-                            let mut suspicious = find_suspicious_gap(&bars, pane.timeframe);
+                            let internal_gap = find_suspicious_gap(&bars, pane.timeframe);
+                            let mut history_exhausted = false;
                             if start_pos > 0 {
                                 let added = prepend_historical_bars(&mut pane.bars, bars.clone());
                                 if added == 0 || !has_more {
-                                    suspicious = true;
+                                    history_exhausted = true;
                                 } else {
                                     pane.has_more_history = true;
                                 }
                             } else {
                                 merge_latest_bars(&mut pane.bars, bars.clone());
                                 pane.has_more_history = has_more;
+                                pane.last_verified_bucket = if internal_gap {
+                                    None
+                                } else {
+                                    bars.last().map(|b| b.time)
+                                };
                             }
-                            pane.loading_history = false;
                             pane.pending_bars_req = None;
                             pane.bars_error = None;
 
-                            // Re-request once the deadline passes, so a transient
-                            // sync-in-progress hiccup self-heals without needing
-                            // the user to switch timeframe/symbol to force a
-                            // refetch. Bounded so a real, lasting gap/closure/end
-                            // of history doesn't get retried forever -- once the
-                            // budget runs out, a historical fetch's "no more"
-                            // claim is finally trusted.
+                            let suspicious = internal_gap || history_exhausted;
                             if suspicious {
                                 if pane.gap_retry_count < MAX_GAP_RETRIES && pane.gap_retry.is_none() {
                                     pane.gap_retry =
                                         Some((std::time::Instant::now() + GAP_RETRY_DELAY, start_pos > 0));
                                     pane.gap_retry_count += 1;
                                     pane.loading_history = true;
-                                } else if start_pos > 0 {
-                                    pane.has_more_history = false;
+                                } else if pane.gap_retry.is_none() {
+                                    pane.loading_history = false;
+                                    if history_exhausted {
+                                        pane.has_more_history = false;
+                                    }
                                 }
-                            } else {
+                            } else if pane.gap_retry.is_none() {
+                                pane.loading_history = false;
                                 pane.gap_retry_count = 0;
                             }
                         }
-                        // Magnifier fetch for this pane's lower timeframe (a separate
-                        // GetBars request/response, matched the same way as the main
-                        // bars above -- by symbol+timeframe, not request_id).
+                        // Magnifier fetch for this pane's lower timeframe (initial or older backfill).
                         if pane.symbol == symbol
                             && pane.magnifier_timeframe.is_some_and(|t| t.as_str() == timeframe)
                         {
-                            pane.magnifier_bars = bars.clone();
+                            if start_pos == 0 {
+                                pane.magnifier_bars = bars.clone();
+                            } else {
+                                prepend_historical_bars(&mut pane.magnifier_bars, bars.clone());
+                            }
                             pane.magnifier_loading = false;
                         }
                     }
                 }
-                DriverEvent::Positions { items } => self.positions = items,
-                DriverEvent::Orders { items } => self.orders = items,
-                DriverEvent::Exposure { items } => self.exposure = items,
+                DriverEvent::Positions { items } => {
+                    if self.terminal_switching {
+                        continue;
+                    }
+                    let count_changed = items.len() != self.last_positions_count;
+                    self.last_positions_count = items.len();
+                    self.positions = items;
+                    if count_changed && self.history_fetched_once {
+                        let req_id = self.next_req_id("chart-hist");
+                        self.worker.send(&DriverCommand::GetHistory {
+                            request_id: req_id,
+                            days: self.history_days,
+                        });
+                    }
+                }
+                DriverEvent::Orders { items } => {
+                    if !self.terminal_switching {
+                        self.orders = items;
+                    }
+                }
+                DriverEvent::Exposure { items } => {
+                    if !self.terminal_switching {
+                        self.exposure = items;
+                    }
+                }
                 DriverEvent::History { request_id, deals, orders } => {
+                    if self.terminal_switching {
+                        continue;
+                    }
                     if request_id.starts_with("guardian-") {
-                        self.handle_guardian_history(deals);
+                        if self.guardian_state.pending_guardian_req_id.as_deref()
+                            == Some(request_id.as_str())
+                        {
+                            self.handle_guardian_history(deals);
+                        }
                     } else {
                         self.history_deals = deals;
                         self.history_orders = orders;
@@ -252,24 +315,42 @@ impl AdvancedMetaApp {
                         },
                         summary,
                     );
+                    if ok {
+                        let req_id = self.next_req_id("chart-hist");
+                        self.worker.send(&DriverCommand::GetHistory {
+                            request_id: req_id,
+                            days: self.history_days,
+                        });
+                    }
                 }
                 DriverEvent::Error {
                     request_id,
                     message,
                 } => {
                     for pane in &mut self.panes {
-                        pane.loading_history = false;
-                        if !request_id.is_empty()
+                        let matches_pane = !request_id.is_empty()
                             && pane
                                 .pending_bars_req
                                 .as_ref()
-                                .is_some_and(|(id, _)| id == &request_id)
-                        {
+                                .is_some_and(|(id, _)| id == &request_id);
+                        if request_id.is_empty() || matches_pane {
+                            pane.loading_history = false;
+                            pane.magnifier_loading = false;
+                        }
+                        if matches_pane {
                             pane.bars_error = Some(message.clone());
                             pane.pending_bars_req = None;
                         }
                     }
-                    self.history_loading = false;
+                    if request_id.is_empty() || request_id.starts_with("hist") {
+                        self.history_loading = false;
+                    }
+                    if request_id.is_empty() || request_id.starts_with("news") {
+                        self.news_loading = false;
+                    }
+                    if request_id.is_empty() || request_id.starts_with("cal") {
+                        self.calendar_loading = false;
+                    }
                     let worker_tag = self.s().tags.worker;
                     self.push_log(worker_tag, message, false, true);
                 }
@@ -312,13 +393,24 @@ impl AdvancedMetaApp {
                     self.multi_slots = slots;
                 }
                 MultiEvent::BatchLog { title, results } => {
-                    for r in results {
-                        self.push_log(
-                            &multi_log_tag(lang, &r.label),
-                            format!("{title}: {}", r.message),
-                            r.ok,
-                            !r.ok,
-                        );
+                    for (idx, r) in results.into_iter().enumerate() {
+                        if self.hide_sensitive_info {
+                            let label = format!("Terminal {}", idx + 1);
+                            let status = if r.ok { "OK" } else { "Failed" };
+                            self.push_log(
+                                &multi_log_tag(lang, &label),
+                                format!("{title}: {status}"),
+                                r.ok,
+                                !r.ok,
+                            );
+                        } else {
+                            self.push_log(
+                                &multi_log_tag(lang, &r.label),
+                                format!("{title}: {}", r.message),
+                                r.ok,
+                                !r.ok,
+                            );
+                        }
                     }
                 }
             }

@@ -491,6 +491,8 @@ struct PipeHandle;
 
 pub struct DirectMt5Worker {
     role: String,
+    terminal_path: String,
+    portable: bool,
     pipe: Option<PipeHandle>,
     pub init_account: AccountInfo,
     pub terminal_build: u32,
@@ -622,6 +624,8 @@ impl DirectMt5Worker {
 
         let mut worker = Self {
             role: role.to_string(),
+            terminal_path: terminal_path.to_string(),
+            portable,
             pipe: Some(PipeHandle(handle)),
             init_account: AccountInfo::default(),
             terminal_build: 0,
@@ -1504,6 +1508,18 @@ impl Mt5Worker for AnyMt5Worker {
         match self {
             Self::Rust(w) => w.cancel_pending(order_ticket),
             Self::Python(w) => w.cancel_pending(order_ticket),
+        }
+    }
+
+    fn reconnect(&mut self) -> Result<(), String> {
+        match self {
+            Self::Rust(w) => {
+                w.pipe = None;
+                let fresh = DirectMt5Worker::connect(&w.terminal_path, w.portable, &w.role, 30_000)?;
+                *w = fresh;
+                Ok(())
+            }
+            Self::Python(w) => w.reconnect(),
         }
     }
 

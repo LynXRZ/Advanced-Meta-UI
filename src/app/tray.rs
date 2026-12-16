@@ -5,13 +5,77 @@
 //! is the only way to actually quit while Guardian is on. Mirrors the sibling
 //! `copy_trader` process's tray behavior (same crate, same click/menu/minimize logic).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Arc;
 
 use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 use super::AdvancedMetaApp;
+
+pub(super) fn is_click_through_hotkey_down() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_MENU,
+        };
+        unsafe {
+            (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(b'T' as i32) as u16 & 0x8000) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(super) fn apply_window_overlay_style(
+    ctx: &egui::Context,
+    hwnd: isize,
+    always_on_top: bool,
+    opacity: f32,
+    click_through: bool,
+) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if always_on_top {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    }));
+
+    #[cfg(windows)]
+    {
+        if hwnd != 0 {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
+                WS_EX_LAYERED, WS_EX_TRANSPARENT,
+            };
+            unsafe {
+                let mut ex_style = GetWindowLongW(hwnd as _, GWL_EXSTYLE);
+                let clamped = opacity.clamp(0.20, 1.0);
+                let need_layered = clamped < 0.999 || click_through;
+                if need_layered {
+                    ex_style |= WS_EX_LAYERED as i32;
+                } else {
+                    ex_style &= !(WS_EX_LAYERED as i32);
+                }
+                if click_through {
+                    ex_style |= WS_EX_TRANSPARENT as i32;
+                } else {
+                    ex_style &= !(WS_EX_TRANSPARENT as i32);
+                }
+                SetWindowLongW(hwnd as _, GWL_EXSTYLE, ex_style);
+                if need_layered {
+                    let alpha = (clamped * 255.0).round() as u8;
+                    SetLayeredWindowAttributes(hwnd as _, 0, alpha, LWA_ALPHA);
+                }
+            }
+        }
+    }
+    let _ = (hwnd, opacity, click_through);
+}
 
 pub(super) fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     #[cfg(windows)]
@@ -45,17 +109,62 @@ fn is_window_minimized(hwnd: isize, hidden_to_tray: &AtomicBool) -> bool {
     false
 }
 
-fn restore_window(ctx: &egui::Context, hwnd: isize, hidden_to_tray: &AtomicBool) {
+pub(super) fn start_single_instance_listener(
+    ctx: egui::Context,
+    hwnd: Arc<AtomicIsize>,
+    hidden_to_tray: Arc<AtomicBool>,
+    was_maximized: Arc<AtomicBool>,
+) {
+    #[cfg(windows)]
+    {
+        std::thread::spawn(move || {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+            let name: Vec<u16> = "Local\\AdvancedMetaUI_ShowWindowEvent"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+            if ev.is_null() {
+                return;
+            }
+            loop {
+                let wait = unsafe { WaitForSingleObject(ev, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    let h = hwnd.load(Ordering::SeqCst);
+                    restore_window(&ctx, h, &hidden_to_tray, &was_maximized);
+                } else {
+                    break;
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ctx, hwnd, hidden_to_tray, was_maximized);
+    }
+}
+
+fn restore_window(
+    ctx: &egui::Context,
+    hwnd: isize,
+    hidden_to_tray: &AtomicBool,
+    was_maximized: &AtomicBool,
+) {
     hidden_to_tray.store(false, Ordering::SeqCst);
+    let want_max = was_maximized.load(Ordering::SeqCst);
 
     #[cfg(windows)]
     {
         if hwnd != 0 {
             unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                    IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
                 };
-                if IsIconic(hwnd as _) != 0 {
+                if want_max {
+                    ShowWindow(hwnd as _, SW_SHOWMAXIMIZED);
+                } else if IsIconic(hwnd as _) != 0 {
                     ShowWindow(hwnd as _, SW_RESTORE);
                 } else {
                     ShowWindow(hwnd as _, SW_SHOW);
@@ -68,6 +177,9 @@ fn restore_window(ctx: &egui::Context, hwnd: isize, hidden_to_tray: &AtomicBool)
 
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    if want_max {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    }
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
 }
@@ -113,6 +225,7 @@ impl AdvancedMetaApp {
 
         let ctx_tray = ctx.clone();
         let hidden_tray = self.tray_hidden.clone();
+        let max_tray = self.tray_was_maximized.clone();
         let hwnd_tray = self.tray_hwnd.clone();
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
             TrayIconEvent::Click {
@@ -126,7 +239,7 @@ impl AdvancedMetaApp {
             } => {
                 let h = hwnd_tray.load(Ordering::SeqCst);
                 if is_window_minimized(h, &hidden_tray) {
-                    restore_window(&ctx_tray, h, &hidden_tray);
+                    restore_window(&ctx_tray, h, &hidden_tray, &max_tray);
                 }
             }
             _ => {}
@@ -135,15 +248,16 @@ impl AdvancedMetaApp {
         let ctx_menu = ctx.clone();
         let allow_exit_menu = self.tray_allow_exit.clone();
         let hidden_menu = self.tray_hidden.clone();
+        let max_menu = self.tray_was_maximized.clone();
         let hwnd_menu = self.tray_hwnd.clone();
         MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
             if event.id == show_id {
                 let h = hwnd_menu.load(Ordering::SeqCst);
-                restore_window(&ctx_menu, h, &hidden_menu);
+                restore_window(&ctx_menu, h, &hidden_menu, &max_menu);
             } else if event.id == exit_id {
                 allow_exit_menu.store(true, Ordering::SeqCst);
                 let h = hwnd_menu.load(Ordering::SeqCst);
-                restore_window(&ctx_menu, h, &hidden_menu);
+                restore_window(&ctx_menu, h, &hidden_menu, &max_menu);
                 ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
                 ctx_menu.request_repaint();
             }
@@ -158,7 +272,7 @@ impl AdvancedMetaApp {
         // Don't let the window vanish with no tray icon left to restore it from.
         if self.tray_hidden.load(Ordering::SeqCst) {
             let hwnd = self.tray_hwnd.load(Ordering::SeqCst);
-            restore_window(ctx, hwnd, &self.tray_hidden);
+            restore_window(ctx, hwnd, &self.tray_hidden, &self.tray_was_maximized);
         }
         TrayIconEvent::set_event_handler(None::<fn(TrayIconEvent)>);
         MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
@@ -189,6 +303,7 @@ impl AdvancedMetaApp {
             && ctx.input(|i| i.viewport().close_requested())
             && !self.tray_allow_exit.load(Ordering::SeqCst)
         {
+            self.tray_was_maximized.store(self.window_maximized, Ordering::SeqCst);
             self.tray_hidden.store(true, Ordering::SeqCst);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));

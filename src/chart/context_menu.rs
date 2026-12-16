@@ -19,7 +19,7 @@ pub(crate) fn show_chart_context_menu(
     let m = &lang.strings().setup_menu;
     response.context_menu(|ui| {
         if let Some(setup_id) = hovered_setup {
-            show_setup_menu(ui, state, params, setup_id, out);
+            let _ = render_setup_editor(ui, state, params, setup_id, out, true);
             return;
         }
         if let Some(al) = hovered_alarm {
@@ -87,19 +87,69 @@ pub(crate) fn show_chart_context_menu(
     });
 }
 
-/// Risk/entry config menu for a `DrawingGeometry::TradeSetup`, opened by
-/// right-clicking directly on one of its entry/SL/TP lines. Edits the setup's fields
-/// live, shows the computed lot size / risk / reward, and offers "Place Order(s)"
-/// (builds concrete orders and hands them to `out.place_setup_orders` -- the app
-/// submits each as its own `DriverCommand::PlaceOrder`, then removes the setup drawing
-/// so it can't be clicked again and resubmit the same trade) and "Delete Setup".
-fn show_setup_menu(
+/// Floating quick-edit window shown automatically whenever a `TradeSetup` is on
+/// the chart, letting the user adjust levels, risk, order type (Auto/Market/Limit/Stop),
+/// split entries, extra TPs, and submit or delete the setup without right-clicking.
+pub(super) fn show_setup_quick_window(
+    ui: &egui::Ui,
+    state: &mut ChartState,
+    params: &ChartParams<'_>,
+    plot_rect: egui::Rect,
+    out: &mut ChartOutput,
+) {
+    if !params.is_active {
+        return;
+    }
+    let setup_info = {
+        let list = state.drawings.drawings_for(params.symbol);
+        let from_selected = state.drawings.selected_id.and_then(|sel| {
+            list.iter().find(|d| {
+                d.id == sel && matches!(d.geometry, DrawingGeometry::TradeSetup { .. })
+            })
+        });
+        let target = from_selected.or_else(|| {
+            list.iter()
+                .rev()
+                .find(|d| matches!(d.geometry, DrawingGeometry::TradeSetup { .. }))
+        });
+        target.and_then(|d| match d.geometry {
+            DrawingGeometry::TradeSetup { is_long, .. } => Some((d.id, is_long)),
+            _ => None,
+        })
+    };
+    let Some((setup_id, is_long)) = setup_info else {
+        return;
+    };
+
+    let m = &params.lang.strings().setup_menu;
+    let title = if is_long {
+        m.long_setup_label
+    } else {
+        m.short_setup_label
+    };
+    let default_x = (plot_rect.max.x - 295.0).max(plot_rect.min.x + 12.0);
+    let default_y = plot_rect.min.y + 12.0;
+    egui::Window::new(title)
+        .id(egui::Id::NULL.with("setup_quick_window"))
+        .default_pos(egui::pos2(default_x, default_y))
+        .default_width(280.0)
+        .resizable(false)
+        .collapsible(true)
+        .show(ui.ctx(), |ui| {
+            let _ = render_setup_editor(ui, state, params, setup_id, out, false);
+        });
+}
+
+/// Shared editor body for `DrawingGeometry::TradeSetup` used by both the right-click
+/// context menu and the floating quick-edit window.
+fn render_setup_editor(
     ui: &mut egui::Ui,
     state: &mut ChartState,
     params: &ChartParams<'_>,
     setup_id: u64,
     out: &mut ChartOutput,
-) {
+    close_popup_on_action: bool,
+) -> bool {
     let digits = params.digits;
     let lang = params.lang;
     let m = &lang.strings().setup_menu;
@@ -109,10 +159,10 @@ fn show_setup_menu(
 
     {
         let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) else {
-            return;
+            return false;
         };
         let Some(d) = list.iter_mut().find(|d| d.id == setup_id) else {
-            return;
+            return false;
         };
         let DrawingGeometry::TradeSetup {
             is_long,
@@ -122,14 +172,52 @@ fn show_setup_menu(
             extra_tps,
             risk_mode,
             split_entries,
+            order_type,
             ..
         } = &mut d.geometry
         else {
-            return;
+            return false;
         };
 
-        ui.label(RichText::new(if *is_long { m.long_setup_label } else { m.short_setup_label }).strong());
-        ui.separator();
+        if close_popup_on_action {
+            ui.label(
+                RichText::new(if *is_long {
+                    m.long_setup_label
+                } else {
+                    m.short_setup_label
+                })
+                .strong(),
+            );
+            ui.separator();
+        }
+
+        ui.horizontal(|ui| {
+            let order_lbl = match lang {
+                crate::i18n::Language::English => "Type:",
+                crate::i18n::Language::Turkish => "Tür:",
+            };
+            ui.label(order_lbl);
+            for (kind, lbl) in [
+                (crate::drawings::SetupOrderType::Auto, "Auto"),
+                (crate::drawings::SetupOrderType::Market, "Market"),
+                (crate::drawings::SetupOrderType::Limit, "Limit"),
+                (crate::drawings::SetupOrderType::Stop, "Stop"),
+            ] {
+                if ui.selectable_label(*order_type == kind, lbl).clicked() {
+                    *order_type = kind;
+                    if kind == crate::drawings::SetupOrderType::Market {
+                        if let Some(p) = params
+                            .latest_tick
+                            .map(|t| if *is_long { t.ask } else { t.bid })
+                            .filter(|p| *p > 0.0)
+                            .or_else(|| params.bars.last().map(|b| b.close))
+                        {
+                            *entry_price = p;
+                        }
+                    }
+                }
+            }
+        });
 
         ui.horizontal(|ui| {
             ui.label(m.risk_label);
@@ -150,7 +238,10 @@ fn show_setup_menu(
 
         ui.horizontal(|ui| {
             ui.label(m.entry_label);
-            ui.add(egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits));
+            ui.add_enabled(
+                *order_type != crate::drawings::SetupOrderType::Market,
+                egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits),
+            );
         });
         ui.horizontal(|ui| {
             ui.label(m.sl_label);
@@ -173,6 +264,7 @@ fn show_setup_menu(
         let mut remove_idx = None;
         for (i, (px, pct)) in extra_tps.iter_mut().enumerate() {
             ui.horizontal(|ui| {
+                ui.label(format!("TP{}:", i + 2));
                 ui.add(egui::DragValue::new(px).speed(step).fixed_decimals(digits));
                 ui.add(egui::DragValue::new(pct).speed(1.0).range(0.0..=100.0).suffix("%"));
                 if ui.small_button("x").clicked() {
@@ -184,7 +276,14 @@ fn show_setup_menu(
             extra_tps.remove(i);
         }
         if ui.button(m.add_tp_btn).clicked() {
-            extra_tps.push((*tp_price, 0.0));
+            let base = extra_tps.last().map(|(p, _)| *p).unwrap_or(*tp_price);
+            let offset = ((*tp_price - *entry_price).abs() * 0.25).max(step * 50.0);
+            let next_tp = if *is_long {
+                base + offset
+            } else {
+                (base - offset).max(1e-8)
+            };
+            extra_tps.push((next_tp, 25.0));
         }
 
         ui.separator();
@@ -207,12 +306,14 @@ fn show_setup_menu(
             }
         }
 
-        if ui.button(m.place_orders_btn).clicked() {
-            place = true;
-        }
-        if ui.button(m.delete_setup_btn).clicked() {
-            delete = true;
-        }
+        ui.horizontal(|ui| {
+            if ui.button(m.place_orders_btn).clicked() {
+                place = true;
+            }
+            if ui.button(m.delete_setup_btn).clicked() {
+                delete = true;
+            }
+        });
     }
 
     if place {
@@ -241,10 +342,6 @@ fn show_setup_menu(
                 }
             }
         }
-        // Remove the setup once its orders are actually submitted so it can't be
-        // clicked again by accident and re-submit the same trade a second time; the
-        // real position/pending order is now visible via the app's normal
-        // positions/orders rendering instead.
         if placed_any {
             if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
                 list.retain(|d| d.id != setup_id);
@@ -253,13 +350,22 @@ fn show_setup_menu(
                 state.drawings.selected_id = None;
             }
         }
-        ui.close();
+        if close_popup_on_action {
+            ui.close();
+        }
+        return true;
     }
     if delete {
         if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
             list.retain(|d| d.id != setup_id);
         }
-        state.drawings.selected_id = None;
-        ui.close();
+        if state.drawings.selected_id == Some(setup_id) {
+            state.drawings.selected_id = None;
+        }
+        if close_popup_on_action {
+            ui.close();
+        }
+        return true;
     }
+    false
 }

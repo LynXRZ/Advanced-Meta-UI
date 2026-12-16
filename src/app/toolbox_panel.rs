@@ -194,8 +194,8 @@ impl AdvancedMetaApp {
                             }
                             AlertCondition::SpreadGte => AlertCondition::SpreadGte,
                         };
+                        a.enabled = true;
                     }
-                    a.enabled = true;
                 }
                 save_alerts(&self.alerts);
             }

@@ -328,6 +328,8 @@ pub struct ExposureItem {
 pub struct HistoryDealItem {
     pub ticket: u64,
     pub order: u64,
+    #[serde(default)]
+    pub position_id: u64,
     pub time: i64,
     pub symbol: String,
     pub deal_type: String,

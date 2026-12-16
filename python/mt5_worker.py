@@ -648,7 +648,7 @@ def _attach_sltp_to_position(pos_ticket: int, symbol: str, sl: float, tp: float)
 
 def handle_place_order(cmd: dict[str, Any]) -> None:
     req_id = str(cmd.get("request_id", ""))
-    symbol = str(cmd.get("symbol", "EURUSD"))
+    symbol = _resolve_symbol(str(cmd.get("symbol", "EURUSD")))
     side = str(cmd.get("side", "BUY")).upper()
     kind = str(cmd.get("order_kind", "MARKET")).upper()
     volume = float(cmd.get("volume", 0.01))
@@ -659,6 +659,13 @@ def handle_place_order(cmd: dict[str, Any]) -> None:
 
     mt5.symbol_select(symbol, True)
     sym_info = mt5.symbol_info(symbol)
+    if sym_info is not None:
+        v_min = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
+        v_max = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
+        v_step = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
+        if v_step > 0:
+            steps = round((max(volume, v_min) - v_min) / v_step)
+            volume = round(min(v_max, v_min + steps * v_step), 8)
     tick = mt5.symbol_info_tick(symbol)
     filling = infer_filling_mode(symbol)
     exemode = getattr(sym_info, "trade_exemode", None) if sym_info is not None else None
@@ -702,6 +709,7 @@ def handle_place_order(cmd: dict[str, Any]) -> None:
             two_step = True
             result = mt5.order_send(dict(base_request))
 
+        sltp_err = ""
         if has_stops and result is not None and result.retcode in SUCCESS_RETCODES:
             pos_ticket = _find_opened_position_ticket(symbol, result)
             if pos_ticket is not None:
@@ -709,9 +717,25 @@ def handle_place_order(cmd: dict[str, Any]) -> None:
                     sltp_res = _attach_sltp_to_position(pos_ticket, symbol, sl, tp)
                     if sltp_res is None or sltp_res.retcode not in SUCCESS_RETCODES:
                         err_detail = mt5.last_error() if sltp_res is None else f"{sltp_res.retcode} {sltp_res.comment}"
-                        emit_error(f"Position #{pos_ticket} opened, but SL/TP attach failed: {err_detail}", req_id)
+                        sltp_err = f"Position #{pos_ticket} opened, but SL/TP attach failed: {err_detail}"
             elif two_step:
-                emit_error("Market order filled, but position ticket not yet visible to attach SL/TP", req_id)
+                sltp_err = "Market order filled, but position ticket not yet visible to attach SL/TP"
+
+        if sltp_err:
+            emit(
+                {
+                    "type": "trade_result",
+                    "request_id": req_id,
+                    "ok": False,
+                    "retcode": int(result.retcode) if result is not None else 0,
+                    "deal": int(getattr(result, "deal", 0) or 0) if result is not None else 0,
+                    "order": int(getattr(result, "order", 0) or 0) if result is not None else 0,
+                    "price": float(getattr(result, "price", 0.0) or 0.0) if result is not None else 0.0,
+                    "volume": float(getattr(result, "volume", 0.0) or 0.0) if result is not None else 0.0,
+                    "comment": sltp_err,
+                }
+            )
+            return
 
         send_trade_result(req_id, result, "order_send returned None")
         return
@@ -867,6 +891,7 @@ def handle_get_history(cmd: dict[str, Any]) -> None:
             {
                 "ticket": int(d.ticket),
                 "order": int(d.order),
+                "position_id": int(getattr(d, "position_id", 0) or 0),
                 "time": int(d.time),
                 "symbol": str(d.symbol or ""),
                 "deal_type": DEAL_TYPE_NAMES.get(d.type, str(d.type)),
@@ -1159,6 +1184,8 @@ def main() -> None:
                 new_path = str(cmd.get("path", "")).strip() or None
                 if new_path != terminal_path or not connected:
                     terminal_path = new_path
+                    pending_bar_sync.clear()
+                    deferred_cmds.clear()
                     if connected:
                         mt5.shutdown()
                         connected = False
@@ -1693,8 +1720,14 @@ def run_rpc_mode(args: argparse.Namespace) -> None:
     if args.path:
         kwargs["path"] = args.path
     if not mt5.initialize(**kwargs):
-        emit({"ok": False, "error": f"mt5.initialize failed: {mt5.last_error()}"})
-        sys.exit(2)
+        if not args.portable:
+            kwargs["portable"] = True
+            if not mt5.initialize(**kwargs):
+                emit({"ok": False, "error": f"mt5.initialize failed: {mt5.last_error()}"})
+                sys.exit(2)
+        else:
+            emit({"ok": False, "error": f"mt5.initialize failed: {mt5.last_error()}"})
+            sys.exit(2)
 
     emit({"ok": True})
     try:

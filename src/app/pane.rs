@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32};
 use crate::chart::{normalize_split_weights, ChartLayout, ChartState, MAX_BAR_SPACING, MIN_BAR_SPACING};
 use crate::config::{PaneConfig, SavedDrawing};
 use crate::drawings::ChartDrawing;
-use crate::indicators::infer_digits;
+use crate::indicators::{infer_digits, needs_latest_bar_refresh};
 use crate::protocol::{BarItem, DriverCommand, Timeframe};
 
 use super::side_panels::DEFAULT_WATCHLIST;
@@ -34,6 +34,7 @@ pub(super) struct ChartPane {
     /// genuine gap/closure/end-of-history doesn't get retried forever.
     pub(super) gap_retry: Option<(Instant, bool)>,
     pub(super) gap_retry_count: u32,
+    pub(super) last_verified_bucket: Option<i64>,
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,
     pub(super) last_rect: Option<egui::Rect>,
@@ -42,6 +43,7 @@ pub(super) struct ChartPane {
     /// symbol/timeframe change, not continuously live.
     pub(super) magnifier_bars: Vec<BarItem>,
     pub(super) magnifier_timeframe: Option<Timeframe>,
+    pub(super) magnifier_custom_tf: Option<Timeframe>,
     pub(super) magnifier_loading: bool,
 }
 
@@ -61,11 +63,13 @@ impl ChartPane {
             bars_error: None,
             gap_retry: None,
             gap_retry_count: 0,
+            last_verified_bucket: None,
             symbol_filter: String::new(),
             chart_state: ChartState::default(),
             last_rect: None,
             magnifier_bars: Vec::new(),
             magnifier_timeframe: None,
+            magnifier_custom_tf: None,
             magnifier_loading: false,
         }
     }
@@ -81,6 +85,8 @@ impl ChartPane {
         pane.chart_state.manual_max_price = cfg.manual_max_price;
         pane.chart_state.drawings.lock_tool = cfg.lock_tool;
         pane.chart_state.drawings.show_drawings = cfg.show_drawings;
+        pane.chart_state.drawings.groups_by_symbol = cfg.drawing_groups_by_symbol.clone();
+        pane.chart_state.drawings.hidden_groups = cfg.hidden_drawing_groups.clone();
         for (sym, list) in &cfg.drawings_by_symbol {
             for sd in list {
                 let did = pane.chart_state.drawings.alloc_id();
@@ -96,6 +102,7 @@ impl ChartPane {
                         id: did,
                         color: col,
                         geometry: sd.geometry.clone(),
+                        group: sd.group.clone(),
                     },
                 );
             }
@@ -114,6 +121,7 @@ impl ChartPane {
                         .map(|d| SavedDrawing {
                             color: d.color.to_array(),
                             geometry: d.geometry.clone(),
+                            group: d.group.clone(),
                         })
                         .collect(),
                 );
@@ -132,6 +140,8 @@ impl ChartPane {
             lock_tool: self.chart_state.drawings.lock_tool,
             show_drawings: self.chart_state.drawings.show_drawings,
             drawings_by_symbol,
+            drawing_groups_by_symbol: self.chart_state.drawings.groups_by_symbol.clone(),
+            hidden_drawing_groups: self.chart_state.drawings.hidden_groups.clone(),
         }
     }
 }
@@ -152,6 +162,7 @@ impl AdvancedMetaApp {
             return;
         }
         if !self.mt5_connected {
+            self.panes[pane_idx].loading_history = false;
             if start_pos == 0 {
                 self.panes[pane_idx].bars_error =
                     Some("Waiting for MT5 IPC connection...".into());
@@ -183,7 +194,10 @@ impl AdvancedMetaApp {
         if pane_idx >= self.panes.len() || !self.mt5_connected {
             return;
         }
-        let Some(lower_tf) = self.panes[pane_idx].timeframe.one_step_lower() else {
+        let custom = self.panes[pane_idx]
+            .magnifier_custom_tf
+            .filter(|t| t.seconds() < self.panes[pane_idx].timeframe.seconds());
+        let Some(lower_tf) = custom.or_else(|| self.panes[pane_idx].timeframe.one_step_lower()) else {
             self.panes[pane_idx].magnifier_timeframe = None;
             self.panes[pane_idx].magnifier_bars.clear();
             return;
@@ -196,8 +210,41 @@ impl AdvancedMetaApp {
             request_id: req_id,
             symbol: sym,
             timeframe: lower_tf.as_str().to_string(),
-            count: 300,
+            count: 2000,
             start_pos: 0,
+        });
+    }
+
+    pub(super) fn request_older_magnifier_bars(&mut self, pane_idx: usize, target_ts: i64) {
+        if pane_idx >= self.panes.len() || !self.mt5_connected {
+            return;
+        }
+        let pane = &mut self.panes[pane_idx];
+        if pane.magnifier_loading {
+            return;
+        }
+        let Some(lower_tf) = pane.magnifier_timeframe else {
+            return;
+        };
+        let Some(oldest) = pane.magnifier_bars.first().map(|b| b.time) else {
+            return;
+        };
+        if target_ts >= oldest {
+            return;
+        }
+        let ltf_sec = lower_tf.seconds().max(1);
+        let needed = ((oldest - target_ts) / ltf_sec).max(0) as u32 + 500;
+        let count = needed.clamp(500, 3000);
+        let start_pos = pane.magnifier_bars.len() as u32;
+        let sym = pane.symbol.clone();
+        pane.magnifier_loading = true;
+        let req_id = self.next_req_id("mag-older");
+        self.worker.send(&DriverCommand::GetBars {
+            request_id: req_id,
+            symbol: sym,
+            timeframe: lower_tf.as_str().to_string(),
+            count,
+            start_pos,
         });
     }
 
@@ -212,6 +259,59 @@ impl AdvancedMetaApp {
                 self.panes[idx].timeframe.as_str().to_string(),
             );
             if !requested.contains(&key) {
+                requested.push(key);
+                self.request_pane_bars(idx, 0);
+            }
+        }
+    }
+
+    pub(super) fn verify_pane_candles(&mut self, ctx: &egui::Context) {
+        let minimized_now = ctx.input(|i| i.viewport().minimized == Some(true))
+            || self.tray_hidden.load(std::sync::atomic::Ordering::Relaxed);
+        let just_restored = self.was_window_minimized && !minimized_now;
+        self.was_window_minimized = minimized_now;
+        if minimized_now || !self.mt5_connected {
+            return;
+        }
+
+        if just_restored {
+            for pane in &mut self.panes {
+                pane.last_verified_bucket = None;
+            }
+            self.last_candle_verify_at = Instant::now();
+            self.request_all_pane_bars();
+            return;
+        }
+
+        if self.last_candle_verify_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_candle_verify_at = Instant::now();
+
+        let server_now_sec = self.current_server_now_sec();
+        let mut requested: Vec<(String, String)> = Vec::new();
+        for idx in 0..self.panes.len() {
+            let key = (
+                self.panes[idx].symbol.clone(),
+                self.panes[idx].timeframe.as_str().to_string(),
+            );
+            if requested.contains(&key) {
+                continue;
+            }
+            let pending_fresh = self.panes[idx]
+                .pending_bars_req
+                .as_ref()
+                .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5));
+            if pending_fresh {
+                continue;
+            }
+            let pane = &self.panes[idx];
+            if needs_latest_bar_refresh(
+                &pane.bars,
+                server_now_sec,
+                pane.timeframe,
+                pane.last_verified_bucket,
+            ) {
                 requested.push(key);
                 self.request_pane_bars(idx, 0);
             }
@@ -241,7 +341,10 @@ impl AdvancedMetaApp {
             pane.bars_error = None;
             pane.gap_retry = None;
             pane.gap_retry_count = 0;
+            pane.last_verified_bucket = None;
             pane.bars.clear();
+            pane.magnifier_bars.clear();
+            pane.magnifier_loading = false;
             if changed_sym {
                 pane.chart_state.auto_price_scale = true;
             }
@@ -428,5 +531,93 @@ impl AdvancedMetaApp {
         self.hover_popup_rect = None;
         self.chart_layout = ChartLayout::for_count(self.panes.len());
         self.ensure_chart_grid_weights();
+    }
+
+    pub(super) fn switch_chart_tab(&mut self, new_idx: usize) {
+        if new_idx >= self.chart_tabs.len() || new_idx == self.active_chart_tab {
+            return;
+        }
+        let cur_idx = self.active_chart_tab;
+        self.chart_tabs[cur_idx].chart_layout = self.chart_layout;
+        self.chart_tabs[cur_idx].chart_row_weights = std::mem::take(&mut self.chart_row_weights);
+        self.chart_tabs[cur_idx].chart_col_weights = std::mem::take(&mut self.chart_col_weights);
+        self.chart_tabs[cur_idx].panes = std::mem::take(&mut self.panes);
+        self.chart_tabs[cur_idx].active_pane = self.active_pane;
+        self.chart_tabs[cur_idx].layout_pane_cache = std::mem::take(&mut self.layout_pane_cache);
+
+        let next = &mut self.chart_tabs[new_idx];
+        self.chart_layout = next.chart_layout;
+        self.chart_row_weights = std::mem::take(&mut next.chart_row_weights);
+        self.chart_col_weights = std::mem::take(&mut next.chart_col_weights);
+        self.panes = std::mem::take(&mut next.panes);
+        self.active_pane = next.active_pane.min(self.panes.len().saturating_sub(1));
+        self.layout_pane_cache = std::mem::take(&mut next.layout_pane_cache);
+        self.active_chart_tab = new_idx;
+
+        self.ensure_chart_grid_weights();
+        self.hover_row_weights = self.chart_row_weights.clone();
+        self.hover_col_weights = self.chart_col_weights.clone();
+        self.last_hovered_pane = None;
+        self.hover_popup_pane = None;
+        self.hover_popup_rect = None;
+        self.renaming_chart_tab = None;
+
+        self.sync_subscriptions();
+        self.request_all_pane_bars();
+    }
+
+    pub(super) fn add_chart_tab(&mut self) {
+        let mut n = 1usize;
+        let name = loop {
+            let candidate = format!("Group {n}");
+            if !self.chart_tabs.iter().any(|t| t.name == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let sym = self.active_symbol().to_string();
+        let tf = self.active_timeframe();
+        let id = self.next_id;
+        self.next_id += 1;
+        let pane = ChartPane::new(id, sym, tf);
+        self.chart_tabs.push(super::ChartTabState {
+            name,
+            chart_layout: crate::chart::ChartLayout::Single,
+            chart_row_weights: vec![1.0],
+            chart_col_weights: vec![vec![1.0]],
+            panes: vec![pane],
+            active_pane: 0,
+            layout_pane_cache: Vec::new(),
+        });
+        let new_idx = self.chart_tabs.len() - 1;
+        self.switch_chart_tab(new_idx);
+    }
+
+    pub(super) fn close_chart_tab(&mut self, idx: usize) {
+        if self.chart_tabs.len() <= 1 || idx >= self.chart_tabs.len() {
+            return;
+        }
+        if idx == self.active_chart_tab {
+            let next_idx = if idx + 1 < self.chart_tabs.len() {
+                idx + 1
+            } else {
+                idx - 1
+            };
+            self.switch_chart_tab(next_idx);
+        }
+        self.chart_tabs.remove(idx);
+        if idx < self.active_chart_tab {
+            self.active_chart_tab = self.active_chart_tab.saturating_sub(1);
+        }
+        self.renaming_chart_tab = None;
+    }
+
+    pub(super) fn rename_chart_tab(&mut self, idx: usize, new_name: &str) {
+        let trimmed = new_name.trim();
+        if !trimmed.is_empty() {
+            if let Some(tab) = self.chart_tabs.get_mut(idx) {
+                tab.name = trimmed.to_string();
+            }
+        }
     }
 }

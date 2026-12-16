@@ -24,6 +24,111 @@ impl AppTheme {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LineStyle {
+    Solid,
+    #[default]
+    Dashed,
+    Dotted,
+}
+
+impl LineStyle {
+    pub const ALL: [LineStyle; 3] = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted];
+}
+
+fn rgba_to_c32(c: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+fn c32_to_rgba(c: Color32) -> [u8; 4] {
+    c.to_srgba_unmultiplied()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeConfig {
+    pub enabled: bool,
+    pub up_body: [u8; 4],
+    pub down_body: [u8; 4],
+    pub up_border: [u8; 4],
+    pub down_border: [u8; 4],
+    pub up_wick: [u8; 4],
+    pub down_wick: [u8; 4],
+    pub candle_border_width: f32,
+
+    pub chart_bg: [u8; 4],
+    pub chart_grid: [u8; 4],
+    pub axis_text: [u8; 4],
+    pub crosshair_stroke: [u8; 4],
+    pub bid_line: [u8; 4],
+    pub line_series: [u8; 4],
+    pub ema20: [u8; 4],
+    pub ema50: [u8; 4],
+
+    pub tab_active_bg: [u8; 4],
+    pub tab_inactive_bg: [u8; 4],
+    pub tab_active_fg: [u8; 4],
+    pub tab_accent: [u8; 4],
+
+    pub alarm_color: [u8; 4],
+    pub alarm_line_style: LineStyle,
+
+    pub entry_buy_color: [u8; 4],
+    pub entry_sell_color: [u8; 4],
+    pub entry_line_style: LineStyle,
+    pub sl_color: [u8; 4],
+    pub sl_line_style: LineStyle,
+    pub tp_color: [u8; 4],
+    pub tp_line_style: LineStyle,
+    pub pending_order_color: [u8; 4],
+    pub pending_line_style: LineStyle,
+}
+
+impl Default for CustomThemeConfig {
+    fn default() -> Self {
+        Self::from_theme(AppTheme::Dark)
+    }
+}
+
+impl CustomThemeConfig {
+    pub fn from_theme(theme: AppTheme) -> Self {
+        let p = ThemePalette::for_theme(theme);
+        Self {
+            enabled: false,
+            up_body: c32_to_rgba(p.up_candle),
+            down_body: c32_to_rgba(p.down_candle),
+            up_border: c32_to_rgba(p.up_border),
+            down_border: c32_to_rgba(p.down_border),
+            up_wick: c32_to_rgba(p.up_wick),
+            down_wick: c32_to_rgba(p.down_wick),
+            candle_border_width: p.candle_border_width,
+            chart_bg: c32_to_rgba(p.chart_bg),
+            chart_grid: c32_to_rgba(p.chart_grid),
+            axis_text: c32_to_rgba(p.axis_text),
+            crosshair_stroke: c32_to_rgba(p.crosshair_stroke),
+            bid_line: c32_to_rgba(p.bid_line),
+            line_series: c32_to_rgba(p.line_series),
+            ema20: c32_to_rgba(p.ema20),
+            ema50: c32_to_rgba(p.ema50),
+            tab_active_bg: c32_to_rgba(p.tab_active_bg),
+            tab_inactive_bg: c32_to_rgba(p.tab_inactive_bg),
+            tab_active_fg: c32_to_rgba(p.tab_active_fg),
+            tab_accent: c32_to_rgba(p.tab_accent),
+            alarm_color: c32_to_rgba(p.alarm_line),
+            alarm_line_style: p.alarm_line_style,
+            entry_buy_color: c32_to_rgba(p.entry_buy_line),
+            entry_sell_color: c32_to_rgba(p.entry_sell_line),
+            entry_line_style: p.entry_line_style,
+            sl_color: c32_to_rgba(p.sl_line),
+            sl_line_style: p.sl_line_style,
+            tp_color: c32_to_rgba(p.tp_line),
+            tp_line_style: p.tp_line_style,
+            pending_order_color: c32_to_rgba(p.pending_order),
+            pending_line_style: p.pending_line_style,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {
     pub is_dark: bool,
@@ -60,12 +165,30 @@ pub struct ThemePalette {
 
     pub up_candle: Color32,
     pub down_candle: Color32,
+    pub up_border: Color32,
+    pub down_border: Color32,
+    pub up_wick: Color32,
+    pub down_wick: Color32,
+    pub candle_border_width: f32,
     pub line_series: Color32,
     pub ema20: Color32,
     pub ema50: Color32,
     pub pending_order: Color32,
+    pub pending_line_style: LineStyle,
+    pub entry_buy_line: Color32,
+    pub entry_sell_line: Color32,
+    pub entry_line_style: LineStyle,
     pub sl_line: Color32,
+    pub sl_line_style: LineStyle,
     pub tp_line: Color32,
+    pub tp_line_style: LineStyle,
+    pub alarm_line: Color32,
+    pub alarm_line_style: LineStyle,
+
+    pub tab_active_bg: Color32,
+    pub tab_inactive_bg: Color32,
+    pub tab_active_fg: Color32,
+    pub tab_accent: Color32,
 
     pub auto_pill_bg_on: Color32,
     pub auto_pill_bg_off: Color32,
@@ -96,6 +219,48 @@ impl ThemePalette {
             AppTheme::Dark => Self::dark(),
             AppTheme::Light => Self::light(),
         }
+    }
+
+    pub fn for_theme_with_custom(theme: AppTheme, custom: &CustomThemeConfig) -> Self {
+        let mut pal = Self::for_theme(theme);
+        if !custom.enabled {
+            return pal;
+        }
+        pal.up_candle = rgba_to_c32(custom.up_body);
+        pal.down_candle = rgba_to_c32(custom.down_body);
+        pal.up_border = rgba_to_c32(custom.up_border);
+        pal.down_border = rgba_to_c32(custom.down_border);
+        pal.up_wick = rgba_to_c32(custom.up_wick);
+        pal.down_wick = rgba_to_c32(custom.down_wick);
+        pal.candle_border_width = custom.candle_border_width.clamp(0.0, 3.0);
+
+        pal.chart_bg = rgba_to_c32(custom.chart_bg);
+        pal.chart_grid = rgba_to_c32(custom.chart_grid);
+        pal.axis_text = rgba_to_c32(custom.axis_text);
+        pal.crosshair_stroke = rgba_to_c32(custom.crosshair_stroke);
+        pal.bid_line = rgba_to_c32(custom.bid_line);
+        pal.line_series = rgba_to_c32(custom.line_series);
+        pal.ema20 = rgba_to_c32(custom.ema20);
+        pal.ema50 = rgba_to_c32(custom.ema50);
+
+        pal.tab_active_bg = rgba_to_c32(custom.tab_active_bg);
+        pal.tab_inactive_bg = rgba_to_c32(custom.tab_inactive_bg);
+        pal.tab_active_fg = rgba_to_c32(custom.tab_active_fg);
+        pal.tab_accent = rgba_to_c32(custom.tab_accent);
+
+        pal.alarm_line = rgba_to_c32(custom.alarm_color);
+        pal.alarm_line_style = custom.alarm_line_style;
+
+        pal.entry_buy_line = rgba_to_c32(custom.entry_buy_color);
+        pal.entry_sell_line = rgba_to_c32(custom.entry_sell_color);
+        pal.entry_line_style = custom.entry_line_style;
+        pal.sl_line = rgba_to_c32(custom.sl_color);
+        pal.sl_line_style = custom.sl_line_style;
+        pal.tp_line = rgba_to_c32(custom.tp_color);
+        pal.tp_line_style = custom.tp_line_style;
+        pal.pending_order = rgba_to_c32(custom.pending_order_color);
+        pal.pending_line_style = custom.pending_line_style;
+        pal
     }
 
     pub fn dark() -> Self {
@@ -134,12 +299,30 @@ impl ThemePalette {
 
             up_candle: Color32::from_rgb(34, 197, 94),
             down_candle: Color32::from_rgb(239, 68, 68),
+            up_border: Color32::from_rgb(34, 197, 94),
+            down_border: Color32::from_rgb(239, 68, 68),
+            up_wick: Color32::from_rgb(34, 197, 94),
+            down_wick: Color32::from_rgb(239, 68, 68),
+            candle_border_width: 1.0,
             line_series: Color32::from_rgb(56, 189, 248),
             ema20: Color32::from_rgb(56, 189, 248),
             ema50: Color32::from_rgb(245, 158, 11),
             pending_order: Color32::from_rgb(168, 85, 247),
+            pending_line_style: LineStyle::Dashed,
+            entry_buy_line: Color32::from_rgb(34, 197, 94),
+            entry_sell_line: Color32::from_rgb(239, 68, 68),
+            entry_line_style: LineStyle::Solid,
             sl_line: Color32::from_rgb(249, 115, 22),
+            sl_line_style: LineStyle::Dashed,
             tp_line: Color32::from_rgb(56, 189, 248),
+            tp_line_style: LineStyle::Dashed,
+            alarm_line: Color32::from_rgb(245, 158, 11),
+            alarm_line_style: LineStyle::Dashed,
+
+            tab_active_bg: Color32::from_rgb(11, 14, 20),
+            tab_inactive_bg: Color32::TRANSPARENT,
+            tab_active_fg: Color32::WHITE,
+            tab_accent: Color32::from_rgb(56, 189, 248),
 
             auto_pill_bg_on: Color32::from_rgba_unmultiplied(56, 189, 248, 40),
             auto_pill_bg_off: Color32::from_rgb(30, 41, 59),
@@ -201,12 +384,30 @@ impl ThemePalette {
 
             up_candle: Color32::from_rgb(22, 163, 74),
             down_candle: Color32::from_rgb(220, 38, 38),
+            up_border: Color32::from_rgb(22, 163, 74),
+            down_border: Color32::from_rgb(220, 38, 38),
+            up_wick: Color32::from_rgb(22, 163, 74),
+            down_wick: Color32::from_rgb(220, 38, 38),
+            candle_border_width: 1.0,
             line_series: Color32::from_rgb(2, 132, 199),
             ema20: Color32::from_rgb(2, 132, 199),
             ema50: Color32::from_rgb(217, 119, 6),
             pending_order: Color32::from_rgb(147, 51, 234),
+            pending_line_style: LineStyle::Dashed,
+            entry_buy_line: Color32::from_rgb(22, 163, 74),
+            entry_sell_line: Color32::from_rgb(220, 38, 38),
+            entry_line_style: LineStyle::Solid,
             sl_line: Color32::from_rgb(234, 88, 12),
+            sl_line_style: LineStyle::Dashed,
             tp_line: Color32::from_rgb(2, 132, 199),
+            tp_line_style: LineStyle::Dashed,
+            alarm_line: Color32::from_rgb(217, 119, 6),
+            alarm_line_style: LineStyle::Dashed,
+
+            tab_active_bg: Color32::from_rgb(255, 255, 255),
+            tab_inactive_bg: Color32::TRANSPARENT,
+            tab_active_fg: Color32::from_rgb(15, 23, 42),
+            tab_accent: Color32::from_rgb(2, 132, 199),
 
             auto_pill_bg_on: Color32::from_rgba_unmultiplied(2, 132, 199, 34),
             auto_pill_bg_off: Color32::from_rgb(226, 232, 240),

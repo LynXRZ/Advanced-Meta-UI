@@ -37,6 +37,40 @@ pub fn compute_ema(bars: &[BarItem], period: usize) -> Vec<Option<f64>> {
     out
 }
 
+pub fn bar_bucket_time(sec: i64, tf: Timeframe) -> i64 {
+    let tf_sec = tf.seconds().max(1);
+    if tf == Timeframe::W1 {
+        // Unix epoch 1970-01-01 was a Thursday; shift by 3 days so weekly
+        // candles align to Monday 00:00 UTC instead of Thursday 00:00 UTC.
+        const THREE_DAYS: i64 = 3 * 86_400;
+        (sec + THREE_DAYS).div_euclid(tf_sec) * tf_sec - THREE_DAYS
+    } else {
+        sec.div_euclid(tf_sec) * tf_sec
+    }
+}
+
+pub fn needs_latest_bar_refresh(
+    bars: &[BarItem],
+    server_now_sec: i64,
+    tf: Timeframe,
+    last_verified_bucket: Option<i64>,
+) -> bool {
+    if bars.is_empty() {
+        return true;
+    }
+    if server_now_sec > 0 {
+        let expected = bar_bucket_time(server_now_sec, tf);
+        if bars.last().is_none_or(|b| b.time < expected) {
+            return true;
+        }
+        if last_verified_bucket != Some(expected) {
+            return true;
+        }
+    }
+    let tail_start = bars.len().saturating_sub(32);
+    find_suspicious_gap(&bars[tail_start..], tf)
+}
+
 pub fn merge_tick_into_bars(
     bars: &mut Vec<BarItem>,
     price: f64,
@@ -44,9 +78,8 @@ pub fn merge_tick_into_bars(
     time_msc: i64,
     tf: Timeframe,
 ) {
-    let tf_sec = tf.seconds();
     let tick_sec = time_msc / 1000;
-    let bucket_time = (tick_sec / tf_sec) * tf_sec;
+    let bucket_time = bar_bucket_time(tick_sec, tf);
 
     if let Some(last) = bars.last_mut() {
         if bucket_time > last.time {
@@ -58,7 +91,7 @@ pub fn merge_tick_into_bars(
                 close: price,
                 volume: tick_volume.max(1),
             });
-        } else {
+        } else if bucket_time == last.time {
             last.high = last.high.max(price);
             last.low = last.low.min(price);
             last.close = price;
@@ -92,7 +125,18 @@ const SUSPICIOUS_GAP_MULTIPLE: i64 = 3;
 pub fn find_suspicious_gap(bars: &[BarItem], tf: Timeframe) -> bool {
     let tf_sec = tf.seconds().max(1);
     let threshold = tf_sec * SUSPICIOUS_GAP_MULTIPLE;
-    bars.windows(2).any(|w| w[1].time - w[0].time > threshold)
+    // Standard forex/CFD weekend closure (~48-52h) is normal on intraday TFs;
+    // don't treat a ~46h-54h weekend jump as a missing-sync hole.
+    bars.windows(2).any(|w| {
+        let dt = w[1].time - w[0].time;
+        if dt <= threshold {
+            return false;
+        }
+        if tf_sec <= 43_200 && (46 * 3600..=54 * 3600).contains(&dt) {
+            return false;
+        }
+        true
+    })
 }
 
 fn merge_bars_ordered(existing: &mut Vec<BarItem>, incoming: Vec<BarItem>, existing_wins: bool) -> usize {
@@ -132,6 +176,128 @@ pub fn prepend_historical_bars(existing: &mut Vec<BarItem>, incoming: Vec<BarIte
 
 pub fn merge_latest_bars(existing: &mut Vec<BarItem>, incoming: Vec<BarItem>) {
     merge_bars_ordered(existing, incoming, false);
+}
+
+/// Converts standard OHLC `bars` into Renko bricks.
+/// When `brick_size_override <= 0.0`, an automatic brick size is derived from recent ATR.
+pub fn build_renko_bars(bars: &[BarItem], digits: usize, brick_size_override: f64) -> Vec<BarItem> {
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let min_step = 10.0_f64.powi(-(digits.min(8) as i32));
+    let brick_size = if brick_size_override.is_finite() && brick_size_override > 0.0 {
+        brick_size_override.max(min_step)
+    } else {
+        let start = bars.len().saturating_sub(50);
+        let mut tr_sum = 0.0;
+        let mut tr_cnt = 0usize;
+        for i in start..bars.len() {
+            let b = &bars[i];
+            let tr = if i == 0 {
+                (b.high - b.low).abs()
+            } else {
+                let pc = bars[i - 1].close;
+                (b.high - b.low)
+                    .abs()
+                    .max((b.high - pc).abs())
+                    .max((b.low - pc).abs())
+            };
+            if tr.is_finite() && tr > 0.0 {
+                tr_sum += tr;
+                tr_cnt += 1;
+            }
+        }
+        let raw_atr = if tr_cnt > 0 {
+            tr_sum / tr_cnt as f64
+        } else {
+            min_step * 10.0
+        };
+        ((raw_atr / min_step).round().max(1.0)) * min_step
+    };
+
+    const MAX_BRICKS_TOTAL: usize = 5000;
+    const MAX_BRICKS_PER_BAR: usize = 200;
+
+    let mut out = Vec::with_capacity(bars.len().min(MAX_BRICKS_TOTAL));
+    let mut anchor = (bars[0].open / brick_size).round() * brick_size;
+    let mut dir: i8 = 0;
+
+    for b in bars {
+        if !b.close.is_finite() {
+            continue;
+        }
+        let mut emitted = 0usize;
+        let mut vol_left = b.volume;
+        loop {
+            if out.len() >= MAX_BRICKS_TOTAL || emitted >= MAX_BRICKS_PER_BAR {
+                break;
+            }
+            if dir >= 0 && b.close >= anchor + brick_size {
+                let open = anchor;
+                let close = anchor + brick_size;
+                out.push(BarItem {
+                    time: b.time,
+                    open,
+                    high: close,
+                    low: open,
+                    close,
+                    volume: vol_left,
+                });
+                vol_left = 0;
+                anchor = close;
+                dir = 1;
+                emitted += 1;
+            } else if dir == -1 && b.close >= anchor + 2.0 * brick_size {
+                let open = anchor + brick_size;
+                let close = anchor + 2.0 * brick_size;
+                out.push(BarItem {
+                    time: b.time,
+                    open,
+                    high: close,
+                    low: open,
+                    close,
+                    volume: vol_left,
+                });
+                vol_left = 0;
+                anchor = close;
+                dir = 1;
+                emitted += 1;
+            } else if dir <= 0 && b.close <= anchor - brick_size {
+                let open = anchor;
+                let close = anchor - brick_size;
+                out.push(BarItem {
+                    time: b.time,
+                    open,
+                    high: open,
+                    low: close,
+                    close,
+                    volume: vol_left,
+                });
+                vol_left = 0;
+                anchor = close;
+                dir = -1;
+                emitted += 1;
+            } else if dir == 1 && b.close <= anchor - 2.0 * brick_size {
+                let open = anchor - brick_size;
+                let close = anchor - 2.0 * brick_size;
+                out.push(BarItem {
+                    time: b.time,
+                    open,
+                    high: open,
+                    low: close,
+                    close,
+                    volume: vol_left,
+                });
+                vol_left = 0;
+                anchor = close;
+                dir = -1;
+                emitted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -185,5 +351,40 @@ mod tests {
 
         assert!(!find_suspicious_gap(&[], tf));
         assert!(!find_suspicious_gap(&[bar(0)], tf));
+    }
+
+    #[test]
+    fn build_renko_bars_emits_up_and_reversal_bricks() {
+        let bars = vec![
+            BarItem { time: 100, open: 1.000, high: 1.012, low: 1.000, close: 1.012, volume: 10 },
+            BarItem { time: 200, open: 1.012, high: 1.022, low: 1.010, close: 1.021, volume: 12 },
+            BarItem { time: 300, open: 1.021, high: 1.021, low: 0.999, close: 0.999, volume: 15 },
+        ];
+        let renko = build_renko_bars(&bars, 3, 0.010);
+        assert_eq!(renko.len(), 3);
+        assert!((renko[0].open - 1.000).abs() < 1e-6);
+        assert!((renko[0].close - 1.010).abs() < 1e-6);
+        assert!((renko[1].open - 1.010).abs() < 1e-6);
+        assert!((renko[1].close - 1.020).abs() < 1e-6);
+        assert!((renko[2].open - 1.010).abs() < 1e-6);
+        assert!((renko[2].close - 1.000).abs() < 1e-6);
+    }
+
+    #[test]
+    fn needs_latest_bar_refresh_detects_missing_and_boundary_bars() {
+        let tf = Timeframe::M5;
+        let step = tf.seconds();
+        let bar = |time: i64| BarItem { time, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 5 };
+
+        assert!(needs_latest_bar_refresh(&[], step * 10, tf, None));
+
+        let bars = vec![bar(step * 8), bar(step * 9)];
+        // Current server bucket is step*10, but bars only reach step*9.
+        assert!(needs_latest_bar_refresh(&bars, step * 10 + 5, tf, Some(step * 9)));
+
+        // Even if a tick created step*10, we verify once with MT5 for that bucket.
+        let with_cur = vec![bar(step * 8), bar(step * 9), bar(step * 10)];
+        assert!(needs_latest_bar_refresh(&with_cur, step * 10 + 5, tf, Some(step * 9)));
+        assert!(!needs_latest_bar_refresh(&with_cur, step * 10 + 5, tf, Some(step * 10)));
     }
 }
