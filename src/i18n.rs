@@ -217,6 +217,7 @@ pub struct MenuStrings {
     pub charts_bar_chart: &'static str,
     pub charts_candlesticks: &'static str,
     pub charts_line_chart: &'static str,
+    pub charts_renko_chart: &'static str,
     pub charts_timeframes: &'static str,
     pub charts_m45_synthetic: &'static str,
     pub charts_templates: &'static str,
@@ -367,6 +368,7 @@ const MENU_EN: MenuStrings = MenuStrings {
     charts_bar_chart: "Bar Chart",
     charts_candlesticks: "Candlesticks",
     charts_line_chart: "Line Chart",
+    charts_renko_chart: "Renko",
     charts_timeframes: "Timeframes",
     charts_m45_synthetic: "M45 (Synthetic)",
     charts_templates: "Templates",
@@ -513,6 +515,7 @@ const MENU_TR: MenuStrings = MenuStrings {
     charts_bar_chart: "Çubuk Grafik",
     charts_candlesticks: "Mum Grafiği",
     charts_line_chart: "Çizgi Grafik",
+    charts_renko_chart: "Renko",
     charts_timeframes: "Zaman Dilimleri",
     charts_m45_synthetic: "M45 (Sentetik)",
     charts_templates: "Şablonlar",
@@ -568,11 +571,13 @@ pub struct ShellStrings {
     pub toolbar_layout_hover: &'static str,
 
     pub rail_watchlist_hover: &'static str,
+    pub rail_drawings_hover: &'static str,
     pub rail_alarms_hover: &'static str,
     pub rail_accounts_hover: &'static str,
     pub rail_guardian_hover: &'static str,
 
     pub drawer_watchlist_title: &'static str,
+    pub drawer_drawings_title: &'static str,
     pub drawer_alarms_title: &'static str,
     pub drawer_accounts_title: &'static str,
     pub drawer_guardian_title: &'static str,
@@ -596,11 +601,13 @@ const SHELL_EN: ShellStrings = ShellStrings {
     toolbar_layout_hover: "Split chart screen into 1-8 independent sections",
 
     rail_watchlist_hover: "Watchlist (Ctrl+M)",
+    rail_drawings_hover: "Drawings",
     rail_alarms_hover: "Alarms / Price Alerts",
     rail_accounts_hover: "Multi-Account MT5 Pipes (Simultaneous Trading)",
     rail_guardian_hover: "Guardian (Account Loss Protection)",
 
     drawer_watchlist_title: "WATCHLIST",
+    drawer_drawings_title: "DRAWINGS",
     drawer_alarms_title: "ALARMS",
     drawer_accounts_title: "MULTI-ACCOUNTS",
     drawer_guardian_title: "GUARDIAN",
@@ -624,11 +631,13 @@ const SHELL_TR: ShellStrings = ShellStrings {
     toolbar_layout_hover: "Grafik ekranını 1-8 bağımsız bölüme ayır",
 
     rail_watchlist_hover: "İzleme Listesi (Ctrl+M)",
+    rail_drawings_hover: "Çizimler",
     rail_alarms_hover: "Alarmlar / Fiyat Uyarıları",
     rail_accounts_hover: "Çok Hesaplı MT5 Bağlantıları (Eşzamanlı İşlem)",
     rail_guardian_hover: "Guardian (Hesap Zarar Koruması)",
 
     drawer_watchlist_title: "İZLEME LİSTESİ",
+    drawer_drawings_title: "ÇİZİMLER",
     drawer_alarms_title: "ALARMLAR",
     drawer_accounts_title: "ÇOK HESAP",
     drawer_guardian_title: "GUARDIAN",
@@ -677,7 +686,7 @@ pub fn status_balance_line(
             format!("Bal {balance:.2} {currency}   Eq {equity:.2}   Free {free_margin:.2}")
         }
         Language::Turkish => {
-            format!("Bakiye {balance:.2} {currency}   Özkaynak {equity:.2}   Boş Marjin {free_margin:.2}")
+            format!("Bakiye {balance:.2} {currency}   Varlık {equity:.2}   Serbest Teminat {free_margin:.2}")
         }
     }
 }
@@ -697,6 +706,11 @@ pub fn status_pl_line(lang: Language, profit: f64) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsStrings {
     pub window_title: &'static str,
+    pub tab_general: &'static str,
+    pub tab_theme: &'static str,
+    pub tab_chart: &'static str,
+    pub tab_workspace: &'static str,
+    pub tab_connection: &'static str,
     pub theme_heading: &'static str,
     pub theme_dark_label: &'static str,
     pub theme_light_label: &'static str,
@@ -706,6 +720,10 @@ pub struct SettingsStrings {
     pub style_bars: &'static str,
     pub style_candles: &'static str,
     pub style_line: &'static str,
+    pub style_renko: &'static str,
+    pub renko_brick_size_label: &'static str,
+    pub renko_brick_size_hover: &'static str,
+    pub renko_auto_hint: &'static str,
     pub show_grid: &'static str,
     pub show_volume: &'static str,
     pub show_ema20: &'static str,
@@ -718,6 +736,8 @@ pub struct SettingsStrings {
     pub chart_hover_style_hover: &'static str,
     pub hover_style_classic: &'static str,
     pub hover_style_popup: &'static str,
+    pub chart_hover_deadzone_label: &'static str,
+    pub chart_hover_deadzone_hover: &'static str,
     pub auto_scroll: &'static str,
     pub chart_shift: &'static str,
     pub workspace_panels_heading: &'static str,
@@ -738,6 +758,11 @@ pub struct SettingsStrings {
 
 const SETTINGS_EN: SettingsStrings = SettingsStrings {
     window_title: "Settings",
+    tab_general: "General",
+    tab_theme: "Theme",
+    tab_chart: "Chart",
+    tab_workspace: "Workspace",
+    tab_connection: "Connection",
     theme_heading: "Theme",
     theme_dark_label: "Dark",
     theme_light_label: "Light",
@@ -747,6 +772,10 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     style_bars: "Bars",
     style_candles: "Candles",
     style_line: "Line",
+    style_renko: "Renko",
+    renko_brick_size_label: "Renko Brick Size:",
+    renko_brick_size_hover: "Fixed price size per Renko brick. Set to 0 for automatic ATR-based sizing.",
+    renko_auto_hint: "(0 = Auto)",
     show_grid: "Show Grid",
     show_volume: "Show Volume",
     show_ema20: "Show EMA 20",
@@ -759,6 +788,8 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     chart_hover_style_hover: "Classic: expands hovered chart while neighbors adjust. Popup: floats the hovered chart larger without shrinking other charts.",
     hover_style_classic: "Classic",
     hover_style_popup: "Popup",
+    chart_hover_deadzone_label: "Chart-to-Chart Deadzone:",
+    chart_hover_deadzone_hover: "Extra pixels the cursor must cross past a chart's border before switching focus to the neighboring chart.",
     auto_scroll: "Auto Scroll",
     chart_shift: "Chart Shift",
     workspace_panels_heading: "Workspace Panels",
@@ -779,6 +810,11 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
 
 const SETTINGS_TR: SettingsStrings = SettingsStrings {
     window_title: "Ayarlar",
+    tab_general: "Genel",
+    tab_theme: "Tema",
+    tab_chart: "Grafik",
+    tab_workspace: "Çalışma Alanı",
+    tab_connection: "Bağlantı",
     theme_heading: "Tema",
     theme_dark_label: "Koyu",
     theme_light_label: "Açık",
@@ -788,6 +824,10 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     style_bars: "Çubuklar",
     style_candles: "Mumlar",
     style_line: "Çizgi",
+    style_renko: "Renko",
+    renko_brick_size_label: "Renko Tuğla Boyutu:",
+    renko_brick_size_hover: "Her Renko tuğlası için sabit fiyat boyutu. Otomatik ATR boyutu için 0 yapın.",
+    renko_auto_hint: "(0 = Oto)",
     show_grid: "Izgarayı Göster",
     show_volume: "Hacmi Göster",
     show_ema20: "EMA 20'yi Göster",
@@ -800,6 +840,8 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     chart_hover_style_hover: "Klasik: üzerine gelinen grafiği, diğerleri uyum sağlayarak büyütür. Açılır: üzerine gelinen grafiği diğerlerini küçültmeden daha büyük şekilde yüzdürür.",
     hover_style_classic: "Klasik",
     hover_style_popup: "Açılır",
+    chart_hover_deadzone_label: "Grafikler Arası Ölü Bölge:",
+    chart_hover_deadzone_hover: "Komşu grafiğe geçmeden önce imlecin mevcut grafik sınırını geçmesi gereken ek piksel mesafesi.",
     auto_scroll: "Otomatik Kaydırma",
     chart_shift: "Grafik Kayması",
     workspace_panels_heading: "Çalışma Alanı Panelleri",
@@ -815,7 +857,7 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     bridge_engine_heading: "MT5 Bağlantı Motoru",
     privacy_heading: "Gizlilik",
     hide_sensitive_info: "Hassas Bilgileri Gizle",
-    hide_sensitive_info_hover: "Menüler, araç kutusu ve grafikler genelinde hesap bakiyelerini, özkaynağı, marjini, hesap kimliklerini/sunucularını, kârları ve emir/pozisyon lot büyüklüklerini gizler.",
+    hide_sensitive_info_hover: "Menüler, araç kutusu ve grafikler genelinde hesap bakiyelerini, varlığı, teminatı, hesap kimliklerini/sunucularını, kârları ve emir/pozisyon lot büyüklüklerini gizler.",
 };
 
 /// "Active Primary Bridge: {label}" line in Settings.
@@ -926,7 +968,7 @@ const ORDER_TICKET_TR: OrderTicketStrings = OrderTicketStrings {
     take_profit: "Kâr Al",
     optional_hint: "İsteğe bağlı",
     primary_account_label: "Birincil Hesap:",
-    primary_account_hover: "Birincil hesap, tekli emirleri (Yayın kapalıyken) yürütür ve Orantılı Özkaynak modunda Referans Özkaynağı sağlar.",
+    primary_account_hover: "Birincil hesap, tekli emirleri (Yayın kapalıyken) yürütür ve Orantılı Varlık modunda Referans Varlığı sağlar.",
     lot_label: "Lot:",
     sync_sltp_close: "Bağlı hesaplar arasında SL/TP ve Kapatmayı eşzamanla",
     primary_btn: "Birincil",
@@ -1020,7 +1062,7 @@ const ACCOUNTS_EN: AccountsStrings = AccountsStrings {
     show_window_btn: "Show Window",
     start_copy_trader_btn: "Start Copy Trader",
     deactivate_btn: "Deactivate",
-    copy_trader_detached_hint: "Runs as its own detached process (keeps copying even if this app closes).",
+    copy_trader_detached_hint: "Runs inside Advanced Meta UI.",
     activate_copy_trader_btn: "Activate Copy Trader",
     no_terminals_hint: "No MT5 terminals discovered yet.",
     offline_badge: "Offline",
@@ -1034,7 +1076,7 @@ const ACCOUNTS_TR: AccountsStrings = AccountsStrings {
     scan_pipes_btn: "Bağlantıları Tara",
     new_order_btn: "Yeni Emir (F9)",
     primary_account_heading: "Birincil Hesap",
-    primary_account_hint: "Grafik beslemesi, tekli emirler ve Orantılı Özkaynak referansı.",
+    primary_account_hint: "Grafik beslemesi, tekli emirler ve Orantılı Varlık referansı.",
     broadcast_checkbox: "Yeni Emirleri Seçili Tümüne Yayınla",
     sync_sltp_checkbox: "Bağlı Hesaplar Arasında SL/TP ve Kapatmayı Eşzamanla",
     lot_mode_label: "Lot Modu:",
@@ -1044,7 +1086,7 @@ const ACCOUNTS_TR: AccountsStrings = AccountsStrings {
     show_window_btn: "Pencereyi Göster",
     start_copy_trader_btn: "Copy Trader'ı Başlat",
     deactivate_btn: "Devre Dışı Bırak",
-    copy_trader_detached_hint: "Kendi bağımsız işlemi olarak çalışır (bu uygulama kapansa da kopyalamayı sürdürür).",
+    copy_trader_detached_hint: "Advanced Meta UI içinde çalışır.",
     activate_copy_trader_btn: "Copy Trader'ı Etkinleştir",
     no_terminals_hint: "Henüz MT5 terminali bulunamadı.",
     offline_badge: "Çevrimdışı",
@@ -2033,7 +2075,7 @@ pub fn trades_account_summary_masked(lang: Language) -> &'static str {
             "Balance: ••••   Equity: ••••   Margin: ••••   Free Margin: ••••   Margin Level: ••••   Profit: ••••"
         }
         Language::Turkish => {
-            "Bakiye: ••••   Özkaynak: ••••   Marjin: ••••   Boş Marjin: ••••   Marjin Seviyesi: ••••   Kâr: ••••"
+            "Bakiye: ••••   Varlık: ••••   Teminat: ••••   Serbest Teminat: ••••   Teminat Seviyesi: ••••   Kâr: ••••"
         }
     }
 }
@@ -2054,7 +2096,7 @@ pub fn trades_account_summary(
             "Balance: {balance:.2} {currency}   Equity: {equity:.2}   Margin: {margin:.2}   Free Margin: {free_margin:.2}   Margin Level: {margin_level}   Profit: {profit:+.2}"
         ),
         Language::Turkish => format!(
-            "Bakiye: {balance:.2} {currency}   Özkaynak: {equity:.2}   Marjin: {margin:.2}   Boş Marjin: {free_margin:.2}   Marjin Seviyesi: {margin_level}   Kâr: {profit:+.2}"
+            "Bakiye: {balance:.2} {currency}   Varlık: {equity:.2}   Teminat: {margin:.2}   Serbest Teminat: {free_margin:.2}   Teminat Seviyesi: {margin_level}   Kâr: {profit:+.2}"
         ),
     }
 }
@@ -2437,6 +2479,16 @@ pub fn drawing_magnifier_hover(lang: Language, currently_on: bool) -> &'static s
     }
 }
 
+/// "Disable Magnet Mode" / "Magnet Mode (snap drawings to candle OHLC)" hover text.
+pub fn drawing_magnet_hover(lang: Language, currently_on: bool) -> &'static str {
+    match (lang, currently_on) {
+        (Language::English, true) => "Magnet Mode: ON (snap to OHLC — hold Ctrl to disable)",
+        (Language::English, false) => "Magnet Mode: OFF (hold Ctrl to snap to candle OHLC)",
+        (Language::Turkish, true) => "Mıknatıs Modu: AÇIK (OHLC'ye yapış — kapatmak için Ctrl basılı tut)",
+        (Language::Turkish, false) => "Mıknatıs Modu: KAPALI (OHLC'ye yapışmak için Ctrl basılı tut)",
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Copy Trader plugin lifecycle (src/app/copy_trader.rs)
 // ---------------------------------------------------------------------------
@@ -2444,8 +2496,8 @@ pub fn drawing_magnifier_hover(lang: Language, currently_on: bool) -> &'static s
 /// "Copy Trader activated — launched minimized to tray."
 pub fn copy_trader_activated_msg(lang: Language) -> &'static str {
     match lang {
-        Language::English => "Copy Trader activated — launched minimized to tray.",
-        Language::Turkish => "Copy Trader etkinleştirildi — simge tepsisine küçültülerek başlatıldı.",
+        Language::English => "Copy Trader activated.",
+        Language::Turkish => "Copy Trader etkinleştirildi.",
     }
 }
 
@@ -2472,8 +2524,8 @@ pub fn copy_trader_not_found_msg(lang: Language) -> &'static str {
 /// "Copy Trader deactivated — asked the running instance to exit."
 pub fn copy_trader_deactivated_msg(lang: Language) -> &'static str {
     match lang {
-        Language::English => "Copy Trader deactivated — asked the running instance to exit.",
-        Language::Turkish => "Copy Trader devre dışı bırakıldı — çalışan örnekten çıkış istendi.",
+        Language::English => "Copy Trader deactivated.",
+        Language::Turkish => "Copy Trader devre dışı bırakıldı.",
     }
 }
 

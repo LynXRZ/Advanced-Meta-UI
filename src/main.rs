@@ -21,6 +21,15 @@ use std::sync::Arc;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let _instance_guard = match single_instance::acquire() {
+        Some(guard) => guard,
+        None => {
+            single_instance::activate_existing();
+            return Ok(());
+        }
+    };
+
     let (rgba, width, height) = icon::render_green_m_rgba(64);
     let app_icon = Arc::new(egui::IconData {
         rgba,
@@ -69,4 +78,71 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(app::AdvancedMetaApp::new(cc)))),
     )
+}
+
+#[cfg(windows)]
+mod single_instance {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    pub const MUTEX_NAME: &str = "Local\\AdvancedMetaUI_SingleInstance";
+    pub const SHOW_EVENT_NAME: &str = "Local\\AdvancedMetaUI_ShowWindowEvent";
+
+    pub struct Guard(HANDLE);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn acquire() -> Option<Guard> {
+        let name = to_wide_null(MUTEX_NAME);
+        unsafe {
+            let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if handle.is_null() {
+                return Some(Guard(std::ptr::null_mut()));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return None;
+            }
+            Some(Guard(handle))
+        }
+    }
+
+    pub fn activate_existing() {
+        let event_name = to_wide_null(SHOW_EVENT_NAME);
+        unsafe {
+            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                CloseHandle(ev);
+                return;
+            }
+            let title = to_wide_null("Advanced Meta UI");
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
 }

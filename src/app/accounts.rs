@@ -184,7 +184,13 @@ impl AdvancedMetaApp {
                 .iter()
                 .find(|(exe, _)| exe.eq_ignore_ascii_case(&self.selected_terminal))
                 .map(|(_, lbl)| lbl.clone())
-                .unwrap_or_else(|| self.selected_terminal.clone())
+                .unwrap_or_else(|| {
+                    if self.hide_sensitive_info {
+                        "Terminal".to_string()
+                    } else {
+                        self.selected_terminal.clone()
+                    }
+                })
         };
 
         let mut chosen: Option<String> = None;
@@ -237,26 +243,46 @@ impl AdvancedMetaApp {
 
     pub(super) fn select_terminal(&mut self, path: String) {
         self.selected_terminal = path.clone();
+        self.mt5_connected = false;
+        self.terminal_switching = true;
         for pane in &mut self.panes {
             pane.bars.clear();
+            pane.magnifier_bars.clear();
+            pane.magnifier_loading = false;
+            pane.loading_history = false;
+            pane.pending_bars_req = None;
+            pane.gap_retry = None;
+            pane.gap_retry_count = 0;
         }
         self.positions.clear();
         self.orders.clear();
         self.exposure.clear();
+        self.ticks.clear();
+        self.symbol_specs.clear();
+        self.symbol_spec_pending.clear();
+        self.server_clock_ref = None;
+        self.history_deals.clear();
+        self.history_orders.clear();
+        self.history_fetched_once = false;
+        self.last_positions_count = 0;
+        self.guardian_state = Default::default();
         self.account = None;
         self.hello = None;
         self.worker.send(&DriverCommand::SelectTerminal { path: path.clone() });
         let lang = self.language;
         let tag = self.s().tags.mt5_ipc;
-        self.push_log(
-            tag,
-            switching_terminal_msg(
-                lang,
-                if path.is_empty() { auto_label(lang) } else { &path },
-            ),
-            false,
-            false,
-        );
+        let shown = if self.hide_sensitive_info {
+            if path.is_empty() {
+                auto_label(lang).to_string()
+            } else {
+                "••••".to_string()
+            }
+        } else if path.is_empty() {
+            auto_label(lang).to_string()
+        } else {
+            path
+        };
+        self.push_log(tag, switching_terminal_msg(lang, &shown), false, false);
     }
 
     pub(super) fn open_data_folder(&mut self) {
@@ -396,20 +422,25 @@ impl AdvancedMetaApp {
                         };
                         ui.colored_label(status_color, &status.status_text);
                         ui.small(copy_trader_bridge_line(lang, &status.bridge_type));
-                        ui.label(copy_trader_master_line(
-                            lang,
-                            status.master_login,
-                            status.master_balance,
-                            status.master_equity,
-                            &status.master_currency,
-                        ));
-                        ui.label(copy_trader_copier_line(
-                            lang,
-                            status.copier_login,
-                            status.copier_balance,
-                            status.copier_equity,
-                            &status.copier_currency,
-                        ));
+                        if self.hide_sensitive_info {
+                            ui.label("Master: •••• (••••)");
+                            ui.label("Copier: •••• (••••)");
+                        } else {
+                            ui.label(copy_trader_master_line(
+                                lang,
+                                status.master_login,
+                                status.master_balance,
+                                status.master_equity,
+                                &status.master_currency,
+                            ));
+                            ui.label(copy_trader_copier_line(
+                                lang,
+                                status.copier_login,
+                                status.copier_balance,
+                                status.copier_equity,
+                                &status.copier_currency,
+                            ));
+                        }
                         ui.small(copy_trader_counts_line(
                             lang,
                             status.master_positions_count,

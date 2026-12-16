@@ -94,6 +94,16 @@ pub enum MultiCommand {
         primary_ticket: u64,
         sync_linked: bool,
     },
+    CloseSlotPosition {
+        exe_path: String,
+        ticket: u64,
+    },
+    ModifySlotPosition {
+        exe_path: String,
+        ticket: u64,
+        sl: f64,
+        tp: f64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -318,8 +328,10 @@ fn run_multi_loop(
             if let Some(p) = pipes.get_mut(idx) {
                 if gen == mode_generation {
                     p.connecting = false;
-                    apply_slot_connect_result(p, bridge_mode, res);
-                    force_poll = true;
+                    if p.client.is_none() {
+                        apply_slot_connect_result(p, bridge_mode, res);
+                        force_poll = true;
+                    }
                 }
             }
         }
@@ -327,6 +339,31 @@ fn run_multi_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 MultiCommand::RefreshNow => {
+                    for term in crate::worker::discover_mt5_terminals() {
+                        if !pipes
+                            .iter()
+                            .any(|p| p.info.exe_path.eq_ignore_ascii_case(&term.exe_path))
+                        {
+                            pipes.push(ManagedPipe {
+                                info: term.clone(),
+                                client: None,
+                                state: AccountSlotState {
+                                    terminal_id: term.terminal_id,
+                                    exe_path: term.exe_path,
+                                    label: term.label,
+                                    connected: false,
+                                    active_bridge: ActiveBridge::None,
+                                    status: "Not connected".into(),
+                                    account: None,
+                                    symbols: Vec::new(),
+                                    positions: Vec::new(),
+                                    orders: Vec::new(),
+                                },
+                                connecting: false,
+                                next_connect_at: Instant::now(),
+                            });
+                        }
+                    }
                     for p in &mut pipes {
                         p.next_connect_at = Instant::now();
                     }
@@ -352,6 +389,10 @@ fn run_multi_loop(
                     enabled_exes,
                     sync_linked,
                 } => {
+                    if !sync_cfg.primary_exe.eq_ignore_ascii_case(&primary_exe) {
+                        sltp_retry.clear();
+                        ord_retry.clear();
+                    }
                     sync_cfg = SyncConfigState {
                         primary_exe,
                         enabled_exes,
@@ -384,7 +425,7 @@ fn run_multi_loop(
                         if !targets.iter().any(|t| t.eq_ignore_ascii_case(&p.info.exe_path)) {
                             continue;
                         }
-                        if p.client.is_none() {
+                        if p.client.is_none() && !p.connecting {
                             try_connect_slot(p, bridge_mode);
                         }
                         if let Some(mut c) = p.client.take() {
@@ -420,21 +461,55 @@ fn run_multi_loop(
                                 let cmt = comment.clone();
                                 handles.push(s.spawn(move || {
                                     let resolved_sym = resolve_symbol_for_account(&sym_req, &syms);
-                                    let raw_vol = match lot_mode {
-                                        BroadcastLotMode::SameLot => base_volume,
-                                        BroadcastLotMode::ProportionalEquity => {
-                                            if reference_equity > 0.0 && acct_eq > 0.0 {
-                                                base_volume * (acct_eq / reference_equity)
-                                            } else {
-                                                base_volume
-                                            }
+                                    let sym_info = client.symbol_info(&resolved_sym).ok();
+                                    let (vol_opt, ord_digits) = match &sym_info {
+                                        Some(si) => {
+                                            let rv = match lot_mode {
+                                                BroadcastLotMode::SameLot => Some(base_volume),
+                                                BroadcastLotMode::ProportionalEquity => {
+                                                    if reference_equity > 0.0 && acct_eq > 0.0 {
+                                                        Some(base_volume * (acct_eq / reference_equity))
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            };
+                                            (
+                                                rv.map(|v| normalize_lot(v, si.volume_min, si.volume_max, si.volume_step).max(0.01)),
+                                                si.digits,
+                                            )
+                                        }
+                                        None => {
+                                            let rv = match lot_mode {
+                                                BroadcastLotMode::SameLot => Some(base_volume),
+                                                BroadcastLotMode::ProportionalEquity => {
+                                                    if reference_equity > 0.0 && acct_eq > 0.0 {
+                                                        Some(base_volume * (acct_eq / reference_equity))
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                            };
+                                            (rv.map(|v| ((v * 100.0).round() / 100.0).max(0.01)), 5)
                                         }
                                     };
-                                    let vol = match client.symbol_info(&resolved_sym) {
-                                        Ok(si) => normalize_lot(raw_vol, si.volume_min, si.volume_max, si.volume_step),
-                                        Err(_) => (raw_vol * 100.0).round() / 100.0,
-                                    }
-                                    .max(0.01);
+                                    let Some(vol) = vol_opt else {
+                                        return (
+                                            idx,
+                                            client,
+                                            lbl,
+                                            resolved_sym,
+                                            PipeTradeResult {
+                                                ok: false,
+                                                error: "Missing reference/account equity for ProportionalEquity".into(),
+                                                ..Default::default()
+                                            },
+                                            0.0,
+                                        );
+                                    };
+                                    let norm_price = round_to_digits(price, ord_digits);
+                                    let norm_sl = round_to_digits(sl, ord_digits);
+                                    let norm_tp = round_to_digits(tp, ord_digits);
 
                                     let is_buy = side_req.eq_ignore_ascii_case("BUY");
                                     let res = if kind_req.eq_ignore_ascii_case("MARKET") {
@@ -443,8 +518,8 @@ fn run_multi_loop(
                                             &resolved_sym,
                                             pos_type,
                                             vol,
-                                            sl,
-                                            tp,
+                                            norm_sl,
+                                            norm_tp,
                                             30,
                                             MAGIC_MULTI_TRADER,
                                             &cmt,
@@ -460,9 +535,9 @@ fn run_multi_loop(
                                             &resolved_sym,
                                             ord_type,
                                             vol,
-                                            price,
-                                            sl,
-                                            tp,
+                                            norm_price,
+                                            norm_sl,
+                                            norm_tp,
                                             MAGIC_MULTI_TRADER,
                                             &cmt,
                                         )
@@ -745,6 +820,85 @@ fn run_multi_loop(
                     }
                     force_poll = true;
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
+                }
+                MultiCommand::CloseSlotPosition { exe_path, ticket } => {
+                    if let Some(idx) = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_path))
+                    {
+                        let pos_match = pipes[idx]
+                            .state
+                            .positions
+                            .iter()
+                            .find(|p| p.ticket == ticket as i64 || p.pos_id == ticket as i64)
+                            .cloned();
+                        if let (Some(pm), Some(mut client)) = (pos_match, pipes[idx].client.take()) {
+                            let res = client.close_position(
+                                pm.ticket,
+                                &pm.symbol,
+                                pm.pos_type,
+                                pm.volume,
+                                30,
+                                MAGIC_MULTI_TRADER,
+                            );
+                            let lbl = pipes[idx].state.label.clone();
+                            pipes[idx].client = Some(client);
+                            let _ = event_tx.send(MultiEvent::BatchLog {
+                                title: format!("Guardian Close #{ticket}"),
+                                results: vec![AccountExecLog {
+                                    label: lbl,
+                                    ok: res.ok && res.error.is_empty(),
+                                    message: format_trade_msg("Close", &pm.symbol, None, &res),
+                                }],
+                            });
+                            force_poll = true;
+                            fast_poll_until = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                }
+                MultiCommand::ModifySlotPosition {
+                    exe_path,
+                    ticket,
+                    sl,
+                    tp,
+                } => {
+                    if let Some(idx) = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_path))
+                    {
+                        let pos_match = pipes[idx]
+                            .state
+                            .positions
+                            .iter()
+                            .find(|p| p.ticket == ticket as i64 || p.pos_id == ticket as i64)
+                            .cloned();
+                        if let (Some(pm), Some(mut client)) = (pos_match, pipes[idx].client.take()) {
+                            let res = client.modify_sltp(pm.ticket, &pm.symbol, sl, tp);
+                            let lbl = pipes[idx].state.label.clone();
+                            if res.ok {
+                                if let Some(pos) = pipes[idx]
+                                    .state
+                                    .positions
+                                    .iter_mut()
+                                    .find(|p| p.ticket == pm.ticket)
+                                {
+                                    pos.sl = if res.sl > 0.0 || sl == 0.0 { res.sl } else { sl };
+                                    pos.tp = if res.tp > 0.0 || tp == 0.0 { res.tp } else { tp };
+                                }
+                            }
+                            pipes[idx].client = Some(client);
+                            let _ = event_tx.send(MultiEvent::BatchLog {
+                                title: format!("Guardian SL Revert #{ticket}"),
+                                results: vec![AccountExecLog {
+                                    label: lbl,
+                                    ok: res.ok && res.error.is_empty(),
+                                    message: format_trade_msg("SL/TP", &pm.symbol, None, &res),
+                                }],
+                            });
+                            force_poll = true;
+                            fast_poll_until = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
                 }
             }
         }
@@ -1089,15 +1243,14 @@ fn get_or_fetch_sym_meta(
     if let Some(&cached) = sym_meta.get(&key) {
         return cached;
     }
-    let meta = if let Some(c) = pipe.client.as_mut() {
-        c.symbol_info(sym)
-            .map(|si| (si.digits, if si.point > 0.0 { si.point } else { 10f64.powi(-si.digits.max(0)) }))
-            .unwrap_or((5, 1e-5))
-    } else {
-        (5, 1e-5)
-    };
-    sym_meta.insert(key, meta);
-    meta
+    if let Some(c) = pipe.client.as_mut() {
+        if let Ok(si) = c.symbol_info(sym) {
+            let meta = (si.digits, if si.point > 0.0 { si.point } else { 10f64.powi(-si.digits.max(0)) });
+            sym_meta.insert(key, meta);
+            return meta;
+        }
+    }
+    (5, 1e-5)
 }
 
 fn sync_linked_positions_sltp(
@@ -1706,7 +1859,21 @@ fn find_linked_positions(
         .position(|pos| pos.ticket == primary_ticket || pos.pos_id == primary_ticket)
     else {
         let _ = fallback_symbol;
-        return Vec::new();
+        let mut out = Vec::new();
+        for entries in comment_links.values() {
+            if entries
+                .iter()
+                .any(|e| e.exe_path.eq_ignore_ascii_case(primary_exe) && e.ticket == primary_ticket)
+            {
+                for e in entries {
+                    if !e.exe_path.eq_ignore_ascii_case(primary_exe) {
+                        out.push(e.clone());
+                    }
+                }
+                break;
+            }
+        }
+        return out;
     };
 
     let mut out = Vec::new();
@@ -1757,7 +1924,21 @@ fn find_linked_orders(
         .position(|o| o.ticket == primary_ticket)
     else {
         let _ = fallback_symbol;
-        return Vec::new();
+        let mut out = Vec::new();
+        for entries in comment_links.values() {
+            if entries
+                .iter()
+                .any(|e| e.exe_path.eq_ignore_ascii_case(primary_exe) && e.ticket == primary_ticket)
+            {
+                for e in entries {
+                    if !e.exe_path.eq_ignore_ascii_case(primary_exe) {
+                        out.push(e.clone());
+                    }
+                }
+                break;
+            }
+        }
+        return out;
     };
 
     let mut out = Vec::new();

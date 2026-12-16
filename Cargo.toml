@@ -8,7 +8,9 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+copy_trader = { path = "copy_trader" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "links"] }
+egui_extras = { version = "0.38", features = ["svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -25,6 +27,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2,
@@ -59,6 +59,16 @@ impl DrawingTool {
     }
 }
 
+/// Order execution mode for a `DrawingGeometry::TradeSetup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SetupOrderType {
+    #[default]
+    Auto,
+    Market,
+    Limit,
+    Stop,
+}
+
 /// Risk sizing mode for a `DrawingGeometry::TradeSetup`: either a percent of account
 /// equity, or a fixed dollar amount.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -116,6 +126,8 @@ pub enum DrawingGeometry {
     TradeSetup {
         is_long: bool,
         entry_time: i64,
+        #[serde(default)]
+        end_time: i64,
         entry_price: f64,
         sl_price: f64,
         /// Primary take-profit (handle `Point3`).
@@ -132,6 +144,9 @@ pub enum DrawingGeometry {
         /// The market price captured when the setup was created/last reset -- the
         /// start of the split-entry ladder. Unused when `split_entries == 1`.
         ladder_from_price: f64,
+        /// Order type override (`Auto`, `Market`, `Limit`, or `Stop`).
+        #[serde(default)]
+        order_type: SetupOrderType,
     },
 }
 
@@ -140,9 +155,10 @@ pub struct ChartDrawing {
     pub id: u64,
     pub color: Color32,
     pub geometry: DrawingGeometry,
+    pub group: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PendingDrawing {
     TwoPoint {
         tool: DrawingTool,
@@ -168,6 +184,8 @@ pub enum DrawingHandle {
     Point1,
     Point2,
     Point3,
+    Point4,
+    ExtraTp(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -188,8 +206,12 @@ pub struct MeasureOverlay {
 pub struct DrawingManager {
     pub active_tool: DrawingTool,
     pub lock_tool: bool,
+    pub magnet_mode: bool,
     pub show_drawings: bool,
     pub drawings_by_symbol: HashMap<String, Vec<ChartDrawing>>,
+    pub groups_by_symbol: HashMap<String, Vec<String>>,
+    pub hidden_groups: HashMap<String, HashSet<String>>,
+    pub collapsed_groups: HashMap<String, HashSet<String>>,
     pub selected_id: Option<u64>,
     pub pending: Option<PendingDrawing>,
     pub active_drag: Option<DrawingDragState>,
@@ -202,8 +224,12 @@ impl Default for DrawingManager {
         Self {
             active_tool: DrawingTool::Cursor,
             lock_tool: false,
+            magnet_mode: false,
             show_drawings: true,
             drawings_by_symbol: HashMap::new(),
+            groups_by_symbol: HashMap::new(),
+            hidden_groups: HashMap::new(),
+            collapsed_groups: HashMap::new(),
             selected_id: None,
             pending: None,
             active_drag: None,
@@ -273,15 +299,196 @@ impl DrawingManager {
 
     pub fn clear_symbol(&mut self, symbol: &str) {
         self.drawings_by_symbol.remove(symbol);
+        self.groups_by_symbol.remove(symbol);
+        self.hidden_groups.remove(symbol);
+        self.collapsed_groups.remove(symbol);
         self.selected_id = None;
         self.pending = None;
         self.active_drag = None;
         self.measure = None;
     }
+
+    pub fn is_group_hidden(&self, symbol: &str, group: &str) -> bool {
+        self.hidden_groups
+            .get(symbol)
+            .is_some_and(|set| set.contains(group))
+    }
+
+    pub fn is_group_collapsed(&self, symbol: &str, group: &str) -> bool {
+        self.collapsed_groups
+            .get(symbol)
+            .is_some_and(|set| set.contains(group))
+    }
+
+    pub fn is_drawing_visible(&self, symbol: &str, d: &ChartDrawing) -> bool {
+        match d.group.as_deref() {
+            Some(g) => !self.is_group_hidden(symbol, g),
+            None => true,
+        }
+    }
+
+    pub fn visible_drawings_for(&self, symbol: &str) -> Vec<ChartDrawing> {
+        self.drawings_for(symbol)
+            .iter()
+            .filter(|d| self.is_drawing_visible(symbol, d))
+            .cloned()
+            .collect()
+    }
+
+    pub fn groups_for(&self, symbol: &str) -> Vec<String> {
+        let mut out = self.groups_by_symbol.get(symbol).cloned().unwrap_or_default();
+        for d in self.drawings_for(symbol) {
+            if let Some(g) = &d.group {
+                if !out.iter().any(|existing| existing == g) {
+                    out.push(g.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn create_group(&mut self, symbol: &str) -> String {
+        let existing = self.groups_for(symbol);
+        let mut n = 1usize;
+        let name = loop {
+            let candidate = format!("Group {n}");
+            if !existing.iter().any(|g| g == &candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.groups_by_symbol
+            .entry(symbol.to_string())
+            .or_default()
+            .push(name.clone());
+        name
+    }
+
+    pub fn rename_group(&mut self, symbol: &str, old_name: &str, new_name: &str) {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() || trimmed == old_name {
+            return;
+        }
+        let target = trimmed.to_string();
+        if let Some(list) = self.groups_by_symbol.get_mut(symbol) {
+            let already = list.iter().any(|g| g == &target);
+            if already {
+                list.retain(|g| g != old_name);
+            } else if let Some(slot) = list.iter_mut().find(|g| g.as_str() == old_name) {
+                *slot = target.clone();
+            } else {
+                list.push(target.clone());
+            }
+        }
+        if let Some(drawings) = self.drawings_by_symbol.get_mut(symbol) {
+            for d in drawings {
+                if d.group.as_deref() == Some(old_name) {
+                    d.group = Some(target.clone());
+                }
+            }
+        }
+        if let Some(set) = self.hidden_groups.get_mut(symbol) {
+            if set.remove(old_name) {
+                set.insert(target.clone());
+            }
+        }
+        if let Some(set) = self.collapsed_groups.get_mut(symbol) {
+            if set.remove(old_name) {
+                set.insert(target);
+            }
+        }
+    }
+
+    pub fn delete_group(&mut self, symbol: &str, name: &str) {
+        if let Some(list) = self.groups_by_symbol.get_mut(symbol) {
+            list.retain(|g| g != name);
+        }
+        if let Some(set) = self.hidden_groups.get_mut(symbol) {
+            set.remove(name);
+        }
+        if let Some(set) = self.collapsed_groups.get_mut(symbol) {
+            set.remove(name);
+        }
+        if let Some(drawings) = self.drawings_by_symbol.get_mut(symbol) {
+            for d in drawings {
+                if d.group.as_deref() == Some(name) {
+                    d.group = None;
+                }
+            }
+        }
+    }
+
+    pub fn set_drawing_group(&mut self, symbol: &str, id: u64, group: Option<String>) {
+        if let Some(ref g) = group {
+            let groups = self.groups_by_symbol.entry(symbol.to_string()).or_default();
+            if !groups.iter().any(|existing| existing == g) {
+                groups.push(g.clone());
+            }
+            if let Some(set) = self.collapsed_groups.get_mut(symbol) {
+                set.remove(g);
+            }
+        }
+        if let Some(drawings) = self.drawings_by_symbol.get_mut(symbol) {
+            if let Some(d) = drawings.iter_mut().find(|d| d.id == id) {
+                d.group = group;
+            }
+        }
+    }
+
+    pub fn reorder_drawing(
+        &mut self,
+        symbol: &str,
+        id: u64,
+        target_id: u64,
+        insert_after: bool,
+        target_group: Option<String>,
+    ) {
+        if id == target_id {
+            return;
+        }
+        if let Some(ref g) = target_group {
+            let groups = self.groups_by_symbol.entry(symbol.to_string()).or_default();
+            if !groups.iter().any(|existing| existing == g) {
+                groups.push(g.clone());
+            }
+            if let Some(set) = self.collapsed_groups.get_mut(symbol) {
+                set.remove(g);
+            }
+        }
+        let Some(drawings) = self.drawings_by_symbol.get_mut(symbol) else {
+            return;
+        };
+        let Some(src_idx) = drawings.iter().position(|d| d.id == id) else {
+            return;
+        };
+        let mut item = drawings.remove(src_idx);
+        item.group = target_group;
+        let dst_idx = drawings
+            .iter()
+            .position(|d| d.id == target_id)
+            .map(|idx| if insert_after { idx + 1 } else { idx })
+            .unwrap_or(drawings.len());
+        drawings.insert(dst_idx.min(drawings.len()), item);
+    }
+
+    pub fn toggle_group_hidden(&mut self, symbol: &str, name: &str) {
+        let set = self.hidden_groups.entry(symbol.to_string()).or_default();
+        if !set.remove(name) {
+            set.insert(name.to_string());
+        }
+    }
+
+    pub fn toggle_group_collapsed(&mut self, symbol: &str, name: &str) {
+        let set = self.collapsed_groups.entry(symbol.to_string()).or_default();
+        if !set.remove(name) {
+            set.insert(name.to_string());
+        }
+    }
 }
 
 pub enum LeftToolbarAction {
     DeleteSelectedOrClear,
+    SetMagnifierTimeframe(Option<crate::protocol::Timeframe>),
 }
 
 /// Draws a single 28x28 icon-only drawing-tool button. Used only inside the
@@ -334,8 +541,11 @@ pub fn render_left_drawing_toolbar_expanded(
     ui: &mut egui::Ui,
     mgr: &mut DrawingManager,
     active_symbol: &str,
+    active_tf: crate::protocol::Timeframe,
     theme: AppTheme,
     magnifier_enabled: &mut bool,
+    magnifier_custom_tf: Option<crate::protocol::Timeframe>,
+    magnifier_diameter: &mut f32,
     lang: crate::i18n::Language,
 ) -> Option<LeftToolbarAction> {
     let pal = ThemePalette::for_theme(theme);
@@ -368,6 +578,15 @@ pub fn render_left_drawing_toolbar_expanded(
     }
     ui.add_space(2.0);
 
+    let magnet_resp = draw_tool_button(ui, mgr.magnet_mode, &pal, |painter, rect, stroke_col| {
+        paint_magnet_icon(painter, rect, stroke_col)
+    })
+    .on_hover_text(crate::i18n::drawing_magnet_hover(lang, mgr.magnet_mode));
+    if magnet_resp.clicked() {
+        mgr.magnet_mode = !mgr.magnet_mode;
+    }
+    ui.add_space(2.0);
+
     let vis_resp = draw_tool_button(ui, !mgr.show_drawings, &pal, |painter, rect, stroke_col| {
         paint_eye_icon(painter, rect, mgr.show_drawings, stroke_col)
     })
@@ -377,13 +596,63 @@ pub fn render_left_drawing_toolbar_expanded(
     }
     ui.add_space(2.0);
 
+    let mag_tip = format!(
+        "{}\n{}",
+        crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled),
+        match lang {
+            crate::i18n::Language::English => "Right-click: timeframe & size  |  Ctrl+Scroll: resize",
+            crate::i18n::Language::Turkish => "Sağ tık: zaman dilimi & boyut  |  Ctrl+Tekerlek: boyutlandır",
+        }
+    );
     let mag_resp = draw_tool_button(ui, *magnifier_enabled, &pal, |painter, rect, stroke_col| {
         paint_magnifier_icon(painter, rect, stroke_col)
     })
-    .on_hover_text(crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled));
+    .on_hover_text(mag_tip);
     if mag_resp.clicked() {
         *magnifier_enabled = !*magnifier_enabled;
     }
+    mag_resp.context_menu(|ui| {
+        let auto_lbl = match lang {
+            crate::i18n::Language::English => "Auto (1 step lower)",
+            crate::i18n::Language::Turkish => "Otomatik (1 alt periyot)",
+        };
+        if ui.selectable_label(magnifier_custom_tf.is_none(), auto_lbl).clicked() {
+            *magnifier_enabled = true;
+            action = Some(LeftToolbarAction::SetMagnifierTimeframe(None));
+            ui.close();
+        }
+        let lower_tfs: Vec<_> = crate::protocol::Timeframe::ALL
+            .iter()
+            .copied()
+            .filter(|tf| tf.seconds() < active_tf.seconds())
+            .collect();
+        if !lower_tfs.is_empty() {
+            ui.separator();
+            for tf in lower_tfs {
+                if ui
+                    .selectable_label(magnifier_custom_tf == Some(tf), tf.as_str())
+                    .clicked()
+                {
+                    *magnifier_enabled = true;
+                    action = Some(LeftToolbarAction::SetMagnifierTimeframe(Some(tf)));
+                    ui.close();
+                }
+            }
+        }
+        ui.separator();
+        let size_lbl = match lang {
+            crate::i18n::Language::English => "Diameter",
+            crate::i18n::Language::Turkish => "Çap",
+        };
+        ui.horizontal(|ui| {
+            ui.label(size_lbl);
+            ui.add(
+                egui::Slider::new(magnifier_diameter, 140.0..=520.0)
+                    .step_by(10.0)
+                    .suffix(" px"),
+            );
+        });
+    });
     ui.add_space(2.0);
 
     let count = mgr.count_for(active_symbol);
@@ -546,6 +815,39 @@ fn paint_magnifier_icon(painter: &egui::Painter, r: Rect, col: Color32) {
     painter.line_segment([handle_start, handle_end], Stroke::new(1.6, col));
 }
 
+fn paint_magnet_icon(painter: &egui::Painter, r: Rect, col: Color32) {
+    let s = Stroke::new(1.5, col);
+    let cx = r.center().x;
+    let half_w = (r.width() * 0.34).max(3.5);
+    let top_y = r.min.y + 1.5;
+    let mid_y = r.center().y + 1.0;
+    let bot_y = r.max.y - 1.5;
+    // Left & right vertical legs
+    painter.line_segment([Pos2::new(cx - half_w, top_y), Pos2::new(cx - half_w, mid_y)], s);
+    painter.line_segment([Pos2::new(cx + half_w, top_y), Pos2::new(cx + half_w, mid_y)], s);
+    // U-shaped bottom arc
+    let arc_pts: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let a = std::f32::consts::PI * (i as f32 / 8.0);
+            Pos2::new(
+                cx - half_w * a.cos(),
+                mid_y + (bot_y - mid_y) * a.sin(),
+            )
+        })
+        .collect();
+    painter.line(arc_pts, s);
+    // Pole tips
+    let tip = Stroke::new(1.8, col);
+    painter.line_segment(
+        [Pos2::new(cx - half_w - 1.0, top_y + 2.0), Pos2::new(cx - half_w + 1.0, top_y + 2.0)],
+        tip,
+    );
+    painter.line_segment(
+        [Pos2::new(cx + half_w - 1.0, top_y + 2.0), Pos2::new(cx + half_w + 1.0, top_y + 2.0)],
+        tip,
+    );
+}
+
 fn paint_trash_icon(painter: &egui::Painter, r: Rect, col: Color32) {
     let s = Stroke::new(1.3, col);
     painter.line_segment(
@@ -612,15 +914,42 @@ impl<'a> ChartTransform<'a> {
             - self.bar_spacing * 0.5
     }
 
+    /// Maps an exact execution timestamp to the horizontal center of the candle
+    /// containing it on the current timeframe.
+    pub fn candle_center_x(&self, time: i64) -> f32 {
+        if self.bars.is_empty() {
+            return self.plot_rect.center().x;
+        }
+        let n = self.bars.len();
+        let tf_sec = self.timeframe.seconds().max(1);
+        let idx_f = if time < self.bars[0].time {
+            (time - self.bars[0].time).div_euclid(tf_sec) as f32
+        } else if time >= self.bars[n - 1].time {
+            (n - 1) as f32 + (time - self.bars[n - 1].time).div_euclid(tf_sec) as f32
+        } else {
+            let hi = self.bars.partition_point(|b| b.time <= time).clamp(1, n - 1);
+            (hi - 1) as f32
+        };
+        self.plot_rect.max.x
+            - (self.right_idx_f - idx_f) * self.bar_spacing
+            - self.bar_spacing * 0.5
+    }
+
     pub fn x_to_time(&self, x: f32) -> i64 {
         if self.bars.is_empty() {
             return 0;
         }
         let n = self.bars.len();
         let tf_sec = self.timeframe.seconds().max(1) as f64;
-        let idx_f = self.right_idx_f + 0.5 - (self.plot_rect.max.x - x) / self.bar_spacing.max(1.0);
-        if idx_f <= 0.0 {
-            self.bars[0].time + (idx_f as f64 * tf_sec).round() as i64
+        let spacing = if self.bar_spacing.is_finite() {
+            self.bar_spacing.max(0.1)
+        } else {
+            9.0
+        };
+        let idx_f = self.right_idx_f + 0.5 - (self.plot_rect.max.x - x) / spacing;
+        if !idx_f.is_finite() || n == 1 || idx_f <= 0.0 {
+            let clamped = if idx_f.is_finite() { idx_f } else { 0.0 };
+            self.bars[0].time + (clamped as f64 * tf_sec).round() as i64
         } else if idx_f >= (n - 1) as f32 {
             self.bars[n - 1].time + ((idx_f - (n - 1) as f32) as f64 * tf_sec).round() as i64
         } else {
@@ -638,6 +967,96 @@ impl<'a> ChartTransform<'a> {
         ChartPoint {
             time: self.x_to_time(pos.x),
             price,
+        }
+    }
+
+    /// Converts screen position to a `ChartPoint`, optionally snapping to the
+    /// nearest candle's OHLC price when `magnet` is true.
+    pub fn pos_to_chart_point_snapped(
+        &self,
+        pos: Pos2,
+        digits: usize,
+        magnet: bool,
+    ) -> ChartPoint {
+        if !magnet || self.bars.is_empty() {
+            return self.pos_to_chart_point(pos, digits);
+        }
+        let spacing = if self.bar_spacing.is_finite() {
+            self.bar_spacing.max(0.1)
+        } else {
+            9.0
+        };
+        let idx_f = self.right_idx_f + 0.5 - (self.plot_rect.max.x - pos.x) / spacing;
+        if !idx_f.is_finite() {
+            return self.pos_to_chart_point(pos, digits);
+        }
+        let idx = (idx_f.round() as isize).clamp(0, (self.bars.len() - 1) as isize) as usize;
+        let bar = &self.bars[idx];
+        let bx = self.time_to_x(bar.time);
+        if (bx - pos.x).abs() > spacing.max(14.0) {
+            return self.pos_to_chart_point(pos, digits);
+        }
+        let y_high = self.price_to_y(bar.high);
+        let y_low = self.price_to_y(bar.low);
+        let y_top = y_high.min(y_low);
+        let y_bot = y_high.max(y_low);
+        if pos.y < y_top - 32.0 || pos.y > y_bot + 32.0 {
+            return self.pos_to_chart_point(pos, digits);
+        }
+        let ohlc = [bar.open, bar.high, bar.low, bar.close];
+        let best_price = ohlc
+            .into_iter()
+            .min_by(|a, b| {
+                let da = (self.price_to_y(*a) - pos.y).abs();
+                let db = (self.price_to_y(*b) - pos.y).abs();
+                da.total_cmp(&db)
+            })
+            .unwrap_or(bar.close);
+        let factor = 10.0_f64.powi(digits as i32);
+        let price = ((best_price * factor).round() / factor).max(1.0 / factor);
+        ChartPoint {
+            time: bar.time,
+            price,
+        }
+    }
+
+    /// Constrains `pos` relative to `anchor` to the nearest 0°, ±45°, or ±90° angle
+    /// in screen space (used when holding Shift while drawing).
+    pub fn snap_angle_point(&self, anchor: ChartPoint, pos: Pos2, digits: usize) -> ChartPoint {
+        let a = self.chart_point_to_pos(anchor);
+        let dx = pos.x - a.x;
+        let dy = pos.y - a.y;
+        if dx * dx + dy * dy < 1.0 {
+            return self.pos_to_chart_point(pos, digits);
+        }
+        let step = std::f32::consts::FRAC_PI_4;
+        let octant = (dy.atan2(dx) / step).round() as i32;
+        let norm_oct = octant.rem_euclid(8);
+        match norm_oct {
+            0 | 4 => {
+                // Horizontal (0° / 180°): lock price to anchor
+                ChartPoint {
+                    time: self.x_to_time(pos.x),
+                    price: anchor.price,
+                }
+            }
+            2 | 6 => {
+                // Vertical (±90°): lock time to anchor
+                let raw_p = self.y_to_price(pos.y);
+                let factor = 10.0_f64.powi(digits as i32);
+                ChartPoint {
+                    time: anchor.time,
+                    price: ((raw_p * factor).round() / factor).max(1.0 / factor),
+                }
+            }
+            _ => {
+                // Diagonal (±45° / ±135°)
+                let angle = octant as f32 * step;
+                let dir = Vec2::new(angle.cos(), angle.sin());
+                let proj_len = (dx * dir.x + dy * dir.y).max(0.0);
+                let snapped_pos = a + dir * proj_len;
+                self.pos_to_chart_point(snapped_pos, digits)
+            }
         }
     }
 
@@ -712,11 +1131,94 @@ pub fn hit_test_drawings(
 
     // 2. Hit test bodies (topmost/latest first)
     for d in drawings.iter().rev() {
+        if let DrawingGeometry::TradeSetup {
+            entry_time,
+            end_time,
+            entry_price,
+            sl_price,
+            tp_price,
+            extra_tps,
+            ..
+        } = &d.geometry
+        {
+            const SETUP_LINE_R: f32 = 8.5;
+            let x0 = xf.time_to_x(*entry_time);
+            let x1 = xf
+                .time_to_x(trade_setup_end_time(*entry_time, *end_time, xf))
+                .max(x0 + 28.0);
+            let x1_hit = if x1 - x0 < 100.0 { x1 + 94.0 } else { x1 };
+            if pos.x >= x0 - SETUP_LINE_R && pos.x <= x1_hit + SETUP_LINE_R {
+                let y_e = xf.price_to_y(*entry_price);
+                let y_sl = xf.price_to_y(*sl_price);
+                let y_tp = xf.price_to_y(*tp_price);
+                if (pos.y - y_e).abs() <= SETUP_LINE_R {
+                    return Some((d.id, DrawingHandle::Point1));
+                }
+                if (pos.y - y_sl).abs() <= SETUP_LINE_R {
+                    return Some((d.id, DrawingHandle::Point2));
+                }
+                if (pos.y - y_tp).abs() <= SETUP_LINE_R {
+                    return Some((d.id, DrawingHandle::Point3));
+                }
+                for (idx, (px, _)) in extra_tps.iter().enumerate() {
+                    if (pos.y - xf.price_to_y(*px)).abs() <= SETUP_LINE_R {
+                        return Some((d.id, DrawingHandle::ExtraTp(idx)));
+                    }
+                }
+                if pos.x <= x1 + LINE_R {
+                    let mut y_min = y_e.min(y_sl).min(y_tp);
+                    let mut y_max = y_e.max(y_sl).max(y_tp);
+                    for (px, _) in extra_tps {
+                        let yx = xf.price_to_y(*px);
+                        y_min = y_min.min(yx);
+                        y_max = y_max.max(yx);
+                    }
+                    if pos.y >= y_min - LINE_R && pos.y <= y_max + LINE_R {
+                        return Some((d.id, DrawingHandle::Body));
+                    }
+                }
+            }
+            continue;
+        }
         if hits_drawing_body(pos, &d.geometry, xf, LINE_R) {
             return Some((d.id, DrawingHandle::Body));
         }
     }
     None
+}
+
+fn trade_setup_end_time(entry_time: i64, end_time: i64, xf: &ChartTransform<'_>) -> i64 {
+    if end_time > entry_time {
+        end_time
+    } else {
+        entry_time + 20 * xf.timeframe.seconds().max(1)
+    }
+}
+
+pub fn trade_setup_overlaps_right(
+    plot_rect: Rect,
+    drawings: &[ChartDrawing],
+    xf: &ChartTransform<'_>,
+) -> bool {
+    let zone_w = (plot_rect.width() * 0.22).clamp(60.0, 120.0);
+    let threshold_x = plot_rect.max.x - zone_w;
+    drawings.iter().any(|d| {
+        if let DrawingGeometry::TradeSetup {
+            entry_time,
+            end_time,
+            ..
+        } = &d.geometry
+        {
+            let x0 = xf.time_to_x(*entry_time);
+            let x1 = xf
+                .time_to_x(trade_setup_end_time(*entry_time, *end_time, xf))
+                .max(x0 + 28.0);
+            let x1_eff = if x1 - x0 < 100.0 { x1 + 94.0 } else { x1 };
+            x1_eff >= threshold_x && x0 <= plot_rect.max.x
+        } else {
+            false
+        }
+    })
 }
 
 fn drawing_handles(geom: &DrawingGeometry, xf: &ChartTransform<'_>) -> Vec<(DrawingHandle, Pos2)> {
@@ -749,33 +1251,55 @@ fn drawing_handles(geom: &DrawingGeometry, xf: &ChartTransform<'_>) -> Vec<(Draw
         }
         DrawingGeometry::TradeSetup {
             entry_time,
+            end_time,
             entry_price,
             sl_price,
             tp_price,
+            extra_tps,
             ..
-        } => vec![
-            (
-                DrawingHandle::Point1,
-                xf.chart_point_to_pos(ChartPoint {
-                    time: *entry_time,
-                    price: *entry_price,
-                }),
-            ),
-            (
-                DrawingHandle::Point2,
-                xf.chart_point_to_pos(ChartPoint {
-                    time: *entry_time,
-                    price: *sl_price,
-                }),
-            ),
-            (
-                DrawingHandle::Point3,
-                xf.chart_point_to_pos(ChartPoint {
-                    time: *entry_time,
-                    price: *tp_price,
-                }),
-            ),
-        ],
+        } => {
+            let eff_end = trade_setup_end_time(*entry_time, *end_time, xf);
+            let mut handles = vec![
+                (
+                    DrawingHandle::Point1,
+                    xf.chart_point_to_pos(ChartPoint {
+                        time: *entry_time,
+                        price: *entry_price,
+                    }),
+                ),
+                (
+                    DrawingHandle::Point2,
+                    xf.chart_point_to_pos(ChartPoint {
+                        time: *entry_time,
+                        price: *sl_price,
+                    }),
+                ),
+                (
+                    DrawingHandle::Point3,
+                    xf.chart_point_to_pos(ChartPoint {
+                        time: *entry_time,
+                        price: *tp_price,
+                    }),
+                ),
+                (
+                    DrawingHandle::Point4,
+                    xf.chart_point_to_pos(ChartPoint {
+                        time: eff_end,
+                        price: *entry_price,
+                    }),
+                ),
+            ];
+            for (idx, (px, _)) in extra_tps.iter().enumerate() {
+                handles.push((
+                    DrawingHandle::ExtraTp(idx),
+                    xf.chart_point_to_pos(ChartPoint {
+                        time: *entry_time,
+                        price: *px,
+                    }),
+                ));
+            }
+            handles
+        }
         DrawingGeometry::HorizontalLine { .. }
         | DrawingGeometry::VerticalLine { .. }
         | DrawingGeometry::Brush { .. } => Vec::new(),
@@ -844,16 +1368,28 @@ fn hits_drawing_body(
         }
         DrawingGeometry::TradeSetup {
             entry_time,
+            end_time,
             entry_price,
             sl_price,
             tp_price,
+            extra_tps,
             ..
         } => {
             let x0 = xf.time_to_x(*entry_time);
-            pos.x >= x0 - tol
-                && [*entry_price, *sl_price, *tp_price]
-                    .iter()
-                    .any(|p| (pos.y - xf.price_to_y(*p)).abs() <= tol)
+            let x1 = xf
+                .time_to_x(trade_setup_end_time(*entry_time, *end_time, xf))
+                .max(x0 + 28.0);
+            let y_e = xf.price_to_y(*entry_price);
+            let y_sl = xf.price_to_y(*sl_price);
+            let y_tp = xf.price_to_y(*tp_price);
+            let mut y_min = y_e.min(y_sl).min(y_tp);
+            let mut y_max = y_e.max(y_sl).max(y_tp);
+            for (px, _) in extra_tps {
+                let yx = xf.price_to_y(*px);
+                y_min = y_min.min(yx);
+                y_max = y_max.max(yx);
+            }
+            pos.x >= x0 - tol && pos.x <= x1 + tol && pos.y >= y_min - tol && pos.y <= y_max + tol
         }
     }
 }
@@ -887,7 +1423,7 @@ pub fn apply_drawing_drag(
                 }
                 DrawingHandle::Point1 => *p1 = current,
                 DrawingHandle::Point2 => *p2 = current,
-                DrawingHandle::Point3 => {}
+                DrawingHandle::Point3 | DrawingHandle::Point4 | DrawingHandle::ExtraTp(_) => {}
             }
         }
         (
@@ -911,6 +1447,7 @@ pub fn apply_drawing_drag(
             DrawingHandle::Point3 => {
                 *price_offset = *oo + dp;
             }
+            DrawingHandle::Point4 | DrawingHandle::ExtraTp(_) => {}
         },
         (DrawingGeometry::HorizontalLine { price }, DrawingGeometry::HorizontalLine { price: op }) => {
             *price = (*op + dp).max(1e-8);
@@ -926,33 +1463,249 @@ pub fn apply_drawing_drag(
         (
             DrawingGeometry::TradeSetup {
                 entry_time,
+                end_time,
                 entry_price,
                 sl_price,
                 tp_price,
+                extra_tps,
+                order_type,
                 ..
             },
             DrawingGeometry::TradeSetup {
                 entry_time: ot,
+                end_time: oend,
                 entry_price: oe,
                 sl_price: osl,
                 tp_price: otp,
+                extra_tps: oextra,
                 ..
             },
         ) => match handle {
             DrawingHandle::Body => {
                 *entry_time = *ot + dt;
-                *entry_price = (*oe + dp).max(1e-8);
+                if *oend > *ot {
+                    *end_time = *oend + dt;
+                }
+                if *order_type != SetupOrderType::Market {
+                    *entry_price = (*oe + dp).max(1e-8);
+                }
                 *sl_price = (*osl + dp).max(1e-8);
                 *tp_price = (*otp + dp).max(1e-8);
+                for ((px, _), (opx, _)) in extra_tps.iter_mut().zip(oextra.iter()) {
+                    *px = (*opx + dp).max(1e-8);
+                }
             }
             DrawingHandle::Point1 => {
-                *entry_time = current.time;
-                *entry_price = current.price.max(1e-8);
+                if *order_type != SetupOrderType::Market {
+                    *entry_price = current.price.max(1e-8);
+                }
             }
             DrawingHandle::Point2 => *sl_price = current.price.max(1e-8),
             DrawingHandle::Point3 => *tp_price = current.price.max(1e-8),
+            DrawingHandle::Point4 => {
+                *end_time = current.time.max(*entry_time + 60);
+            }
+            DrawingHandle::ExtraTp(idx) => {
+                if let Some((px, _)) = extra_tps.get_mut(idx) {
+                    *px = current.price.max(1e-8);
+                }
+            }
         },
         _ => {}
+    }
+}
+
+/// Clips a line segment `[a, b]` to a circle `(center, r)`.
+pub(crate) fn clip_segment_to_circle(
+    a: Pos2,
+    b: Pos2,
+    center: Pos2,
+    r: f32,
+) -> Option<[Pos2; 2]> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let fx = a.x - center.x;
+    let fy = a.y - center.y;
+    let aa = dx * dx + dy * dy;
+    if aa < 1e-6 {
+        return ((fx * fx + fy * fy) <= r * r).then_some([a, b]);
+    }
+    let bb = 2.0 * (fx * dx + fy * dy);
+    let cc = fx * fx + fy * fy - r * r;
+    let disc = bb * bb - 4.0 * aa * cc;
+    if disc < 0.0 {
+        return None;
+    }
+    let sqrt_d = disc.sqrt();
+    let t0 = ((-bb - sqrt_d) / (2.0 * aa)).max(0.0);
+    let t1 = ((-bb + sqrt_d) / (2.0 * aa)).min(1.0);
+    if t0 > t1 {
+        return None;
+    }
+    Some([
+        Pos2::new(a.x + dx * t0, a.y + dy * t0),
+        Pos2::new(a.x + dx * t1, a.y + dy * t1),
+    ])
+}
+
+/// Clips a convex polygon against a circle approximated by a 28-gon using
+/// Sutherland-Hodgman half-plane clipping.
+fn clip_polygon_to_circle(pts: &[Pos2], center: Pos2, r: f32) -> Vec<Pos2> {
+    const SIDES: usize = 28;
+    let mut out = pts.to_vec();
+    for i in 0..SIDES {
+        if out.is_empty() {
+            break;
+        }
+        let a0 = (i as f32 / SIDES as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / SIDES as f32) * std::f32::consts::TAU;
+        let p0 = Pos2::new(center.x + r * a0.cos(), center.y + r * a0.sin());
+        let p1 = Pos2::new(center.x + r * a1.cos(), center.y + r * a1.sin());
+        let edge = p1 - p0;
+        let inside = |p: Pos2| edge.x * (p.y - p0.y) - edge.y * (p.x - p0.x) >= 0.0;
+        let intersect = |s: Pos2, e: Pos2| -> Pos2 {
+            let se = e - s;
+            let denom = edge.x * se.y - edge.y * se.x;
+            if denom.abs() < 1e-6 {
+                return s;
+            }
+            let t = ((p0.x - s.x) * edge.y - (p0.y - s.y) * edge.x) / -denom;
+            Pos2::new(s.x + se.x * t.clamp(0.0, 1.0), s.y + se.y * t.clamp(0.0, 1.0))
+        };
+        let mut next = Vec::with_capacity(out.len() + 2);
+        let mut s = *out.last().unwrap();
+        let mut s_in = inside(s);
+        for &e in &out {
+            let e_in = inside(e);
+            if e_in {
+                if !s_in {
+                    next.push(intersect(s, e));
+                }
+                next.push(e);
+            } else if s_in {
+                next.push(intersect(s, e));
+            }
+            s = e;
+            s_in = e_in;
+        }
+        out = next;
+    }
+    out
+}
+
+/// Painter wrapper that optionally clips all drawing primitives to a circle.
+struct CirclePainter<'a> {
+    painter: &'a egui::Painter,
+    clip: Option<(Pos2, f32)>,
+}
+
+impl<'a> CirclePainter<'a> {
+    fn line_segment(&self, pts: [Pos2; 2], stroke: Stroke) {
+        if let Some((c, r)) = self.clip {
+            if let Some(seg) = clip_segment_to_circle(pts[0], pts[1], c, r) {
+                self.painter.line_segment(seg, stroke);
+            }
+        } else {
+            self.painter.line_segment(pts, stroke);
+        }
+    }
+
+    fn line(&self, pts: Vec<Pos2>, stroke: Stroke) {
+        if let Some((c, r)) = self.clip {
+            for w in pts.windows(2) {
+                if let Some(seg) = clip_segment_to_circle(w[0], w[1], c, r) {
+                    self.painter.line_segment(seg, stroke);
+                }
+            }
+        } else {
+            self.painter.line(pts, stroke);
+        }
+    }
+
+    fn rect_filled(&self, rect: Rect, cr: impl Into<CornerRadius>, fill: Color32) {
+        if let Some((c, r)) = self.clip {
+            let bounds = Rect::from_center_size(c, Vec2::splat(r * 2.0));
+            if !rect.intersects(bounds) {
+                return;
+            }
+            let poly = clip_polygon_to_circle(
+                &[
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.right_bottom(),
+                    rect.left_bottom(),
+                ],
+                c,
+                r,
+            );
+            if poly.len() >= 3 {
+                self.painter.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
+            }
+        } else {
+            self.painter.rect_filled(rect, cr, fill);
+        }
+    }
+
+    fn rect_stroke(
+        &self,
+        rect: Rect,
+        cr: impl Into<CornerRadius>,
+        stroke: Stroke,
+        kind: egui::StrokeKind,
+    ) {
+        if self.clip.is_some() {
+            self.line_segment([rect.left_top(), rect.right_top()], stroke);
+            self.line_segment([rect.right_top(), rect.right_bottom()], stroke);
+            self.line_segment([rect.right_bottom(), rect.left_bottom()], stroke);
+            self.line_segment([rect.left_bottom(), rect.left_top()], stroke);
+        } else {
+            self.painter.rect_stroke(rect, cr, stroke, kind);
+        }
+    }
+
+    fn add_convex_polygon(&self, pts: Vec<Pos2>, fill: Color32, stroke: Stroke) {
+        if let Some((c, r)) = self.clip {
+            let clipped = clip_polygon_to_circle(&pts, c, r);
+            if clipped.len() >= 3 {
+                self.painter.add(Shape::convex_polygon(clipped, fill, stroke));
+            }
+        } else {
+            self.painter.add(Shape::convex_polygon(pts, fill, stroke));
+        }
+    }
+
+    fn text(
+        &self,
+        pos: Pos2,
+        align: Align2,
+        text: impl ToString,
+        font: FontId,
+        color: Color32,
+    ) {
+        if let Some((c, r)) = self.clip {
+            if pos.distance(c) > (r - 6.0).max(4.0) {
+                return;
+            }
+        }
+        self.painter.text(pos, align, text, font, color);
+    }
+
+    fn circle_filled(&self, pos: Pos2, radius: f32, fill: Color32) {
+        if let Some((c, r)) = self.clip {
+            if pos.distance(c) > r {
+                return;
+            }
+        }
+        self.painter.circle_filled(pos, radius, fill);
+    }
+
+    fn circle_stroke(&self, pos: Pos2, radius: f32, stroke: Stroke) {
+        if let Some((c, r)) = self.clip {
+            if pos.distance(c) > r {
+                return;
+            }
+        }
+        self.painter.circle_stroke(pos, radius, stroke);
     }
 }
 
@@ -966,6 +1719,44 @@ pub fn render_all_drawings(
     xf: &ChartTransform<'_>,
     theme: AppTheme,
 ) {
+    let cp = CirclePainter {
+        painter: plot_painter,
+        clip: None,
+    };
+    render_all_drawings_impl(&cp, full_painter, full_rect, mgr, symbol, digits, xf, theme, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_all_drawings_in_circle(
+    painter: &egui::Painter,
+    circle_center: Pos2,
+    circle_radius: f32,
+    lens_rect: Rect,
+    mgr: &DrawingManager,
+    symbol: &str,
+    digits: usize,
+    xf: &ChartTransform<'_>,
+    theme: AppTheme,
+) {
+    let cp = CirclePainter {
+        painter,
+        clip: Some((circle_center, circle_radius)),
+    };
+    render_all_drawings_impl(&cp, painter, lens_rect, mgr, symbol, digits, xf, theme, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_all_drawings_impl(
+    plot_painter: &CirclePainter<'_>,
+    full_painter: &egui::Painter,
+    full_rect: Rect,
+    mgr: &DrawingManager,
+    symbol: &str,
+    digits: usize,
+    xf: &ChartTransform<'_>,
+    theme: AppTheme,
+    show_axis_badges: bool,
+) {
     let pal = ThemePalette::for_theme(theme);
     let adapt_color = |c: Color32| -> Color32 {
         if !pal.is_dark && c == Color32::from_rgb(250, 204, 21) {
@@ -978,6 +1769,9 @@ pub fn render_all_drawings(
     };
     if mgr.show_drawings {
         for d in mgr.drawings_for(symbol) {
+            if !mgr.is_drawing_visible(symbol, d) {
+                continue;
+            }
             let selected = mgr.selected_id == Some(d.id);
             render_geometry(
                 plot_painter,
@@ -989,6 +1783,7 @@ pub fn render_all_drawings(
                 digits,
                 xf,
                 &pal,
+                show_axis_badges,
             );
         }
     }
@@ -1021,6 +1816,7 @@ pub fn render_all_drawings(
                         digits,
                         xf,
                         &pal,
+                        show_axis_badges,
                     );
                 }
             }
@@ -1045,6 +1841,7 @@ pub fn render_all_drawings(
                     digits,
                     xf,
                     &pal,
+                    show_axis_badges,
                 );
             }
             PendingDrawing::Brush { points } => {
@@ -1061,6 +1858,7 @@ pub fn render_all_drawings(
                     digits,
                     xf,
                     &pal,
+                    show_axis_badges,
                 );
             }
         }
@@ -1071,8 +1869,9 @@ pub fn render_all_drawings(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_geometry(
-    plot_painter: &egui::Painter,
+    plot_painter: &CirclePainter<'_>,
     full_painter: &egui::Painter,
     full_rect: Rect,
     geom: &DrawingGeometry,
@@ -1081,6 +1880,7 @@ fn render_geometry(
     digits: usize,
     xf: &ChartTransform<'_>,
     pal: &ThemePalette,
+    show_axis_badges: bool,
 ) {
     let width = if selected { 2.0 } else { 1.4 };
     let stroke = Stroke::new(width, color);
@@ -1101,18 +1901,20 @@ fn render_geometry(
                     [Pos2::new(xf.plot_rect.min.x, y), Pos2::new(xf.plot_rect.max.x, y)],
                     stroke,
                 );
-                let badge = Rect::from_min_max(
-                    Pos2::new(xf.plot_rect.max.x + 2.0, y - 8.0),
-                    Pos2::new(full_rect.max.x - 2.0, y + 8.0),
-                );
-                full_painter.rect_filled(badge, CornerRadius::same(3), color);
-                full_painter.text(
-                    badge.center(),
-                    Align2::CENTER_CENTER,
-                    format!("{price:.digits$}"),
-                    FontId::monospace(9.5),
-                    contrast_text(color),
-                );
+                if show_axis_badges {
+                    let badge = Rect::from_min_max(
+                        Pos2::new(xf.plot_rect.max.x + 2.0, y - 8.0),
+                        Pos2::new(full_rect.max.x - 2.0, y + 8.0),
+                    );
+                    full_painter.rect_filled(badge, CornerRadius::same(3), color);
+                    full_painter.text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        format!("{price:.digits$}"),
+                        FontId::monospace(9.5),
+                        contrast_text(color),
+                    );
+                }
             }
         }
         DrawingGeometry::VerticalLine { time } => {
@@ -1122,24 +1924,26 @@ fn render_geometry(
                     [Pos2::new(x, xf.plot_rect.min.y), Pos2::new(x, xf.plot_rect.max.y)],
                     stroke,
                 );
-                if let Some(dt) = chrono::DateTime::from_timestamp(*time, 0) {
-                    let lbl = if xf.timeframe.seconds() >= 86400 {
-                        dt.format("%Y-%m-%d").to_string()
-                    } else {
-                        dt.format("%m-%d %H:%M").to_string()
-                    };
-                    let badge = Rect::from_min_max(
-                        Pos2::new(x - 42.0, xf.plot_rect.max.y + 2.0),
-                        Pos2::new(x + 42.0, full_rect.max.y - 2.0),
-                    );
-                    full_painter.rect_filled(badge, CornerRadius::same(3), color);
-                    full_painter.text(
-                        badge.center(),
-                        Align2::CENTER_CENTER,
-                        lbl,
-                        FontId::monospace(9.5),
-                        contrast_text(color),
-                    );
+                if show_axis_badges {
+                    if let Some(dt) = chrono::DateTime::from_timestamp(*time, 0) {
+                        let lbl = if xf.timeframe.seconds() >= 86400 {
+                            dt.format("%Y-%m-%d").to_string()
+                        } else {
+                            dt.format("%m-%d %H:%M").to_string()
+                        };
+                        let badge = Rect::from_min_max(
+                            Pos2::new(x - 42.0, xf.plot_rect.max.y + 2.0),
+                            Pos2::new(x + 42.0, full_rect.max.y - 2.0),
+                        );
+                        full_painter.rect_filled(badge, CornerRadius::same(3), color);
+                        full_painter.text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            lbl,
+                            FontId::monospace(9.5),
+                            contrast_text(color),
+                        );
+                    }
                 }
             }
         }
@@ -1159,11 +1963,11 @@ fn render_geometry(
                 price: p2.price + *price_offset,
             });
             let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 24);
-            plot_painter.add(Shape::convex_polygon(
+            plot_painter.add_convex_polygon(
                 vec![a1, b1, b2, a2],
                 fill,
                 Stroke::NONE,
-            ));
+            );
             plot_painter.line_segment([a1, b1], stroke);
             plot_painter.line_segment([a2, b2], stroke);
             let mid1 = Pos2::new((a1.x + a2.x) * 0.5, (a1.y + a2.y) * 0.5);
@@ -1250,6 +2054,7 @@ fn render_geometry(
         DrawingGeometry::TradeSetup {
             is_long,
             entry_time,
+            end_time,
             entry_price,
             sl_price,
             tp_price,
@@ -1257,7 +2062,9 @@ fn render_geometry(
             ..
         } => {
             let x0 = xf.time_to_x(*entry_time);
-            let x1 = xf.plot_rect.max.x;
+            let x1 = xf
+                .time_to_x(trade_setup_end_time(*entry_time, *end_time, xf))
+                .max(x0 + 28.0);
             let sl_color = Color32::from_rgb(239, 68, 68);
             let tp_color = Color32::from_rgb(34, 197, 94);
             let y_entry = xf.price_to_y(*entry_price);
@@ -1282,10 +2089,17 @@ fn render_geometry(
                     [Pos2::new(x0, y), Pos2::new(x1, y)],
                     Stroke::new(if selected { 2.0 } else { 1.4 }, c),
                 );
-                let badge = Rect::from_min_max(
-                    Pos2::new(x1 - 92.0, y - 8.0),
-                    Pos2::new(x1 - 2.0, y + 8.0),
-                );
+                let badge = if x1 - x0 >= 100.0 {
+                    Rect::from_min_max(
+                        Pos2::new(x1 - 92.0, y - 8.0),
+                        Pos2::new(x1 - 2.0, y + 8.0),
+                    )
+                } else {
+                    Rect::from_min_max(
+                        Pos2::new(x1 + 4.0, y - 8.0),
+                        Pos2::new(x1 + 94.0, y + 8.0),
+                    )
+                };
                 plot_painter.rect_filled(badge, CornerRadius::same(3), c);
                 plot_painter.text(
                     badge.center(),
@@ -1295,11 +2109,20 @@ fn render_geometry(
                     contrast_text(c),
                 );
             };
+            let tp1_lbl = if extra_tps.is_empty() {
+                format!("TP {tp_price:.digits$}")
+            } else {
+                format!("TP1 {tp_price:.digits$}")
+            };
             line_at(y_entry, color, format!("Entry {entry_price:.digits$}"));
             line_at(y_sl, sl_color, format!("SL {sl_price:.digits$}"));
-            line_at(y_tp, tp_color, format!("TP {tp_price:.digits$}"));
-            for (px, pct) in extra_tps {
-                line_at(xf.price_to_y(*px), tp_color, format!("TP {px:.digits$} ({pct:.0}%)"));
+            line_at(y_tp, tp_color, tp1_lbl);
+            for (idx, (px, pct)) in extra_tps.iter().enumerate() {
+                line_at(
+                    xf.price_to_y(*px),
+                    tp_color,
+                    format!("TP{} {px:.digits$} ({pct:.0}%)", idx + 2),
+                );
             }
 
             let dir_lbl = if *is_long { "LONG" } else { "SHORT" };
@@ -1322,7 +2145,7 @@ fn render_geometry(
 }
 
 fn render_measure_overlay(
-    plot_painter: &egui::Painter,
+    plot_painter: &CirclePainter<'_>,
     m: &MeasureOverlay,
     digits: usize,
     xf: &ChartTransform<'_>,
@@ -1353,8 +2176,15 @@ fn render_measure_overlay(
     let bars_delta = ((m.p2.time - m.p1.time) as f64 / tf_sec as f64).round() as i64;
     let label = format!("{dp:+.digits$} ({pct:+.2}%, {points:+} pts) | {bars_delta} bars");
 
+    let x_min = xf.plot_rect.min.x + 90.0;
+    let x_max = xf.plot_rect.max.x - 90.0;
+    let clamped_x = if x_min <= x_max {
+        mid_x.clamp(x_min, x_max)
+    } else {
+        xf.plot_rect.center().x
+    };
     let box_pos = Pos2::new(
-        mid_x.clamp(xf.plot_rect.min.x + 90.0, xf.plot_rect.max.x - 90.0),
+        clamped_x,
         (rect.max.y + 16.0).min(xf.plot_rect.max.y - 16.0),
     );
     let box_rect = Rect::from_center_size(box_pos, Vec2::new(235.0, 22.0));
@@ -1480,6 +2310,7 @@ pub fn build_setup_orders(
         sl_price,
         tp_price,
         extra_tps,
+        order_type,
         ..
     } = geom
     else {
@@ -1491,29 +2322,43 @@ pub fn build_setup_orders(
     if extra_tps.is_empty() {
         tp_levels.push((*tp_price, 100.0));
     } else {
-        let used: f64 = extra_tps.iter().map(|(_, pct)| *pct).sum();
-        let primary_pct = (100.0 - used).max(0.0);
-        if primary_pct > 0.0 {
-            tp_levels.push((*tp_price, primary_pct));
+        let mut remaining = 100.0;
+        let mut capped_extras: Vec<(f64, f64)> = Vec::new();
+        for &(tp, pct) in extra_tps {
+            if pct > 0.0 && remaining > 0.0 {
+                let take = pct.min(remaining);
+                capped_extras.push((tp, take));
+                remaining -= take;
+            }
         }
-        tp_levels.extend(extra_tps.iter().copied().filter(|(_, pct)| *pct > 0.0));
+        if remaining > 0.0 {
+            tp_levels.push((*tp_price, remaining));
+        }
+        tp_levels.extend(capped_extras);
     }
 
     let tol = tick_size.max(1e-9) * 2.0;
     let mut out = Vec::new();
     for (entry, size) in summary.entry_prices.iter().zip(summary.entry_sizes.iter()) {
-        let order_kind: &'static str = if (entry - current_price).abs() <= tol {
-            "MARKET"
-        } else if *is_long {
-            if *entry < current_price {
-                "LIMIT"
-            } else {
-                "STOP"
+        let order_kind: &'static str = match order_type {
+            SetupOrderType::Market => "MARKET",
+            SetupOrderType::Limit => "LIMIT",
+            SetupOrderType::Stop => "STOP",
+            SetupOrderType::Auto => {
+                if (entry - current_price).abs() <= tol {
+                    "MARKET"
+                } else if *is_long {
+                    if *entry < current_price {
+                        "LIMIT"
+                    } else {
+                        "STOP"
+                    }
+                } else if *entry > current_price {
+                    "LIMIT"
+                } else {
+                    "STOP"
+                }
             }
-        } else if *entry > current_price {
-            "LIMIT"
-        } else {
-            "STOP"
         };
         for (tp, pct) in &tp_levels {
             let raw_vol = size * (pct / 100.0);
@@ -1594,6 +2439,7 @@ mod tests {
                 id: 1,
                 color: DrawingTool::HorizontalLine.color(),
                 geometry: DrawingGeometry::HorizontalLine { price: 1.1000 },
+                group: None,
             },
             ChartDrawing {
                 id: 2,
@@ -1608,6 +2454,7 @@ mod tests {
                         price: 1.1050,
                     },
                 },
+                group: None,
             },
         ];
 
@@ -1622,5 +2469,156 @@ mod tests {
             hit_test_drawings(p_hline, &drawings, None, &xf),
             Some((1, DrawingHandle::Body))
         );
+    }
+
+    #[test]
+    fn trade_setup_horizontal_lines_and_extra_tps_are_grabbable_and_movable() {
+        let bars = sample_bars(60, 1_700_000_000, 60);
+        let xf = ChartTransform {
+            plot_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0)),
+            bars: &bars,
+            timeframe: crate::protocol::Timeframe::M1,
+            right_idx_f: 59.0,
+            bar_spacing: 8.0,
+            min_p: 1.0800,
+            max_p: 1.1200,
+        };
+        let geom = DrawingGeometry::TradeSetup {
+            is_long: true,
+            entry_time: bars[20].time,
+            end_time: bars[35].time,
+            entry_price: 1.1000,
+            sl_price: 1.0950,
+            tp_price: 1.1100,
+            extra_tps: vec![(1.1150, 50.0)],
+            risk_mode: RiskMode::Dollar(100.0),
+            split_entries: 1,
+            ladder_from_price: 1.1000,
+            order_type: SetupOrderType::Limit,
+        };
+        let drawings = vec![ChartDrawing {
+            id: 7,
+            color: Color32::GREEN,
+            geometry: geom.clone(),
+            group: None,
+        }];
+
+        let mid_x = xf.time_to_x(bars[27].time);
+        assert_eq!(
+            hit_test_drawings(Pos2::new(mid_x, xf.price_to_y(1.1000)), &drawings, Some(7), &xf),
+            Some((7, DrawingHandle::Point1))
+        );
+        assert_eq!(
+            hit_test_drawings(Pos2::new(mid_x, xf.price_to_y(1.0950)), &drawings, Some(7), &xf),
+            Some((7, DrawingHandle::Point2))
+        );
+        assert_eq!(
+            hit_test_drawings(Pos2::new(mid_x, xf.price_to_y(1.1100)), &drawings, Some(7), &xf),
+            Some((7, DrawingHandle::Point3))
+        );
+        assert_eq!(
+            hit_test_drawings(Pos2::new(mid_x, xf.price_to_y(1.1150)), &drawings, Some(7), &xf),
+            Some((7, DrawingHandle::ExtraTp(0)))
+        );
+
+        let mut moved = geom.clone();
+        apply_drawing_drag(
+            &mut moved,
+            &geom,
+            DrawingHandle::ExtraTp(0),
+            ChartPoint { time: bars[27].time, price: 1.1150 },
+            ChartPoint { time: bars[27].time, price: 1.1180 },
+        );
+        if let DrawingGeometry::TradeSetup { extra_tps, .. } = &moved {
+            assert!((extra_tps[0].0 - 1.1180).abs() < 1e-9);
+        } else {
+            panic!("expected TradeSetup");
+        }
+
+        let orders = build_setup_orders(&moved, "EURUSD", 10_000.0, 1.0, 0.0001, 0.01, 100.0, 0.01, 1.1000)
+            .expect("orders");
+        assert!(orders.iter().all(|o| o.order_kind == "LIMIT"));
+    }
+
+    #[test]
+    fn candle_center_x_snaps_intra_bar_execution_to_candle_center() {
+        let bars = sample_bars(30, 1_700_000_000, 3600);
+        let xf = ChartTransform {
+            plot_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0)),
+            bars: &bars,
+            timeframe: Timeframe::H1,
+            right_idx_f: 29.0,
+            bar_spacing: 12.0,
+            min_p: 1.0800,
+            max_p: 1.1200,
+        };
+        let bar10_center = xf.time_to_x(bars[10].time);
+        assert!((xf.candle_center_x(bars[10].time + 1845) - bar10_center).abs() < 1e-4);
+        assert!((xf.candle_center_x(bars[10].time + 3599) - bar10_center).abs() < 1e-4);
+
+        let bar_last_center = xf.time_to_x(bars[29].time);
+        assert!((xf.candle_center_x(bars[29].time + 1200) - bar_last_center).abs() < 1e-4);
+    }
+
+    #[test]
+    fn magnet_mode_snaps_to_nearest_candle_ohlc() {
+        let mut bars = sample_bars(30, 1_700_000_000, 3600);
+        bars[20].open = 1.1010;
+        bars[20].high = 1.1095;
+        bars[20].low = 1.0950;
+        bars[20].close = 1.1040;
+        let xf = ChartTransform {
+            plot_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0)),
+            bars: &bars,
+            timeframe: Timeframe::H1,
+            right_idx_f: 29.0,
+            bar_spacing: 12.0,
+            min_p: 1.0800,
+            max_p: 1.1200,
+        };
+        let x20 = xf.time_to_x(bars[20].time);
+        let near_high = Pos2::new(x20 + 2.0, xf.price_to_y(1.1095) + 5.0);
+        let snapped_high = xf.pos_to_chart_point_snapped(near_high, 4, true);
+        assert_eq!(snapped_high.time, bars[20].time);
+        assert!((snapped_high.price - 1.1095).abs() < 1e-6);
+
+        let near_low = Pos2::new(x20 - 2.0, xf.price_to_y(1.0950) - 4.0);
+        let snapped_low = xf.pos_to_chart_point_snapped(near_low, 4, true);
+        assert_eq!(snapped_low.time, bars[20].time);
+        assert!((snapped_low.price - 1.0950).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shift_angle_snap_locks_horizontal_45_and_vertical() {
+        let bars = sample_bars(30, 1_700_000_000, 3600);
+        let xf = ChartTransform {
+            plot_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 400.0)),
+            bars: &bars,
+            timeframe: Timeframe::H1,
+            right_idx_f: 29.0,
+            bar_spacing: 12.0,
+            min_p: 1.0800,
+            max_p: 1.1200,
+        };
+        let anchor = ChartPoint {
+            time: bars[15].time,
+            price: 1.1000,
+        };
+        let a = xf.chart_point_to_pos(anchor);
+
+        // Near horizontal -> price locked to anchor
+        let h_pt = xf.snap_angle_point(anchor, Pos2::new(a.x + 100.0, a.y + 8.0), 4);
+        assert!((h_pt.price - anchor.price).abs() < 1e-9);
+
+        // Near vertical -> time locked to anchor
+        let v_pt = xf.snap_angle_point(anchor, Pos2::new(a.x + 6.0, a.y - 90.0), 4);
+        assert_eq!(v_pt.time, anchor.time);
+
+        // Near 45° -> |dx| == |dy| in screen space
+        let d_pt = xf.snap_angle_point(anchor, Pos2::new(a.x + 80.0, a.y - 72.0), 4);
+        let d_pos = xf.chart_point_to_pos(d_pt);
+        let dx = (d_pos.x - a.x).abs();
+        let dy = (d_pos.y - a.y).abs();
+        assert!((dx - dy).abs() < 2.0, "expected ~45 deg, dx={dx}, dy={dy}");
     }
 }

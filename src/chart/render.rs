@@ -7,19 +7,19 @@ use crate::drawings::{
 };
 use crate::indicators::compute_ema;
 use crate::protocol::{estimate_price_pnl, format_pnl_badge};
-use crate::theme::{contrast_text, ThemePalette};
+use crate::theme::{contrast_text, LineStyle};
 
 use super::context_menu::show_chart_context_menu;
 use super::draw;
 use super::geometry::{
     alert_condition_for_price, bar_time_signed, bar_x_signed, build_two_point_geometry,
-    draw_dashed_hline, fmt_price, fmt_time, line_price_at, plus_button_rect, round_price,
-    should_show_synced_horizontal, sync_chart_dataset_state,
+    draw_dotted_segment, draw_styled_hline, fmt_price, fmt_time, line_price_at, plus_button_rect,
+    round_price, should_show_synced_horizontal, sync_chart_dataset_state,
 };
-use super::hit_test::{commit_trade_drag, find_hovered_alarm_line, find_hovered_trade_line};
+use super::hit_test::{commit_trade_drag, find_hovered_alarm_line};
 use super::trade_lines::{
-    candle_overlap_opacity, format_order_line_label, format_position_line_label,
-    format_stop_line_label, resolve_right_label_rect, TradeLineSpec,
+    candles_reach_right, draw_side_pill, format_order_line_label, format_position_line_label,
+    format_stop_line_label, LabelSide, TradeLineSpec,
 };
 use super::{
     ChartOutput, ChartParams, ChartState, ChartStyle, DragMode, SharedCrosshair, TradeDragKind,
@@ -57,7 +57,7 @@ pub fn render_chart(
         Sense::click_and_drag(),
     );
     let painter = ui.painter_at(full_rect);
-    let pal = ThemePalette::for_theme(params.theme);
+    let pal = params.palette;
 
     painter.rect_filled(full_rect, 0.0, pal.chart_bg);
 
@@ -92,15 +92,17 @@ pub fn render_chart(
         .size()
         .x;
     let axis_right_w = (price_text_w.max(cd_text_w) + 10.0).clamp(58.0, 86.0);
-    let axis_bottom_h = 24.0;
+    let axis_bottom_h: f32 = 24.0;
     // OHLCV/spread now lives in the pane header (next to the ticker/timeframe
     // selectors, in app/chart_grid.rs), not as a strip or badge inside the plot --
     // no top space reserved here.
+    let fixed_axis_right_w = axis_right_w.min((full_rect.width() - 20.0).max(0.0));
+    let fixed_axis_bottom_h = axis_bottom_h.min((full_rect.height() - 20.0).max(0.0));
     let plot_rect = Rect::from_min_max(
         full_rect.min,
         Pos2::new(
-            (full_rect.max.x - axis_right_w).max(full_rect.min.x + 80.0),
-            (full_rect.max.y - axis_bottom_h).max(full_rect.min.y + 80.0),
+            (full_rect.max.x - fixed_axis_right_w).max(full_rect.min.x + 1.0),
+            (full_rect.max.y - fixed_axis_bottom_h).max(full_rect.min.y + 1.0),
         ),
     );
     let price_axis_rect = Rect::from_min_max(
@@ -152,8 +154,21 @@ pub fn render_chart(
         return out;
     }
 
-    let n = params.bars.len();
+    let renko_storage = if params.chart_style == ChartStyle::Renko {
+        let built = crate::indicators::build_renko_bars(
+            params.bars,
+            params.digits,
+            params.renko_brick_size,
+        );
+        if built.is_empty() { None } else { Some(built) }
+    } else {
+        None
+    };
+    let series_bars = renko_storage.as_deref().unwrap_or(params.bars);
+    let n = series_bars.len();
     let hover_pos = response.hover_pos();
+    let (shift_held, ctrl_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+    let magnet_mode = state.drawings.magnet_mode ^ ctrl_held;
 
     // Cancel pending drawing / exit active drawing tool on Escape or right-click; Delete selected on Del/Backspace
     let wants_kbd = ui.ctx().egui_wants_keyboard_input();
@@ -165,7 +180,7 @@ pub fn render_chart(
     });
     let prev_xf = (state.last_max_price > state.last_min_price).then(|| ChartTransform {
         plot_rect,
-        bars: params.bars,
+        bars: series_bars,
         timeframe: params.timeframe,
         right_idx_f: state.last_right_idx_f,
         bar_spacing: state.bar_spacing,
@@ -181,8 +196,8 @@ pub fn render_chart(
             if !plot_rect.contains(p) {
                 return None;
             }
-            let (id, _) =
-                hit_test_drawings(p, state.drawings.drawings_for(params.symbol), state.drawings.selected_id, xf)?;
+            let vis = state.drawings.visible_drawings_for(params.symbol);
+            let (id, _) = hit_test_drawings(p, &vis, state.drawings.selected_id, xf)?;
             state
                 .drawings
                 .drawings_for(params.symbol)
@@ -205,6 +220,8 @@ pub fn render_chart(
             state.drawings.selected_id = None;
         }
         state.drawings.active_drag = None;
+        state.trade_drag = None;
+        state.alarm_drag = None;
         if state.drag_mode == DragMode::Drawing {
             state.drag_mode = DragMode::None;
         }
@@ -225,21 +242,28 @@ pub fn render_chart(
         None
     };
 
+    let setup_active = matches!(
+        state.drawings.active_tool,
+        DrawingTool::LongSetup | DrawingTool::ShortSetup
+    ) || state
+        .drawings
+        .visible_drawings_for(params.symbol)
+        .iter()
+        .any(|d| matches!(d.geometry, DrawingGeometry::TradeSetup { .. }));
+
     let hovered_trade_line = if state.drawings.active_tool == DrawingTool::Cursor
+        && !setup_active
         && hovered_plus_rect.is_none()
         && params.show_trade_lines
         && state.last_max_price > state.last_min_price
     {
         hover_pos.and_then(|p| {
-            find_hovered_trade_line(
-                p,
-                plot_rect,
-                state.last_min_price,
-                state.last_max_price,
-                params.positions,
-                params.orders,
-                params.symbol,
-            )
+            state
+                .trade_pill_hits
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(p))
+                .map(|(_, td)| *td)
         })
     } else {
         None
@@ -287,9 +311,10 @@ pub fn render_chart(
     {
         hover_pos.zip(prev_xf.as_ref()).and_then(|(p, xf)| {
             if plot_rect.contains(p) {
+                let vis = state.drawings.visible_drawings_for(params.symbol);
                 hit_test_drawings(
                     p,
-                    state.drawings.drawings_for(params.symbol),
+                    &vis,
                     state.drawings.selected_id,
                     xf,
                 )
@@ -300,6 +325,26 @@ pub fn render_chart(
     } else {
         None
     };
+
+    // Middle-click deletes the hovered drawing under the cursor.
+    if response.clicked_by(egui::PointerButton::Middle) && state.drawings.show_drawings {
+        if let (Some(p), Some(xf)) = (hover_pos, prev_xf.as_ref()) {
+            if plot_rect.contains(p) {
+                let vis = state.drawings.visible_drawings_for(params.symbol);
+                if let Some((id, _)) = hit_test_drawings(p, &vis, state.drawings.selected_id, xf) {
+                    if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
+                        list.retain(|d| d.id != id);
+                    }
+                    if state.drawings.selected_id == Some(id) {
+                        state.drawings.selected_id = None;
+                    }
+                    if state.drawings.active_drag.as_ref().is_some_and(|d| d.id == id) {
+                        state.drawings.active_drag = None;
+                    }
+                }
+            }
+        }
+    }
 
     // Single-click placement / step completion for drawing tools & selection for Cursor
     if response.clicked() {
@@ -312,7 +357,7 @@ pub fn render_chart(
                     .or_else(|| params.bars.last().map(|b| b.close));
                 out.add_alert = Some((price, alert_condition_for_price(price, ref_bid)));
             } else if plot_rect.contains(pos) {
-                let pt = xf.pos_to_chart_point(pos, params.digits);
+                let pt = xf.pos_to_chart_point_snapped(pos, params.digits, magnet_mode);
                 let tool = state.drawings.active_tool;
                 match tool {
                     DrawingTool::Cursor => {
@@ -329,6 +374,7 @@ pub fn render_chart(
                                 id,
                                 color: tool.color(),
                                 geometry: DrawingGeometry::HorizontalLine { price: pt.price },
+                                group: None,
                             },
                         );
                     }
@@ -340,6 +386,7 @@ pub fn render_chart(
                                 id,
                                 color: tool.color(),
                                 geometry: DrawingGeometry::VerticalLine { time: pt.time },
+                                group: None,
                             },
                         );
                     }
@@ -353,7 +400,14 @@ pub fn render_chart(
                                 p1,
                                 drag_gesture: false,
                                 ..
-                            }) if p_tool == tool => build_two_point_geometry(tool, p1, pt),
+                            }) if p_tool == tool => {
+                                let end_pt = if shift_held {
+                                    xf.snap_angle_point(p1, pos, params.digits)
+                                } else {
+                                    pt
+                                };
+                                build_two_point_geometry(tool, p1, end_pt)
+                            }
                             _ => {
                                 state.drawings.pending = Some(PendingDrawing::TwoPoint {
                                     tool,
@@ -372,6 +426,7 @@ pub fn render_chart(
                                     id,
                                     color: tool.color(),
                                     geometry,
+                                    group: None,
                                 },
                             );
                         }
@@ -384,9 +439,14 @@ pub fn render_chart(
                                 drag_gesture: false,
                                 ..
                             }) => {
+                                let end_pt = if shift_held {
+                                    xf.snap_angle_point(p1, pos, params.digits)
+                                } else {
+                                    pt
+                                };
                                 state.drawings.pending = Some(PendingDrawing::Channel {
                                     p1,
-                                    p2: pt,
+                                    p2: end_pt,
                                     p3_offset: 0.0,
                                     stage: 2,
                                     drag_gesture: false,
@@ -420,6 +480,7 @@ pub fn render_chart(
                                     id,
                                     color: tool.color(),
                                     geometry,
+                                    group: None,
                                 },
                             );
                         }
@@ -461,6 +522,7 @@ pub fn render_chart(
                                 geometry: DrawingGeometry::TradeSetup {
                                     is_long,
                                     entry_time: pt.time,
+                                    end_time: pt.time + 20 * params.timeframe.seconds().max(1),
                                     entry_price: pt.price,
                                     sl_price: sl_price.max(1e-8),
                                     tp_price: tp_price.max(1e-8),
@@ -468,9 +530,12 @@ pub fn render_chart(
                                     risk_mode: RiskMode::Percent(1.0),
                                     split_entries: 1,
                                     ladder_from_price,
+                                    order_type: crate::drawings::SetupOrderType::Auto,
                                 },
+                                group: None,
                             },
                         );
+                        state.drawings.selected_id = Some(id);
                     }
                 }
             }
@@ -500,7 +565,7 @@ pub fn render_chart(
                 let tool = state.drawings.active_tool;
                 if tool != DrawingTool::Cursor {
                     if let Some(xf) = prev_xf.as_ref() {
-                        let pt = xf.pos_to_chart_point(p, params.digits);
+                        let pt = xf.pos_to_chart_point_snapped(p, params.digits, magnet_mode);
                         match tool {
                             DrawingTool::Brush => {
                                 state.drag_mode = DragMode::Drawing;
@@ -555,17 +620,16 @@ pub fn render_chart(
                     }
                     state.trade_drag = None;
                     state.alarm_drag = None;
-                } else if let Some(td) = (params.show_trade_lines && state.last_max_price > state.last_min_price)
+                } else if let Some(td) = (!setup_active
+                    && params.show_trade_lines
+                    && state.last_max_price > state.last_min_price)
                     .then(|| {
-                        find_hovered_trade_line(
-                            p,
-                            plot_rect,
-                            state.last_min_price,
-                            state.last_max_price,
-                            params.positions,
-                            params.orders,
-                            params.symbol,
-                        )
+                        state
+                            .trade_pill_hits
+                            .iter()
+                            .rev()
+                            .find(|(r, _)| r.contains(p))
+                            .map(|(_, td)| *td)
                     })
                     .flatten()
                 {
@@ -590,7 +654,17 @@ pub fn render_chart(
                     state.alarm_drag = Some(al);
                     state.trade_drag = None;
                     state.drawings.active_drag = None;
-                } else if let (Some((id, handle)), Some(xf)) = (hovered_drawing, prev_xf.as_ref()) {
+                } else if let (Some((id, handle)), Some(xf)) = (
+                    if state.drawings.show_drawings {
+                        prev_xf.as_ref().and_then(|xf| {
+                            let vis = state.drawings.visible_drawings_for(params.symbol);
+                            hit_test_drawings(p, &vis, state.drawings.selected_id, xf)
+                        })
+                    } else {
+                        None
+                    },
+                    prev_xf.as_ref(),
+                ) {
                     if let Some(orig) = state
                         .drawings
                         .drawings_for(params.symbol)
@@ -603,7 +677,7 @@ pub fn render_chart(
                         state.drawings.active_drag = Some(DrawingDragState {
                             id,
                             handle,
-                            start_pointer: xf.pos_to_chart_point(p, params.digits),
+                            start_pointer: xf.pos_to_chart_point_snapped(p, params.digits, magnet_mode),
                             original: orig,
                         });
                     } else {
@@ -658,6 +732,7 @@ pub fn render_chart(
                                 id,
                                 color: DrawingTool::Brush.color(),
                                 geometry: DrawingGeometry::Brush { points },
+                                group: None,
                             });
                         }
                     }
@@ -675,6 +750,7 @@ pub fn render_chart(
                                     id,
                                     color: tool.color(),
                                     geometry,
+                                    group: None,
                                 });
                             }
                         } else {
@@ -750,7 +826,7 @@ pub fn render_chart(
         || state.drag_mode == DragMode::AlarmLine
         || (state.drag_mode == DragMode::None && (hovered_trade_line.is_some() || hovered_alarm_line.is_some()))
     {
-        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        ui.ctx().set_cursor_icon(CursorIcon::AllScroll);
     } else if state.drag_mode == DragMode::Drawing {
         if state.drawings.active_drag.is_some() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -765,7 +841,7 @@ pub fn render_chart(
         ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
     }
 
-    let visible_bars_f = plot_rect.width() / state.bar_spacing.max(1.0);
+    let visible_bars_f = plot_rect.width() / state.bar_spacing.max(MIN_BAR_SPACING);
     // Allow shifting the chart all the way across the viewport in either direction while keeping >= 2 bars visible.
     let min_scroll = -(visible_bars_f - 2.0).max(25.0);
     let max_scroll = (n as f32 - 2.0).max(0.0);
@@ -775,12 +851,13 @@ pub fn render_chart(
         let delta = response.drag_delta();
         match state.drag_mode {
             DragMode::Plot => {
-                state.right_offset_bars += delta.x / state.bar_spacing.max(1.0);
+                state.right_offset_bars += delta.x / state.bar_spacing.max(MIN_BAR_SPACING);
                 state.right_offset_bars = state.right_offset_bars.clamp(min_scroll, max_scroll);
             }
             DragMode::TimeAxis => {
                 let factor = (1.0 + delta.x * 0.008).clamp(0.6, 1.6);
-                state.bar_spacing = (state.bar_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
+                state.bar_spacing =
+                    (state.bar_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
             }
             DragMode::PriceAxis
             | DragMode::TradeLine
@@ -808,23 +885,29 @@ pub fn render_chart(
 
     if let Some(pos) = hover_pos {
         if plot_rect.contains(pos) {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            let (scroll_y, ctrl_held) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
             if scroll_y.abs() > 0.1 {
-                let old_spacing = state.bar_spacing;
-                let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
-                let new_spacing = (old_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
-                if (new_spacing - old_spacing).abs() > 0.001 {
-                    let dist_from_right_px = plot_rect.max.x - pos.x;
-                    let bars_from_right_old = dist_from_right_px / old_spacing;
-                    let bars_from_right_new = dist_from_right_px / new_spacing;
-                    state.right_offset_bars += bars_from_right_old - bars_from_right_new;
-                    state.bar_spacing = new_spacing;
+                if state.magnifier_enabled && ctrl_held {
+                    state.magnifier_diameter = (state.magnifier_diameter + scroll_y * 0.4)
+                        .clamp(super::MIN_MAGNIFIER_DIAMETER, super::MAX_MAGNIFIER_DIAMETER);
+                } else {
+                    let old_spacing = state.bar_spacing;
+                    let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
+                    let new_spacing = (old_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
+                    if (new_spacing - old_spacing).abs() > 0.001 {
+                        let dist_from_right_px = plot_rect.max.x - pos.x;
+                        let bars_from_right_old = dist_from_right_px / old_spacing;
+                        let bars_from_right_new = dist_from_right_px / new_spacing;
+                        state.right_offset_bars += bars_from_right_old - bars_from_right_new;
+                        state.bar_spacing = new_spacing;
+                    }
                 }
             }
         }
     }
 
-    let visible_bars_f = plot_rect.width() / state.bar_spacing.max(1.0);
+    let render_spacing = state.bar_spacing.max(MIN_BAR_SPACING);
+    let visible_bars_f = plot_rect.width() / render_spacing;
     let min_scroll = -(visible_bars_f - 2.0).max(25.0);
     state.right_offset_bars = state.right_offset_bars.clamp(min_scroll, max_scroll);
     let right_idx_f = (n as f32 - 1.0) - state.right_offset_bars;
@@ -839,26 +922,26 @@ pub fn render_chart(
     }
 
     let bar_x = |idx: usize| -> f32 {
-        bar_x_signed(plot_rect, right_idx_f, state.bar_spacing, idx as isize)
+        bar_x_signed(plot_rect, right_idx_f, render_spacing, idx as isize)
     };
 
     // Visible price range (auto-scale baseline)
     let mut auto_min_p = f64::MAX;
     let mut auto_max_p = f64::MIN;
     let mut max_vol = 1_u64;
-    for b in &params.bars[start_idx..end_idx] {
+    for b in &series_bars[start_idx..end_idx] {
         auto_min_p = auto_min_p.min(b.low);
         auto_max_p = auto_max_p.max(b.high);
         max_vol = max_vol.max(b.volume);
     }
 
     let ema20 = if params.show_ema20 {
-        Some(compute_ema(params.bars, 20))
+        Some(compute_ema(series_bars, 20))
     } else {
         None
     };
     let ema50 = if params.show_ema50 {
-        Some(compute_ema(params.bars, 50))
+        Some(compute_ema(series_bars, 50))
     } else {
         None
     };
@@ -925,10 +1008,10 @@ pub fn render_chart(
 
     let cur_xf = ChartTransform {
         plot_rect,
-        bars: params.bars,
+        bars: series_bars,
         timeframe: params.timeframe,
         right_idx_f,
-        bar_spacing: state.bar_spacing,
+        bar_spacing: render_spacing,
         min_p,
         max_p,
     };
@@ -953,10 +1036,36 @@ pub fn render_chart(
             pointer.x.clamp(plot_rect.min.x, plot_rect.max.x),
             pointer.y.clamp(plot_rect.min.y, plot_rect.max.y),
         );
-        let pt = cur_xf.pos_to_chart_point(clamped, params.digits);
+        let pt = cur_xf.pos_to_chart_point_snapped(clamped, params.digits, magnet_mode);
 
         if state.drag_mode == DragMode::Drawing && response.dragged() {
             if let Some(drag) = state.drawings.active_drag.as_ref() {
+                let drag_pt = if shift_held {
+                    let opp_anchor = match (&drag.original, drag.handle) {
+                        (
+                            DrawingGeometry::TrendLine { p1: _, p2 }
+                            | DrawingGeometry::Ray { p1: _, p2 }
+                            | DrawingGeometry::FibRetracement { p1: _, p2 }
+                            | DrawingGeometry::Rectangle { p1: _, p2 }
+                            | DrawingGeometry::Channel { p1: _, p2, .. },
+                            crate::drawings::DrawingHandle::Point1,
+                        ) => Some(*p2),
+                        (
+                            DrawingGeometry::TrendLine { p1, p2: _ }
+                            | DrawingGeometry::Ray { p1, p2: _ }
+                            | DrawingGeometry::FibRetracement { p1, p2: _ }
+                            | DrawingGeometry::Rectangle { p1, p2: _ }
+                            | DrawingGeometry::Channel { p1, p2: _, .. },
+                            crate::drawings::DrawingHandle::Point2,
+                        ) => Some(*p1),
+                        _ => None,
+                    };
+                    opp_anchor
+                        .map(|a| cur_xf.snap_angle_point(a, clamped, params.digits))
+                        .unwrap_or(pt)
+                } else {
+                    pt
+                };
                 if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
                     if let Some(item) = list.iter_mut().find(|d| d.id == drag.id) {
                         apply_drawing_drag(
@@ -964,7 +1073,7 @@ pub fn render_chart(
                             &drag.original,
                             drag.handle,
                             drag.start_pointer,
-                            pt,
+                            drag_pt,
                         );
                     }
                 }
@@ -972,8 +1081,12 @@ pub fn render_chart(
         }
 
         match state.drawings.pending.as_mut() {
-            Some(PendingDrawing::TwoPoint { p2, .. }) => {
-                *p2 = pt;
+            Some(PendingDrawing::TwoPoint { p1, p2, .. }) => {
+                *p2 = if shift_held {
+                    cur_xf.snap_angle_point(*p1, clamped, params.digits)
+                } else {
+                    pt
+                };
             }
             Some(PendingDrawing::Channel {
                 p1,
@@ -983,7 +1096,11 @@ pub fn render_chart(
                 ..
             }) => {
                 if *stage == 1 {
-                    *p2 = pt;
+                    *p2 = if shift_held {
+                        cur_xf.snap_angle_point(*p1, clamped, params.digits)
+                    } else {
+                        pt
+                    };
                 } else {
                     *p3_offset = pt.price - line_price_at(*p1, *p2, pt.time);
                 }
@@ -1001,7 +1118,11 @@ pub fn render_chart(
         }
 
         if let Some(m) = state.drawings.measure.as_mut().filter(|m| m.active) {
-            m.p2 = pt;
+            m.p2 = if shift_held {
+                cur_xf.snap_angle_point(m.p1, clamped, params.digits)
+            } else {
+                pt
+            };
         }
     }
 
@@ -1013,12 +1134,13 @@ pub fn render_chart(
         &painter,
         plot_rect,
         right_idx_f,
-        state.bar_spacing,
+        render_spacing,
         left_idx_f,
-        params.bars,
+        series_bars,
         params.timeframe,
         params.show_grid,
         &pal,
+        params.lang,
     );
 
     let up_color = pal.up_candle;
@@ -1028,56 +1150,53 @@ pub fn render_chart(
     // visually distinguishable at all, see micro_line_width_for_spacing below).
     // Bars/Line keep the plain continuously-scaled width; they don't have this
     // merged/gapped artifact.
-    let body_w = if params.chart_style == ChartStyle::Candlesticks {
-        draw::candle_body_width_for_spacing(state.bar_spacing)
+    let body_w = if matches!(params.chart_style, ChartStyle::Candlesticks | ChartStyle::Renko) {
+        draw::candle_body_width_for_spacing(render_spacing)
     } else {
-        (state.bar_spacing * 0.68).clamp(1.5, 24.0)
+        (render_spacing * 0.72).clamp(1.5, 24.0)
+    };
+
+    let micro_line_w = if matches!(params.chart_style, ChartStyle::Candlesticks | ChartStyle::Renko) {
+        draw::micro_line_width_for_spacing(render_spacing)
+    } else {
+        None
     };
 
     if params.show_volume {
         draw::draw_volume_histogram(
             &plot_painter,
             plot_rect,
-            params.bars,
+            series_bars,
             start_idx,
             end_idx,
             max_vol,
-            body_w,
+            micro_line_w.unwrap_or(body_w),
             bar_x,
             up_color,
             down_color,
         );
     }
-
-    let micro_line_w = if params.chart_style == ChartStyle::Candlesticks {
-        draw::micro_line_width_for_spacing(state.bar_spacing)
-    } else {
-        None
-    };
     let candle_shapes = if let Some(line_w) = micro_line_w {
         draw::draw_price_series_micro(
             &plot_painter,
-            params.bars,
+            series_bars,
             start_idx,
             end_idx,
             bar_x,
             price_to_y,
-            up_color,
-            down_color,
+            &pal,
             line_w,
         )
     } else {
         draw::draw_price_series(
             &plot_painter,
-            params.bars,
+            series_bars,
             start_idx,
             end_idx,
             bar_x,
             price_to_y,
             params.chart_style,
-            up_color,
-            down_color,
-            pal.line_series,
+            &pal,
             body_w,
         )
     };
@@ -1093,6 +1212,28 @@ pub fn render_chart(
         &pal,
     );
 
+    // Keep any Market-mode TradeSetup's entry locked to the live market price.
+    if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
+        for d in list.iter_mut() {
+            if let DrawingGeometry::TradeSetup {
+                is_long,
+                entry_price,
+                order_type: crate::drawings::SetupOrderType::Market,
+                ..
+            } = &mut d.geometry
+            {
+                if let Some(p) = params
+                    .latest_tick
+                    .map(|t| if *is_long { t.ask } else { t.bid })
+                    .filter(|p| *p > 0.0)
+                    .or_else(|| params.bars.last().map(|b| b.close))
+                {
+                    *entry_price = p;
+                }
+            }
+        }
+    }
+
     // User drawings (Trend lines, Rays, H/V lines, Channels, Fibs, Rectangles, Brush, Measure)
     render_all_drawings(
         &plot_painter,
@@ -1105,22 +1246,44 @@ pub fn render_chart(
         params.theme,
     );
 
+    if magnet_mode
+        && (state.drawings.active_tool != DrawingTool::Cursor || state.drag_mode == DragMode::Drawing)
+    {
+        if let Some(pos) = hover_pos.or_else(|| response.interact_pointer_pos()) {
+            if plot_rect.contains(pos) {
+                let snap_pt = cur_xf.pos_to_chart_point_snapped(pos, params.digits, true);
+                let snap_pos = cur_xf.chart_point_to_pos(snap_pt);
+                if snap_pos.distance(pos) <= 42.0 {
+                    plot_painter.circle_filled(snap_pos, 4.0, pal.accent);
+                    plot_painter.circle_stroke(snap_pos, 6.0, Stroke::new(1.2, pal.chart_bg));
+                }
+            }
+        }
+    }
+
     // Price lines for positions, SL/TP, and pending orders
-    let placed_label_rects = std::cell::RefCell::new(Vec::<Rect>::new());
-    let draw_tagged_line = |price: f64, color: Color32, dashed: bool, thickness: f32, label: String| {
+    let vis_drawings = state.drawings.visible_drawings_for(params.symbol);
+    let label_side = if candles_reach_right(plot_rect, &candle_shapes)
+        || crate::drawings::trade_setup_overlaps_right(plot_rect, &vis_drawings, &cur_xf)
+    {
+        LabelSide::Left
+    } else {
+        LabelSide::Right
+    };
+    let side_t = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with("trade_pill_side_t"),
+        label_side == LabelSide::Left,
+        0.16,
+    );
+    let placed_right_rects = std::cell::RefCell::new(Vec::<Rect>::new());
+    let placed_left_rects = std::cell::RefCell::new(Vec::<Rect>::new());
+    let draw_tagged_line = |price: f64, color: Color32, line_style: LineStyle, thickness: f32, label: String| -> Option<Rect> {
         if price <= 0.0 || price < min_p || price > max_p {
-            return;
+            return None;
         }
         let y = price_to_y(price);
         let stroke = Stroke::new(thickness, color);
-        if dashed {
-            draw_dashed_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y, stroke);
-        } else {
-            plot_painter.line_segment(
-                [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
-                stroke,
-            );
-        }
+        draw_styled_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y, stroke, line_style);
         let badge_rect = Rect::from_min_max(
             Pos2::new(plot_rect.max.x + 1.0, y - 10.0),
             Pos2::new(full_rect.max.x, y + 10.0),
@@ -1133,50 +1296,48 @@ pub fn render_chart(
             FontId::monospace(12.0),
             contrast_text(color),
         );
-        let size_galley = plot_painter.layout_no_wrap(label.clone(), FontId::proportional(13.0), color);
-        let pill_rect = resolve_right_label_rect(
+        let pill_rect = draw_side_pill(
+            &plot_painter,
             plot_rect,
             y,
-            size_galley.size(),
-            &mut placed_label_rects.borrow_mut(),
+            label,
+            13.0,
+            color,
+            pal.chart_bg,
+            side_t,
+            &candle_shapes,
+            &mut placed_right_rects.borrow_mut(),
+            &mut placed_left_rects.borrow_mut(),
         );
-        let opacity = candle_overlap_opacity(pill_rect, &candle_shapes);
-        let text_color = if opacity < 0.999 {
-            color.linear_multiply(opacity)
-        } else {
-            color
-        };
-        let galley = if opacity < 0.999 {
-            plot_painter.layout_no_wrap(label, FontId::proportional(13.0), text_color)
-        } else {
-            size_galley
-        };
-        plot_painter.rect_filled(pill_rect, CornerRadius::same(4), pal.hud_bg.linear_multiply(opacity));
-        plot_painter.rect_stroke(
-            pill_rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0, color.linear_multiply(0.75 * opacity)),
-            egui::StrokeKind::Inside,
-        );
-        let text_pos = Pos2::new(
-            pill_rect.min.x + 6.0,
-            pill_rect.center().y - galley.size().y * 0.5,
-        );
-        plot_painter.galley(text_pos, galley, text_color);
+        Some(pill_rect)
     };
 
+    let mut next_pill_hits: Vec<(Rect, TradeDragState)> = Vec::new();
     if params.show_trade_lines {
+        draw::draw_trade_history_markers(
+            &plot_painter,
+            plot_rect,
+            params.symbol,
+            params.history_deals,
+            params.positions,
+            &cur_xf,
+            price_to_y,
+            &pal,
+        );
+
         let sl_color = pal.sl_line;
         let tp_color = pal.tp_line;
         let drag_eps = 10.0_f64.powi(-(params.digits as i32)) * 0.5;
 
         let draw_stops_and_preview =
-            |_ticket: u64,
+            |ticket: u64,
+             is_order: bool,
              sl: f64,
              tp: f64,
              spec: TradeLineSpec,
              active_drag: Option<TradeDragState>,
-             hovered: Option<TradeDragState>| {
+             hovered: Option<TradeDragState>,
+             hits: &mut Vec<(Rect, TradeDragState)>| {
                 let sl_label = |price: f64, preview: bool| {
                     format_stop_line_label(
                         "SL",
@@ -1202,32 +1363,32 @@ pub fn render_chart(
                         draw_tagged_line(
                             td.preview_price,
                             sl_color,
-                            true,
+                            pal.sl_line_style,
                             1.8,
                             sl_label(td.preview_price, true),
                         );
                         if tp > 0.0 {
-                            draw_tagged_line(tp, tp_color, true, 1.0, tp_label(tp, false));
+                            draw_tagged_line(tp, tp_color, pal.tp_line_style, 1.0, tp_label(tp, false));
                         }
                     }
                     Some(td) if td.kind == TradeDragKind::Tp => {
                         if sl > 0.0 {
-                            draw_tagged_line(sl, sl_color, true, 1.0, sl_label(sl, false));
+                            draw_tagged_line(sl, sl_color, pal.sl_line_style, 1.0, sl_label(sl, false));
                         }
                         draw_tagged_line(
                             td.preview_price,
                             tp_color,
-                            true,
+                            pal.tp_line_style,
                             1.8,
                             tp_label(td.preview_price, true),
                         );
                     }
                     Some(td) if td.kind == TradeDragKind::FromEntry => {
                         if sl > 0.0 {
-                            draw_tagged_line(sl, sl_color, true, 1.0, sl_label(sl, false));
+                            draw_tagged_line(sl, sl_color, pal.sl_line_style, 1.0, sl_label(sl, false));
                         }
                         if tp > 0.0 {
-                            draw_tagged_line(tp, tp_color, true, 1.0, tp_label(tp, false));
+                            draw_tagged_line(tp, tp_color, pal.tp_line_style, 1.0, tp_label(tp, false));
                         }
                         if (td.preview_price - td.open_price).abs() >= drag_eps {
                             let is_tp = if td.is_buy {
@@ -1235,10 +1396,10 @@ pub fn render_chart(
                             } else {
                                 td.preview_price < td.open_price
                             };
-                            let (preview_color, kind_tag) = if is_tp {
-                                (tp_color, crate::i18n::chart_set_stop_tag(params.lang, true))
+                            let (preview_color, preview_style, kind_tag) = if is_tp {
+                                (tp_color, pal.tp_line_style, crate::i18n::chart_set_stop_tag(params.lang, true))
                             } else {
-                                (sl_color, crate::i18n::chart_set_stop_tag(params.lang, false))
+                                (sl_color, pal.sl_line_style, crate::i18n::chart_set_stop_tag(params.lang, false))
                             };
                             let pnl = estimate_price_pnl(
                                 spec.open_price,
@@ -1254,7 +1415,7 @@ pub fn render_chart(
                             draw_tagged_line(
                                 td.preview_price,
                                 preview_color,
-                                true,
+                                preview_style,
                                 1.8,
                                 format!(
                                     "{kind_tag} ({}){}",
@@ -1271,7 +1432,21 @@ pub fn render_chart(
                             } else {
                                 1.0
                             };
-                            draw_tagged_line(sl, sl_color, true, sl_thick, sl_label(sl, false));
+                            if let Some(r) = draw_tagged_line(sl, sl_color, pal.sl_line_style, sl_thick, sl_label(sl, false)) {
+                                hits.push((
+                                    r,
+                                    TradeDragState {
+                                        ticket,
+                                        is_order,
+                                        is_buy: spec.is_buy,
+                                        open_price: spec.open_price,
+                                        orig_sl: sl,
+                                        orig_tp: tp,
+                                        kind: TradeDragKind::Sl,
+                                        preview_price: sl,
+                                    },
+                                ));
+                            }
                         }
                         if tp > 0.0 {
                             let tp_thick = if hovered.is_some_and(|td| td.kind == TradeDragKind::Tp) {
@@ -1279,7 +1454,21 @@ pub fn render_chart(
                             } else {
                                 1.0
                             };
-                            draw_tagged_line(tp, tp_color, true, tp_thick, tp_label(tp, false));
+                            if let Some(r) = draw_tagged_line(tp, tp_color, pal.tp_line_style, tp_thick, tp_label(tp, false)) {
+                                hits.push((
+                                    r,
+                                    TradeDragState {
+                                        ticket,
+                                        is_order,
+                                        is_buy: spec.is_buy,
+                                        open_price: spec.open_price,
+                                        orig_sl: sl,
+                                        orig_tp: tp,
+                                        kind: TradeDragKind::Tp,
+                                        preview_price: tp,
+                                    },
+                                ));
+                            }
                         }
                     }
                 }
@@ -1292,19 +1481,33 @@ pub fn render_chart(
             let active_drag = state.trade_drag.filter(|td| !td.is_order && td.ticket == pos.ticket);
             let hovered = hovered_trade_line.filter(|td| !td.is_order && td.ticket == pos.ticket);
 
-            let c = if pos.side == "BUY" { up_color } else { down_color };
+            let c = if pos.side == "BUY" { pal.entry_buy_line } else { pal.entry_sell_line };
             let entry_thick = if hovered.is_some_and(|td| td.kind == TradeDragKind::FromEntry) {
                 2.0
             } else {
                 1.0
             };
-            draw_tagged_line(
+            if let Some(r) = draw_tagged_line(
                 pos.open_price,
                 c,
-                false,
+                pal.entry_line_style,
                 entry_thick,
                 format_position_line_label(pos, params.hide_sensitive_info),
-            );
+            ) {
+                next_pill_hits.push((
+                    r,
+                    TradeDragState {
+                        ticket: pos.ticket,
+                        is_order: false,
+                        is_buy: pos.side.eq_ignore_ascii_case("BUY"),
+                        open_price: pos.open_price,
+                        orig_sl: pos.sl,
+                        orig_tp: pos.tp,
+                        kind: TradeDragKind::FromEntry,
+                        preview_price: pos.open_price,
+                    },
+                ));
+            }
             let spec = TradeLineSpec {
                 open_price: pos.open_price,
                 is_buy: pos.side.eq_ignore_ascii_case("BUY"),
@@ -1314,7 +1517,7 @@ pub fn render_chart(
                 live_price: Some(pos.current_price),
                 live_profit: Some(pos.profit),
             };
-            draw_stops_and_preview(pos.ticket, pos.sl, pos.tp, spec, active_drag, hovered);
+            draw_stops_and_preview(pos.ticket, false, pos.sl, pos.tp, spec, active_drag, hovered, &mut next_pill_hits);
         }
         for ord in params.orders {
             if ord.symbol != params.symbol {
@@ -1327,13 +1530,27 @@ pub fn render_chart(
             } else {
                 1.0
             };
-            draw_tagged_line(
+            if let Some(r) = draw_tagged_line(
                 ord.price,
                 pal.pending_order,
-                true,
+                pal.pending_line_style,
                 entry_thick,
                 format_order_line_label(ord, params.hide_sensitive_info),
-            );
+            ) {
+                next_pill_hits.push((
+                    r,
+                    TradeDragState {
+                        ticket: ord.ticket,
+                        is_order: true,
+                        is_buy: ord.order_type.to_uppercase().contains("BUY"),
+                        open_price: ord.price,
+                        orig_sl: ord.sl,
+                        orig_tp: ord.tp,
+                        kind: TradeDragKind::FromEntry,
+                        preview_price: ord.price,
+                    },
+                ));
+            }
             let spec = TradeLineSpec {
                 open_price: ord.price,
                 is_buy: ord.order_type.to_uppercase().contains("BUY"),
@@ -1343,9 +1560,10 @@ pub fn render_chart(
                 live_price: None,
                 live_profit: None,
             };
-            draw_stops_and_preview(ord.ticket, ord.sl, ord.tp, spec, active_drag, hovered);
+            draw_stops_and_preview(ord.ticket, true, ord.sl, ord.tp, spec, active_drag, hovered, &mut next_pill_hits);
         }
     }
+    state.trade_pill_hits = next_pill_hits;
 
     draw::draw_alarm_lines(
         &plot_painter,
@@ -1362,6 +1580,10 @@ pub fn render_chart(
         price_to_y,
         &pal,
         params.lang,
+        side_t,
+        &candle_shapes,
+        &mut placed_right_rects.borrow_mut(),
+        &mut placed_left_rects.borrow_mut(),
     );
 
     draw::draw_live_bid_line(
@@ -1374,7 +1596,7 @@ pub fn render_chart(
         max_p,
         params.digits,
         params.timeframe,
-        params.bars,
+        series_bars,
         params.server_now_sec,
         price_to_y,
         &pal,
@@ -1382,37 +1604,36 @@ pub fn render_chart(
     );
 
     // Crosshair + synced crosshair + hovered candle lookup + '+' alarm button left of price
+    let active_draw_pos = hover_pos.or_else(|| {
+        (state.drag_mode == DragMode::Drawing)
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+    });
     let mut own_plot_hover = false;
     if state.drag_mode != DragMode::TradeLine && state.drag_mode != DragMode::AlarmLine {
-        if let Some(pos) = hover_pos {
+        if let Some(pos) = active_draw_pos {
             let in_plot = plot_rect.shrink(HOVER_DEAD_ZONE_PX).contains(pos);
             let in_price_axis = state.drag_mode == DragMode::None && price_axis_rect.contains(pos);
             if in_plot || in_price_axis {
                 let ch_stroke = Stroke::new(1.0, pal.crosshair_stroke);
                 if in_plot {
                     own_plot_hover = true;
-                    let rel_idx = ((pos.x - plot_rect.max.x) / state.bar_spacing + right_idx_f + 0.5).round() as isize;
-                    let snap_x = bar_x_signed(plot_rect, right_idx_f, state.bar_spacing, rel_idx)
-                        .clamp(plot_rect.min.x, plot_rect.max.x);
-                    plot_painter.line_segment(
-                        [Pos2::new(snap_x, plot_rect.min.y), Pos2::new(snap_x, plot_rect.max.y)],
+                    let rel_idx = ((pos.x - plot_rect.max.x) / render_spacing + right_idx_f + 0.5).round() as isize;
+                    let cross_x = pos.x.clamp(plot_rect.min.x, plot_rect.max.x);
+                    draw_dotted_segment(
+                        &plot_painter,
+                        Pos2::new(cross_x, plot_rect.min.y),
+                        Pos2::new(cross_x, plot_rect.max.y),
                         ch_stroke,
                     );
-                    if let Some(ts) = bar_time_signed(params.bars, params.timeframe, rel_idx) {
-                        let badge_cx = snap_x.clamp(
-                            plot_rect.min.x + 46.0,
-                            (plot_rect.max.x - 46.0).max(plot_rect.min.x + 46.0),
-                        );
-                        let time_badge = Rect::from_min_max(
-                            Pos2::new(badge_cx - 46.0, plot_rect.max.y + 2.0),
-                            Pos2::new(badge_cx + 46.0, full_rect.max.y - 2.0),
-                        );
-                        painter.rect_filled(time_badge, CornerRadius::same(3), pal.crosshair_badge_bg);
-                        painter.text(
-                            time_badge.center(),
-                            Align2::CENTER_CENTER,
-                            fmt_time(ts, params.timeframe),
-                            FontId::monospace(9.5),
+                    if let Some(ts) = bar_time_signed(series_bars, params.timeframe, rel_idx) {
+                        draw_crosshair_time_badge(
+                            &painter,
+                            plot_rect,
+                            full_rect,
+                            cross_x,
+                            fmt_time(ts, params.timeframe, params.lang),
+                            pal.crosshair_badge_bg,
                             pal.crosshair_badge_fg,
                         );
                         let p_hover_exact = round_price(y_to_price(pos.y), params.digits);
@@ -1422,46 +1643,15 @@ pub fn render_chart(
                             time: ts,
                             price: p_hover_exact,
                         });
-
-                        if state.magnifier_enabled {
-                            if let Some(lower_tf) = params.magnifier_timeframe {
-                                const MAG_WINDOW: usize = 24;
-                                let mbars = params.magnifier_bars;
-                                let center_idx = if mbars.is_empty() {
-                                    0
-                                } else {
-                                    mbars
-                                        .iter()
-                                        .enumerate()
-                                        .min_by_key(|(_, b)| (b.time - ts).abs())
-                                        .map(|(i, _)| i)
-                                        .unwrap_or(0)
-                                };
-                                let half = MAG_WINDOW / 2;
-                                let start = center_idx.saturating_sub(half);
-                                let end = (center_idx + half).min(mbars.len());
-                                draw::draw_magnifier(
-                                    &painter,
-                                    pos,
-                                    full_rect,
-                                    &mbars[start..end],
-                                    lower_tf,
-                                    params.magnifier_loading,
-                                    params.digits,
-                                    up_color,
-                                    down_color,
-                                    &pal,
-                                    params.lang,
-                                );
-                            }
-                        }
                     }
                 }
 
                 let plus_rect = plus_button_rect(plot_rect, pos.y);
                 let hline_end_x = (plus_rect.min.x - 2.0).max(plot_rect.min.x);
-                plot_painter.line_segment(
-                    [Pos2::new(plot_rect.min.x, pos.y), Pos2::new(hline_end_x, pos.y)],
+                draw_dotted_segment(
+                    &plot_painter,
+                    Pos2::new(plot_rect.min.x, pos.y),
+                    Pos2::new(hline_end_x, pos.y),
                     ch_stroke,
                 );
 
@@ -1518,38 +1708,84 @@ pub fn render_chart(
         }
     }
 
+    if state.magnifier_enabled {
+        if let Some(lower_tf) = params.magnifier_timeframe {
+            if let Some(pos) = hover_pos.or_else(|| response.interact_pointer_pos()) {
+                if plot_rect.shrink(HOVER_DEAD_ZONE_PX).contains(pos) {
+                    let rel_idx = ((pos.x - plot_rect.max.x) / render_spacing + right_idx_f + 0.5).round() as isize;
+                    let ts = bar_time_signed(series_bars, params.timeframe, rel_idx)
+                        .unwrap_or_else(|| cur_xf.x_to_time(pos.x));
+                    let mbars = params.magnifier_bars;
+                    if !mbars.is_empty() && ts < mbars[0].time && !params.magnifier_loading {
+                        out.magnifier_need_older_ts = Some(ts);
+                    }
+                    let p_hover_exact = round_price(y_to_price(pos.y), params.digits);
+                    draw::draw_magnifier(
+                        &painter,
+                        &draw::MagnifierLayer {
+                            anchor: pos,
+                            full_rect,
+                            diameter: params.magnifier_diameter,
+                            ltf_bars: mbars,
+                            parent_ts: ts,
+                            parent_tf: params.timeframe,
+                            lower_tf,
+                            loading: params.magnifier_loading,
+                            digits: params.digits,
+                            render_spacing,
+                            main_xf: &cur_xf,
+                            hover_price: p_hover_exact,
+                            up_color,
+                            down_color,
+                            pal: &pal,
+                            lang: params.lang,
+                            theme: params.theme,
+                            symbol: params.symbol,
+                            drawings: &state.drawings,
+                            show_trade_lines: params.show_trade_lines,
+                            positions: params.positions,
+                            orders: params.orders,
+                            history_deals: params.history_deals,
+                            alerts: params.alerts,
+                            latest_tick: params.latest_tick,
+                            trade_drag: state.trade_drag,
+                            alarm_drag: state.alarm_drag,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     if !own_plot_hover {
         if let Some(synced) = params.synced_crosshair {
             if synced.source_pane_id != params.pane_id {
                 let ch_stroke = Stroke::new(1.0, pal.crosshair_stroke);
                 let sync_x = cur_xf.time_to_x(synced.time);
                 if sync_x >= plot_rect.min.x && sync_x <= plot_rect.max.x {
-                    plot_painter.line_segment(
-                        [Pos2::new(sync_x, plot_rect.min.y), Pos2::new(sync_x, plot_rect.max.y)],
+                    draw_dotted_segment(
+                        &plot_painter,
+                        Pos2::new(sync_x, plot_rect.min.y),
+                        Pos2::new(sync_x, plot_rect.max.y),
                         ch_stroke,
                     );
-                    let badge_cx = sync_x.clamp(
-                        plot_rect.min.x + 46.0,
-                        (plot_rect.max.x - 46.0).max(plot_rect.min.x + 46.0),
-                    );
-                    let time_badge = Rect::from_min_max(
-                        Pos2::new(badge_cx - 46.0, plot_rect.max.y + 2.0),
-                        Pos2::new(badge_cx + 46.0, full_rect.max.y - 2.0),
-                    );
-                    painter.rect_filled(time_badge, CornerRadius::same(3), pal.crosshair_badge_bg);
-                    painter.text(
-                        time_badge.center(),
-                        Align2::CENTER_CENTER,
-                        fmt_time(synced.time, params.timeframe),
-                        FontId::monospace(9.5),
+                    draw_crosshair_time_badge(
+                        &painter,
+                        plot_rect,
+                        full_rect,
+                        sync_x,
+                        fmt_time(synced.time, params.timeframe, params.lang),
+                        pal.crosshair_badge_bg,
                         pal.crosshair_badge_fg,
                     );
                 }
                 if should_show_synced_horizontal(synced, params.symbol) {
                     let sync_y = price_to_y(synced.price);
                     if sync_y >= plot_rect.min.y && sync_y <= plot_rect.max.y {
-                        plot_painter.line_segment(
-                            [Pos2::new(plot_rect.min.x, sync_y), Pos2::new(plot_rect.max.x, sync_y)],
+                        draw_dotted_segment(
+                            &plot_painter,
+                            Pos2::new(plot_rect.min.x, sync_y),
+                            Pos2::new(plot_rect.max.x, sync_y),
                             ch_stroke,
                         );
                         let p_badge = Rect::from_min_max(
@@ -1581,5 +1817,36 @@ pub fn render_chart(
         state.context_menu_setup,
         &mut out,
     );
+    super::context_menu::show_setup_quick_window(ui, state, &params, plot_rect, &mut out);
     out
+}
+
+fn draw_crosshair_time_badge(
+    painter: &egui::Painter,
+    plot_rect: Rect,
+    full_rect: Rect,
+    x: f32,
+    label: String,
+    bg: Color32,
+    fg: Color32,
+) {
+    let font = FontId::monospace(9.5);
+    let galley = painter.layout_no_wrap(label, font, fg);
+    let half_w = (galley.size().x * 0.5 + 6.0)
+        .min((plot_rect.width() * 0.5).max(16.0))
+        .max(46.0);
+    let badge_cx = x.clamp(
+        plot_rect.min.x + half_w,
+        (plot_rect.max.x - half_w).max(plot_rect.min.x + half_w),
+    );
+    let time_badge = Rect::from_min_max(
+        Pos2::new(badge_cx - half_w, plot_rect.max.y + 2.0),
+        Pos2::new(badge_cx + half_w, full_rect.max.y - 2.0),
+    );
+    painter.rect_filled(time_badge, CornerRadius::same(3), bg);
+    let text_pos = Pos2::new(
+        time_badge.center().x - galley.size().x * 0.5,
+        time_badge.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
 }

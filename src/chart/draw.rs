@@ -1,19 +1,25 @@
+use std::collections::HashMap;
+
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke};
 
+use crate::drawings::{clip_segment_to_circle, render_all_drawings_in_circle, ChartTransform, DrawingManager};
 use crate::i18n::{
     chart_alarm_armed_label, chart_alarm_drag_label, chart_alarm_paused_label, chart_auto_pill_label,
     chart_magnifier_loading, chart_magnifier_no_data, chart_market_closed_label, Language,
 };
 use crate::protocol::{
-    candle_countdown_seconds, format_candle_countdown, is_market_closed, BarItem, TickItem, Timeframe,
+    candle_countdown_seconds, format_candle_countdown, is_market_closed, BarItem, HistoryDealItem,
+    OrderItem, PositionItem, TickItem, Timeframe,
 };
-use crate::theme::{contrast_text, ThemePalette};
+use crate::theme::{contrast_text, AppTheme, LineStyle, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
 use super::geometry::{
-    bar_time_signed, bar_x_signed, draw_dashed_hline, fmt_price, fmt_time, nice_step,
+    bar_time_signed, bar_x_signed, draw_dashed_hline, draw_dashed_segment, draw_styled_hline,
+    fmt_axis_time, fmt_price, nice_step,
 };
-use super::{AlarmDragState, ChartStyle};
+use super::trade_lines::draw_side_pill;
+use super::{AlarmDragState, ChartStyle, TradeDragKind, TradeDragState};
 
 pub(crate) fn draw_axis_borders(painter: &egui::Painter, full_rect: Rect, plot_rect: Rect, pal: &ThemePalette) {
     let border_stroke = Stroke::new(1.0, pal.chart_border);
@@ -89,6 +95,7 @@ pub(crate) fn draw_time_grid(
     timeframe: Timeframe,
     show_grid: bool,
     pal: &ThemePalette,
+    lang: Language,
 ) {
     let grid_color = pal.chart_grid;
     let text_muted = pal.axis_text;
@@ -106,12 +113,12 @@ pub(crate) fn draw_time_grid(
                     Stroke::new(1.0, grid_color),
                 );
             }
-            if x >= plot_rect.min.x + 25.0 && x <= plot_rect.max.x - 25.0 {
+            if x >= plot_rect.min.x + 30.0 && x <= plot_rect.max.x - 30.0 {
                 if let Some(ts) = bar_time_signed(bars, timeframe, idx) {
                     painter.text(
                         Pos2::new(x, plot_rect.max.y + 12.0),
                         Align2::CENTER_CENTER,
-                        fmt_time(ts, timeframe),
+                        fmt_axis_time(ts, timeframe, lang),
                         FontId::monospace(10.0),
                         text_muted,
                     );
@@ -136,9 +143,15 @@ pub(crate) fn draw_volume_histogram<F: Fn(usize) -> f32>(
     down_color: Color32,
 ) {
     let vol_max_h = plot_rect.height() * 0.18;
+    let mut last_px: Option<f32> = None;
     for i in start_idx..end_idx {
         let b = &bars[i];
-        let x = bar_x(i);
+        let px = bar_x(i).floor();
+        if body_w <= 1.0 && last_px.is_some_and(|p| (p - px).abs() < 0.5) {
+            continue;
+        }
+        last_px = Some(px);
+        let x = px + 0.5;
         let h = (b.volume as f32 / max_vol as f32) * vol_max_h;
         let base = if b.close >= b.open { up_color } else { down_color };
         let color = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 58);
@@ -162,18 +175,24 @@ pub(crate) fn draw_price_series<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     bar_x: FX,
     price_to_y: FY,
     chart_style: ChartStyle,
-    up_color: Color32,
-    down_color: Color32,
-    line_color: Color32,
+    pal: &ThemePalette,
     body_w: f32,
 ) -> Vec<(Rect, f32)> {
     let mut candle_shapes: Vec<(Rect, f32)> = Vec::with_capacity(end_idx.saturating_sub(start_idx) * 2);
     match chart_style {
-        ChartStyle::Candlesticks => {
+        ChartStyle::Candlesticks | ChartStyle::Renko => {
             for i in start_idx..end_idx {
                 let b = &bars[i];
-                let x = bar_x(i);
-                let color = if b.close >= b.open { up_color } else { down_color };
+                let raw_x = bar_x(i);
+                let x = if body_w <= 5.0 {
+                    raw_x.floor() + 0.5
+                } else {
+                    raw_x
+                };
+                let is_up = b.close >= b.open;
+                let body_col = if is_up { pal.up_candle } else { pal.down_candle };
+                let wick_col = if is_up { pal.up_wick } else { pal.down_wick };
+                let border_col = if is_up { pal.up_border } else { pal.down_border };
                 let y_high = price_to_y(b.high);
                 let y_low = price_to_y(b.low);
                 let y_open = price_to_y(b.open);
@@ -181,17 +200,26 @@ pub(crate) fn draw_price_series<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
 
                 let wick_min_y = y_high.min(y_low);
                 let wick_max_y = y_high.max(y_low);
-                plot_painter.line_segment(
-                    [Pos2::new(x, y_high), Pos2::new(x, y_low)],
-                    Stroke::new(1.0, color),
-                );
                 let top = y_open.min(y_close);
                 let bot = y_open.max(y_close).max(top + 1.2);
-                let body_rect = Rect::from_min_max(
-                    Pos2::new(x - body_w * 0.5, top),
-                    Pos2::new(x + body_w * 0.5, bot),
+                let half_w = body_w * 0.5;
+                plot_painter.line_segment(
+                    [Pos2::new(x, y_high), Pos2::new(x, y_low)],
+                    Stroke::new(1.0, wick_col),
                 );
-                plot_painter.rect_filled(body_rect, 0.0, color);
+                let body_rect = Rect::from_min_max(
+                    Pos2::new(x - half_w, top),
+                    Pos2::new(x + half_w, bot),
+                );
+                plot_painter.rect_filled(body_rect, 0.0, body_col);
+                if pal.candle_border_width > 0.0 {
+                    plot_painter.rect_stroke(
+                        body_rect,
+                        0.0,
+                        Stroke::new(pal.candle_border_width, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 candle_shapes.push((body_rect, 1.0));
                 if wick_min_y < top {
                     candle_shapes.push((
@@ -211,8 +239,13 @@ pub(crate) fn draw_price_series<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
             let tick_w = (body_w * 0.48).max(2.0);
             for i in start_idx..end_idx {
                 let b = &bars[i];
-                let x = bar_x(i);
-                let color = if b.close >= b.open { up_color } else { down_color };
+                let raw_x = bar_x(i);
+                let x = if body_w <= 5.0 {
+                    raw_x.floor() + 0.5
+                } else {
+                    raw_x
+                };
+                let color = if b.close >= b.open { pal.up_candle } else { pal.down_candle };
                 let y_high = price_to_y(b.high);
                 let y_low = price_to_y(b.low);
                 let y_open = price_to_y(b.open);
@@ -241,7 +274,7 @@ pub(crate) fn draw_price_series<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
                 pts.push(p);
             }
             if pts.len() >= 2 {
-                plot_painter.line(pts, Stroke::new(1.7, line_color));
+                plot_painter.line(pts, Stroke::new(1.7, pal.line_series));
             }
         }
     }
@@ -266,18 +299,14 @@ pub(crate) fn micro_line_width_for_spacing(bar_spacing: f32) -> Option<f32> {
     }
 }
 
-/// Fixed body-width tiers (1px / 3px / 5px, per the product spec) for zoomed-out
-/// candlesticks that still draw a real wick, handing off to the continuously-scaled
-/// width (`bar_spacing * 0.68`) once there's enough room (>= 11px of bar spacing) for
-/// that to look clean on its own. Below 4px this isn't used at all -- see
-/// `micro_line_width_for_spacing`, which switches to a single line instead.
+/// Scales candlestick body width with `bar_spacing`, holding a clean odd 3px body
+/// right above the 1px micro-candle threshold (`4.0 <= bar_spacing < 6.0`) so
+/// zoomed-out candles never alternate between 2px and 3px.
 pub(crate) fn candle_body_width_for_spacing(bar_spacing: f32) -> f32 {
-    if bar_spacing < 7.0 {
+    if bar_spacing < 6.0 {
         3.0
-    } else if bar_spacing < 11.0 {
-        5.0
     } else {
-        (bar_spacing * 0.68).clamp(1.5, 24.0)
+        (bar_spacing * 0.72).clamp(3.0, 24.0)
     }
 }
 
@@ -285,6 +314,30 @@ pub(crate) fn candle_body_width_for_spacing(bar_spacing: f32) -> f32 {
 /// `micro_line_width_for_spacing`): one filled vertical line per bar, from high to low,
 /// colored by direction, at a fixed pixel width -- avoids the merged/gapped artifacts
 /// `draw_price_series`'s normal candlestick body+wick rendering gets at sub-pixel widths.
+pub(crate) fn micro_candle_color(
+    body: Color32,
+    border: Color32,
+    wick: Color32,
+    bg: Color32,
+    border_w: f32,
+) -> Color32 {
+    let dist = |a: Color32, b: Color32| -> i32 {
+        (a.r() as i32 - b.r() as i32).abs()
+            + (a.g() as i32 - b.g() as i32).abs()
+            + (a.b() as i32 - b.b() as i32).abs()
+    };
+    if dist(body, bg) >= 45 {
+        return body;
+    }
+    if border_w > 0.0 && dist(border, bg) >= 45 {
+        return border;
+    }
+    if dist(wick, bg) >= 45 {
+        return wick;
+    }
+    body
+}
+
 pub(crate) fn draw_price_series_micro<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
     bars: &[BarItem],
@@ -292,24 +345,57 @@ pub(crate) fn draw_price_series_micro<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     end_idx: usize,
     bar_x: FX,
     price_to_y: FY,
-    up_color: Color32,
-    down_color: Color32,
+    pal: &ThemePalette,
     line_width: f32,
 ) -> Vec<(Rect, f32)> {
+    let up_col = micro_candle_color(
+        pal.up_candle,
+        pal.up_border,
+        pal.up_wick,
+        pal.chart_bg,
+        pal.candle_border_width,
+    );
+    let down_col = micro_candle_color(
+        pal.down_candle,
+        pal.down_border,
+        pal.down_wick,
+        pal.chart_bg,
+        pal.candle_border_width,
+    );
     let mut candle_shapes: Vec<(Rect, f32)> = Vec::with_capacity(end_idx.saturating_sub(start_idx));
     let half_w = line_width * 0.5;
-    for i in start_idx..end_idx {
-        let b = &bars[i];
-        let x = bar_x(i);
-        let color = if b.close >= b.open { up_color } else { down_color };
-        let y_high = price_to_y(b.high);
-        let y_low = price_to_y(b.low);
+    let flush_col = |shapes: &mut Vec<(Rect, f32)>, px: f32, open: f64, high: f64, low: f64, close: f64| {
+        let x = px + 0.5;
+        let color = if close >= open { up_col } else { down_col };
+        let y_high = price_to_y(high);
+        let y_low = price_to_y(low);
         let rect = Rect::from_min_max(
             Pos2::new(x - half_w, y_high.min(y_low)),
             Pos2::new(x + half_w, y_high.max(y_low).max(y_high.min(y_low) + 1.0)),
         );
         plot_painter.rect_filled(rect, 0.0, color);
-        candle_shapes.push((rect, 1.0));
+        shapes.push((rect, 1.0));
+    };
+
+    let mut cur_col: Option<(f32, f64, f64, f64, f64)> = None;
+    for i in start_idx..end_idx {
+        let b = &bars[i];
+        let px = bar_x(i).floor();
+        match cur_col {
+            Some((cpx, open, high, low, _close)) if (cpx - px).abs() < 0.5 => {
+                cur_col = Some((cpx, open, high.max(b.high), low.min(b.low), b.close));
+            }
+            Some((cpx, open, high, low, close)) => {
+                flush_col(&mut candle_shapes, cpx, open, high, low, close);
+                cur_col = Some((px, b.open, b.high, b.low, b.close));
+            }
+            None => {
+                cur_col = Some((px, b.open, b.high, b.low, b.close));
+            }
+        }
+    }
+    if let Some((cpx, open, high, low, close)) = cur_col {
+        flush_col(&mut candle_shapes, cpx, open, high, low, close);
     }
     candle_shapes
 }
@@ -348,6 +434,7 @@ pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
     painter: &egui::Painter,
@@ -363,6 +450,10 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     price_to_y: FY,
     pal: &ThemePalette,
     lang: Language,
+    side_t: f32,
+    candle_shapes: &[(Rect, f32)],
+    placed_right: &mut Vec<Rect>,
+    placed_left: &mut Vec<Rect>,
 ) {
     for a in alerts {
         if !a.symbol.eq_ignore_ascii_case(symbol)
@@ -379,12 +470,19 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         }
         let y = price_to_y(display_price);
         let col = if a.enabled || active_drag.is_some() {
-            pal.warn_fg
+            pal.alarm_line
         } else {
             pal.muted_fg
         };
         let thick = if active_drag.is_some() || hovered { 1.8 } else { 1.1 };
-        draw_dashed_hline(plot_painter, plot_rect.min.x, plot_rect.max.x, y, Stroke::new(thick, col));
+        draw_styled_hline(
+            plot_painter,
+            plot_rect.min.x,
+            plot_rect.max.x,
+            y,
+            Stroke::new(thick, col),
+            pal.alarm_line_style,
+        );
 
         let badge_rect = Rect::from_min_max(
             Pos2::new(plot_rect.max.x + 2.0, y - 8.0),
@@ -406,12 +504,18 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         } else {
             chart_alarm_paused_label(lang, &fmt_price(display_price, digits))
         };
-        plot_painter.text(
-            Pos2::new((plot_rect.max.x - 26.0).max(plot_rect.min.x + 8.0), y - 6.0),
-            Align2::RIGHT_BOTTOM,
+        draw_side_pill(
+            plot_painter,
+            plot_rect,
+            y,
             tag,
-            FontId::proportional(10.0),
+            10.5,
             col,
+            pal.hud_bg,
+            side_t,
+            candle_shapes,
+            placed_right,
+            placed_left,
         );
     }
 }
@@ -492,131 +596,639 @@ pub(crate) fn draw_auto_pill(
     );
 }
 
-/// Magnifier: a small, non-interactive inset showing a window of `bars` (already the
-/// next timeframe down, pre-selected by the caller) near `anchor` (the hover point),
-/// clamped to stay fully inside `full_rect`. Draws its own local price range and
-/// candlesticks -- not a reuse of `draw_price_series`, since this needs its own
-/// closures/scale scoped to the small inset rather than the main plot.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_magnifier(
-    painter: &egui::Painter,
-    anchor: Pos2,
-    full_rect: Rect,
-    bars: &[BarItem],
-    lower_tf: Timeframe,
-    loading: bool,
-    digits: usize,
-    up_color: Color32,
-    down_color: Color32,
-    pal: &ThemePalette,
-    lang: Language,
-) {
-    const W: f32 = 200.0;
-    const H: f32 = 130.0;
-    const GAP: f32 = 16.0;
-    const LABEL_H: f32 = 16.0;
+pub(crate) struct MagnifierLayer<'a> {
+    pub anchor: Pos2,
+    pub full_rect: Rect,
+    pub diameter: f32,
+    pub ltf_bars: &'a [BarItem],
+    pub parent_ts: i64,
+    pub parent_tf: Timeframe,
+    pub lower_tf: Timeframe,
+    pub loading: bool,
+    pub digits: usize,
+    pub render_spacing: f32,
+    pub main_xf: &'a ChartTransform<'a>,
+    pub hover_price: f64,
+    pub up_color: Color32,
+    pub down_color: Color32,
+    pub pal: &'a ThemePalette,
+    pub lang: Language,
+    pub theme: AppTheme,
+    pub symbol: &'a str,
+    pub drawings: &'a DrawingManager,
+    pub show_trade_lines: bool,
+    pub positions: &'a [PositionItem],
+    pub orders: &'a [OrderItem],
+    pub history_deals: &'a [HistoryDealItem],
+    pub alerts: &'a [PriceAlert],
+    pub latest_tick: Option<&'a TickItem>,
+    pub trade_drag: Option<TradeDragState>,
+    pub alarm_drag: Option<AlarmDragState>,
+}
 
-    // Prefer above-right of the cursor; flip to whichever side keeps the whole inset
-    // inside full_rect instead of letting it spill off the pane.
-    let mut min_x = anchor.x + GAP;
-    if min_x + W > full_rect.max.x {
-        min_x = anchor.x - GAP - W;
+/// Circular Magnifier lens acting as a viewport into a continuous lower-timeframe
+/// chart layer (candles, drawings, orders, positions, alarms, history, live bid).
+pub(crate) fn draw_magnifier(painter: &egui::Painter, layer: &MagnifierLayer<'_>) {
+    let radius = (layer.diameter * 0.5).clamp(70.0, 260.0);
+    const TOP_RESERVE: f32 = 18.0;
+    const BOT_RESERVE: f32 = 16.0;
+
+    let anchor = layer.anchor;
+    let full_rect = layer.full_rect;
+    let pal = layer.pal;
+
+    let min_cx = full_rect.min.x + radius + 2.0;
+    let max_cx = (full_rect.max.x - radius - 2.0).max(min_cx);
+    let min_cy = full_rect.min.y + radius + 2.0;
+    let max_cy = (full_rect.max.y - radius - 2.0).max(min_cy);
+    let center = Pos2::new(
+        anchor.x.clamp(min_cx, max_cx),
+        anchor.y.clamp(min_cy, max_cy),
+    );
+
+    // Subtle drop ring + crisp circular lens background (no handle).
+    painter.circle_filled(
+        center + egui::Vec2::new(0.0, 2.0),
+        radius + 2.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+    );
+    painter.circle_filled(center, radius, pal.chart_bg);
+
+    let inner_r = radius - 3.0;
+    let plot_top = center.y - inner_r + TOP_RESERVE;
+    let plot_bot = center.y + inner_r - BOT_RESERVE;
+    let plot_h = (plot_bot - plot_top).max(12.0);
+    let lens_rect = Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0));
+
+    // Subtle horizontal grid inside the circular lens (always drawn, even when empty)
+    for step in 1..4 {
+        let y = plot_top + plot_h * (step as f32 / 4.0);
+        let dy = (y - center.y).abs();
+        if dy < inner_r {
+            let chord_w = (inner_r * inner_r - dy * dy).max(0.0).sqrt();
+            painter.line_segment(
+                [Pos2::new(center.x - chord_w, y), Pos2::new(center.x + chord_w, y)],
+                Stroke::new(0.7, pal.chart_grid),
+            );
+        }
     }
-    min_x = min_x.clamp(full_rect.min.x, (full_rect.max.x - W).max(full_rect.min.x));
 
-    let mut min_y = anchor.y - GAP - H;
-    if min_y < full_rect.min.y {
-        min_y = anchor.y + GAP;
-    }
-    min_y = min_y.clamp(full_rect.min.y, (full_rect.max.y - H).max(full_rect.min.y));
-
-    let inset = Rect::from_min_size(Pos2::new(min_x, min_y), egui::Vec2::new(W, H));
-
-    painter.rect_filled(inset, CornerRadius::same(5), pal.hud_bg);
-    painter.rect_stroke(
-        inset,
-        CornerRadius::same(5),
-        Stroke::new(1.2, pal.chart_border),
-        egui::StrokeKind::Inside,
+    // Crosshair hairlines centered inside the lens (always drawn)
+    let hair_stroke = Stroke::new(
+        0.8,
+        Color32::from_rgba_unmultiplied(
+            pal.crosshair_stroke.r(),
+            pal.crosshair_stroke.g(),
+            pal.crosshair_stroke.b(),
+            100,
+        ),
+    );
+    painter.line_segment(
+        [Pos2::new(center.x - inner_r, center.y), Pos2::new(center.x + inner_r, center.y)],
+        hair_stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(center.x, plot_top), Pos2::new(center.x, plot_bot)],
+        hair_stroke,
     );
 
-    let label_rect = Rect::from_min_size(inset.min, egui::Vec2::new(W, LABEL_H));
-    painter.text(
-        Pos2::new(label_rect.min.x + 6.0, label_rect.center().y),
-        Align2::LEFT_CENTER,
-        lower_tf.as_str(),
-        FontId::monospace(10.5),
-        pal.axis_text,
-    );
+    // Build continuous LTF ChartTransform centered at (anchor_time, anchor_price) -> center.
+    let parent_sec = layer.parent_tf.seconds().max(1);
+    let ltf_sec = layer.lower_tf.seconds().max(1);
+    let ratio = (parent_sec as f32 / ltf_sec as f32).max(1.5);
+    let zoom_x = (6.5 * ratio / layer.render_spacing.max(0.5)).clamp(2.0, 20.0);
+    let ltf_spacing_px = (layer.render_spacing * zoom_x / ratio).clamp(3.0, 12.0);
+    let body_w = (ltf_spacing_px * 0.68).clamp(2.5, 9.0);
+    let zoom_y = 2.2_f32;
 
-    let plot = Rect::from_min_max(
-        Pos2::new(inset.min.x + 4.0, label_rect.max.y + 2.0),
-        Pos2::new(inset.max.x - 4.0, inset.max.y - 4.0),
-    );
+    let anchor_time = layer.main_xf.x_to_time(anchor.x);
+    let anchor_price = layer.main_xf.y_to_price(anchor.y);
+    let span_main = (layer.main_xf.max_p - layer.main_xf.min_p).max(1e-9);
+    let main_px_per_price = layer.main_xf.plot_rect.height().max(1.0) as f64 / span_main;
+    let lens_px_per_price = main_px_per_price * zoom_y as f64;
+    let lens_min_p = anchor_price - (lens_rect.max.y - center.y) as f64 / lens_px_per_price;
+    let lens_max_p = anchor_price + (center.y - lens_rect.min.y) as f64 / lens_px_per_price;
 
-    if bars.is_empty() {
-        let msg = if loading {
-            chart_magnifier_loading(lang, lower_tf.as_str())
+    let synthetic_bar = [BarItem {
+        time: anchor_time,
+        open: anchor_price,
+        high: anchor_price,
+        low: anchor_price,
+        close: anchor_price,
+        volume: 0,
+    }];
+    let xf_bars = if layer.ltf_bars.is_empty() {
+        &synthetic_bar[..]
+    } else {
+        layer.ltf_bars
+    };
+    let anchor_idx_f = {
+        let n = xf_bars.len();
+        let tf_sec_f = ltf_sec as f64;
+        if anchor_time <= xf_bars[0].time {
+            ((anchor_time - xf_bars[0].time) as f64 / tf_sec_f) as f32
+        } else if anchor_time >= xf_bars[n - 1].time {
+            (n - 1) as f32 + ((anchor_time - xf_bars[n - 1].time) as f64 / tf_sec_f) as f32
         } else {
-            chart_magnifier_no_data(lang, lower_tf.as_str())
-        };
-        painter.text(
-            plot.center(),
-            Align2::CENTER_CENTER,
-            msg,
-            FontId::proportional(11.0),
-            pal.empty_text,
-        );
-        return;
-    }
-
-    let mut min_p = f64::MAX;
-    let mut max_p = f64::MIN;
-    for b in bars {
-        min_p = min_p.min(b.low);
-        max_p = max_p.max(b.high);
-    }
-    if !(max_p > min_p) {
-        max_p = min_p + 1.0;
-    }
-    let pad = (max_p - min_p) * 0.08;
-    min_p -= pad;
-    max_p += pad;
-    let span = (max_p - min_p).max(1e-9);
-
-    let n = bars.len().max(1);
-    let col_w = plot.width() / n as f32;
-    let body_w = (col_w * 0.6).clamp(1.0, 10.0);
-    let bar_x = |i: usize| -> f32 { plot.min.x + (i as f32 + 0.5) * col_w };
-    let price_to_y = |p: f64| -> f32 {
-        let ratio = ((p - min_p) / span) as f32;
-        plot.max.y - ratio * plot.height()
+            let hi = xf_bars.partition_point(|b| b.time < anchor_time).clamp(1, n - 1);
+            let lo = hi - 1;
+            let dt = (xf_bars[hi].time - xf_bars[lo].time).max(1) as f64;
+            lo as f32 + ((anchor_time - xf_bars[lo].time) as f64 / dt) as f32
+        }
+    };
+    let ltf_right_idx_f = anchor_idx_f + (lens_rect.max.x - center.x) / ltf_spacing_px - 0.5;
+    let ltf_xf = ChartTransform {
+        plot_rect: lens_rect,
+        bars: xf_bars,
+        timeframe: layer.lower_tf,
+        right_idx_f: ltf_right_idx_f,
+        bar_spacing: ltf_spacing_px,
+        min_p: lens_min_p,
+        max_p: lens_max_p,
     };
 
-    for (i, b) in bars.iter().enumerate() {
-        let x = bar_x(i);
-        let color = if b.close >= b.open { up_color } else { down_color };
-        let y_high = price_to_y(b.high);
-        let y_low = price_to_y(b.low);
-        let y_open = price_to_y(b.open);
-        let y_close = price_to_y(b.close);
-        painter.line_segment([Pos2::new(x, y_high), Pos2::new(x, y_low)], Stroke::new(1.0, color));
-        let top = y_open.min(y_close);
-        let bot = y_open.max(y_close).max(top + 1.0);
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(x - body_w * 0.5, top), Pos2::new(x + body_w * 0.5, bot)),
-            0.0,
-            color,
+    // 1. LTF candlesticks (or loading/no-data notice if LTF bars are unavailable)
+    let bars = layer.ltf_bars;
+    let out_of_range = bars.is_empty()
+        || layer.parent_ts + parent_sec < bars[0].time
+        || layer.parent_ts > bars[bars.len() - 1].time + parent_sec;
+
+    if !out_of_range {
+        let bars_across = ((radius * 2.0) / ltf_spacing_px).ceil() as i64 + 4;
+        let half_win_secs = (bars_across / 2 + 2) * ltf_sec + parent_sec;
+        let t_min = anchor_time - half_win_secs;
+        let t_max = anchor_time + half_win_secs;
+        let start = bars.partition_point(|b| b.time < t_min);
+        let end = bars.partition_point(|b| b.time <= t_max);
+
+        let parent_end = layer.parent_ts + parent_sec;
+        let highlight_fill = Color32::from_rgba_unmultiplied(
+            pal.accent.r(),
+            pal.accent.g(),
+            pal.accent.b(),
+            16,
+        );
+
+        for b in &bars[start..end] {
+            let x = ltf_xf.time_to_x(b.time);
+            let dx = (x - center.x).abs();
+            if dx >= inner_r - body_w * 0.5 - 2.0 {
+                continue;
+            }
+            let chord_half = (inner_r * inner_r - dx * dx).max(0.0).sqrt();
+            let col_min_y = (center.y - chord_half).max(plot_top);
+            let col_max_y = (center.y + chord_half).min(plot_bot);
+            if col_max_y <= col_min_y {
+                continue;
+            }
+
+            if b.time >= layer.parent_ts && b.time < parent_end {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(x - ltf_spacing_px * 0.5, col_min_y),
+                        Pos2::new(x + ltf_spacing_px * 0.5, col_max_y),
+                    ),
+                    0.0,
+                    highlight_fill,
+                );
+            }
+
+            let y_high = ltf_xf.price_to_y(b.high);
+            let y_low = ltf_xf.price_to_y(b.low);
+            let y_open = ltf_xf.price_to_y(b.open);
+            let y_close = ltf_xf.price_to_y(b.close);
+            if y_low.max(y_high) < col_min_y || y_low.min(y_high) > col_max_y {
+                continue;
+            }
+
+            let is_up = b.close >= b.open;
+            let body_col = if is_up { layer.up_color } else { layer.down_color };
+            let wick_col = if is_up { pal.up_wick } else { pal.down_wick };
+            let border_col = if is_up { pal.up_border } else { pal.down_border };
+
+            let wy_top = y_high.min(y_low).clamp(col_min_y, col_max_y);
+            let wy_bot = y_high.max(y_low).clamp(col_min_y, col_max_y);
+            painter.line_segment([Pos2::new(x, wy_top), Pos2::new(x, wy_bot)], Stroke::new(1.0, wick_col));
+
+            let raw_top = y_open.min(y_close);
+            let raw_bot = y_open.max(y_close).max(raw_top + 1.0);
+            if raw_bot >= col_min_y && raw_top <= col_max_y {
+                let top = raw_top.clamp(col_min_y, col_max_y);
+                let bot = raw_bot.clamp(col_min_y, col_max_y).max(top + 1.0).min(col_max_y);
+                let rect = Rect::from_min_max(
+                    Pos2::new(x - body_w * 0.5, top),
+                    Pos2::new(x + body_w * 0.5, bot),
+                );
+                painter.rect_filled(rect, 0.0, body_col);
+                if pal.candle_border_width > 0.0 {
+                    painter.rect_stroke(
+                        rect,
+                        0.0,
+                        Stroke::new(pal.candle_border_width, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. User drawings + active pending drawing + measure overlay on the LTF layer
+    render_all_drawings_in_circle(
+        painter,
+        center,
+        inner_r,
+        lens_rect,
+        layer.drawings,
+        layer.symbol,
+        layer.digits,
+        &ltf_xf,
+        layer.theme,
+    );
+
+    // Helper for circle-clipped horizontal price lines with compact inline tag
+    let draw_lens_hline = |price: f64, color: Color32, style: LineStyle, thick: f32, tag: Option<String>| {
+        if price <= 0.0 {
+            return;
+        }
+        let y = ltf_xf.price_to_y(price);
+        if y < plot_top || y > plot_bot {
+            return;
+        }
+        let dy = (y - center.y).abs();
+        if dy >= inner_r {
+            return;
+        }
+        let chord_w = (inner_r * inner_r - dy * dy).max(0.0).sqrt();
+        if chord_w < 6.0 {
+            return;
+        }
+        draw_styled_hline(
+            painter,
+            center.x - chord_w,
+            center.x + chord_w,
+            y,
+            Stroke::new(thick, color),
+            style,
+        );
+        if let Some(lbl) = tag {
+            if chord_w >= 26.0 {
+                let text_x = center.x + chord_w - 4.0;
+                painter.text(
+                    Pos2::new(text_x, y - 2.0),
+                    Align2::RIGHT_BOTTOM,
+                    lbl,
+                    FontId::monospace(8.5),
+                    color,
+                );
+            }
+        }
+    };
+
+    // 3. Trade history markers + Open positions & pending orders on the LTF layer
+    if layer.show_trade_lines {
+        draw_trade_history_markers_in_circle(
+            painter,
+            center,
+            inner_r,
+            layer.symbol,
+            layer.history_deals,
+            layer.positions,
+            &ltf_xf,
+            pal,
+        );
+
+        let draw_stops = |sl: f64, tp: f64, active_drag: Option<TradeDragState>| {
+            match active_drag {
+                Some(td) if td.kind == TradeDragKind::Sl => {
+                    draw_lens_hline(td.preview_price, pal.sl_line, pal.sl_line_style, 1.6, Some("SL*".into()));
+                    if tp > 0.0 {
+                        draw_lens_hline(tp, pal.tp_line, pal.tp_line_style, 1.0, Some("TP".into()));
+                    }
+                }
+                Some(td) if td.kind == TradeDragKind::Tp => {
+                    if sl > 0.0 {
+                        draw_lens_hline(sl, pal.sl_line, pal.sl_line_style, 1.0, Some("SL".into()));
+                    }
+                    draw_lens_hline(td.preview_price, pal.tp_line, pal.tp_line_style, 1.6, Some("TP*".into()));
+                }
+                Some(td) if td.kind == TradeDragKind::FromEntry => {
+                    if sl > 0.0 {
+                        draw_lens_hline(sl, pal.sl_line, pal.sl_line_style, 1.0, Some("SL".into()));
+                    }
+                    if tp > 0.0 {
+                        draw_lens_hline(tp, pal.tp_line, pal.tp_line_style, 1.0, Some("TP".into()));
+                    }
+                    let is_tp = if td.is_buy {
+                        td.preview_price > td.open_price
+                    } else {
+                        td.preview_price < td.open_price
+                    };
+                    let (c, st, lbl) = if is_tp {
+                        (pal.tp_line, pal.tp_line_style, "TP*")
+                    } else {
+                        (pal.sl_line, pal.sl_line_style, "SL*")
+                    };
+                    draw_lens_hline(td.preview_price, c, st, 1.6, Some(lbl.into()));
+                }
+                _ => {
+                    if sl > 0.0 {
+                        draw_lens_hline(sl, pal.sl_line, pal.sl_line_style, 1.0, Some("SL".into()));
+                    }
+                    if tp > 0.0 {
+                        draw_lens_hline(tp, pal.tp_line, pal.tp_line_style, 1.0, Some("TP".into()));
+                    }
+                }
+            }
+        };
+
+        for pos in layer.positions {
+            if pos.symbol != layer.symbol {
+                continue;
+            }
+            let c = if pos.side.eq_ignore_ascii_case("BUY") {
+                pal.entry_buy_line
+            } else {
+                pal.entry_sell_line
+            };
+            let lbl = format!("{} {:.2}", pos.side, pos.volume);
+            draw_lens_hline(pos.open_price, c, pal.entry_line_style, 1.1, Some(lbl));
+            let active_drag = layer.trade_drag.filter(|td| !td.is_order && td.ticket == pos.ticket);
+            draw_stops(pos.sl, pos.tp, active_drag);
+        }
+
+        for ord in layer.orders {
+            if ord.symbol != layer.symbol {
+                continue;
+            }
+            let lbl = format!("{} {:.2}", ord.order_type, ord.volume);
+            draw_lens_hline(ord.price, pal.pending_order, pal.pending_line_style, 1.1, Some(lbl));
+            let active_drag = layer.trade_drag.filter(|td| td.is_order && td.ticket == ord.ticket);
+            draw_stops(ord.sl, ord.tp, active_drag);
+        }
+    }
+
+    // 4. Price alarms on the LTF layer
+    for a in layer.alerts {
+        if !a.symbol.eq_ignore_ascii_case(layer.symbol)
+            || a.condition == AlertCondition::SpreadGte
+            || a.value <= 0.0
+        {
+            continue;
+        }
+        let active_drag = layer.alarm_drag.filter(|ad| ad.alert_id == a.id);
+        let p = active_drag.map(|ad| ad.preview_price).unwrap_or(a.value);
+        let col = if a.enabled || active_drag.is_some() {
+            pal.alarm_line
+        } else {
+            pal.muted_fg
+        };
+        draw_lens_hline(p, col, pal.alarm_line_style, 1.1, Some("ALM".into()));
+    }
+
+    // 5. Live Bid line on the LTF layer
+    if let Some(tk) = layer.latest_tick {
+        if tk.bid > 0.0 {
+            draw_lens_hline(tk.bid, pal.bid_line, LineStyle::Dashed, 1.0, None);
+        }
+    }
+
+    if out_of_range && (bars.is_empty() || layer.loading) {
+        let msg = if layer.loading {
+            chart_magnifier_loading(layer.lang, layer.lower_tf.as_str())
+        } else {
+            chart_magnifier_no_data(layer.lang, layer.lower_tf.as_str())
+        };
+        painter.text(
+            Pos2::new(center.x, center.y - 14.0),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::proportional(10.5),
+            pal.empty_text,
         );
     }
 
-    if let Some(last) = bars.last() {
-        painter.text(
-            Pos2::new(inset.max.x - 4.0, label_rect.center().y),
-            Align2::RIGHT_CENTER,
-            fmt_price(last.close, digits),
-            FontId::monospace(10.0),
-            pal.axis_text,
+    // Price & LTF badges + double lens ring
+    painter.text(
+        Pos2::new(center.x, center.y + inner_r - 7.0),
+        Align2::CENTER_BOTTOM,
+        fmt_price(layer.hover_price, layer.digits),
+        FontId::monospace(9.5),
+        pal.axis_text,
+    );
+    painter.text(
+        Pos2::new(center.x, center.y - inner_r + 5.0),
+        Align2::CENTER_TOP,
+        layer.lower_tf.as_str(),
+        FontId::monospace(10.0),
+        pal.accent,
+    );
+    painter.circle_stroke(center, radius - 1.5, Stroke::new(1.0, pal.chart_border));
+    painter.circle_stroke(center, radius, Stroke::new(1.8, pal.accent));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_trade_history_markers_in_circle(
+    painter: &egui::Painter,
+    center: Pos2,
+    inner_r: f32,
+    symbol: &str,
+    history_deals: &[HistoryDealItem],
+    positions: &[PositionItem],
+    xf: &ChartTransform,
+    pal: &ThemePalette,
+) {
+    let draw_triangle = |pos: Pos2, is_buy: bool, fill: Color32| {
+        if pos.distance(center) > inner_r - 4.0 {
+            return;
+        }
+        let r = 5.0_f32;
+        let h = r * 1.6;
+        let pts = if is_buy {
+            vec![
+                Pos2::new(pos.x, pos.y),
+                Pos2::new(pos.x - r * 0.85, pos.y + h),
+                Pos2::new(pos.x + r * 0.85, pos.y + h),
+            ]
+        } else {
+            vec![
+                Pos2::new(pos.x, pos.y),
+                Pos2::new(pos.x - r * 0.85, pos.y - h),
+                Pos2::new(pos.x + r * 0.85, pos.y - h),
+            ]
+        };
+        painter.add(egui::Shape::convex_polygon(
+            pts,
+            fill,
+            Stroke::new(1.0, contrast_text(fill)),
+        ));
+    };
+
+    let sym_deals: Vec<&HistoryDealItem> = history_deals
+        .iter()
+        .filter(|d| {
+            d.symbol == symbol
+                && d.price > 0.0
+                && d.time > 0
+                && (d.deal_type == "BUY" || d.deal_type == "SELL")
+        })
+        .collect();
+
+    let mut in_by_pos: HashMap<u64, &HistoryDealItem> = HashMap::new();
+    for &d in &sym_deals {
+        if d.position_id > 0 && (d.entry == "IN" || d.entry == "INOUT") {
+            in_by_pos.entry(d.position_id).or_insert(d);
+        }
+    }
+
+    for &d in &sym_deals {
+        if d.position_id > 0 && (d.entry == "OUT" || d.entry == "OUT_BY" || d.entry == "INOUT") {
+            if let Some(&in_d) = in_by_pos.get(&d.position_id) {
+                if in_d.ticket != d.ticket {
+                    let p0 = Pos2::new(xf.candle_center_x(in_d.time), xf.price_to_y(in_d.price));
+                    let p1 = Pos2::new(xf.candle_center_x(d.time), xf.price_to_y(d.price));
+                    if let Some([c0, c1]) = clip_segment_to_circle(p0, p1, center, inner_r) {
+                        let line_col = if in_d.deal_type == "BUY" {
+                            pal.entry_buy_line
+                        } else {
+                            pal.entry_sell_line
+                        };
+                        draw_dashed_segment(painter, c0, c1, Stroke::new(1.1, line_col));
+                    }
+                }
+            }
+        }
+    }
+
+    for &d in &sym_deals {
+        let pos = Pos2::new(xf.candle_center_x(d.time), xf.price_to_y(d.price));
+        let is_buy = d.deal_type == "BUY";
+        let fill = if is_buy { pal.entry_buy_line } else { pal.entry_sell_line };
+        draw_triangle(pos, is_buy, fill);
+    }
+
+    for pos_item in positions {
+        if pos_item.symbol != symbol || pos_item.open_time <= 0 || pos_item.open_price <= 0.0 {
+            continue;
+        }
+        let already_marked = sym_deals.iter().any(|d| {
+            (d.position_id == pos_item.ticket || d.ticket == pos_item.ticket)
+                || (d.time == pos_item.open_time && (d.price - pos_item.open_price).abs() < 1e-9)
+        });
+        if already_marked {
+            continue;
+        }
+        let p = Pos2::new(
+            xf.candle_center_x(pos_item.open_time),
+            xf.price_to_y(pos_item.open_price),
         );
+        let is_buy = pos_item.side.eq_ignore_ascii_case("BUY");
+        let fill = if is_buy { pal.entry_buy_line } else { pal.entry_sell_line };
+        draw_triangle(p, is_buy, fill);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_trade_history_markers<FY: Fn(f64) -> f32>(
+    plot_painter: &egui::Painter,
+    plot_rect: Rect,
+    symbol: &str,
+    history_deals: &[HistoryDealItem],
+    positions: &[PositionItem],
+    xf: &ChartTransform,
+    price_to_y: FY,
+    pal: &ThemePalette,
+) {
+    let draw_triangle = |pos: Pos2, is_buy: bool, fill: Color32| {
+        let r = 5.5_f32;
+        let h = r * 1.65;
+        let pts = if is_buy {
+            vec![
+                Pos2::new(pos.x, pos.y),
+                Pos2::new(pos.x - r * 0.85, pos.y + h),
+                Pos2::new(pos.x + r * 0.85, pos.y + h),
+            ]
+        } else {
+            vec![
+                Pos2::new(pos.x, pos.y),
+                Pos2::new(pos.x - r * 0.85, pos.y - h),
+                Pos2::new(pos.x + r * 0.85, pos.y - h),
+            ]
+        };
+        plot_painter.add(egui::Shape::convex_polygon(
+            pts,
+            fill,
+            Stroke::new(1.0, contrast_text(fill)),
+        ));
+    };
+
+    let sym_deals: Vec<&HistoryDealItem> = history_deals
+        .iter()
+        .filter(|d| {
+            d.symbol == symbol
+                && d.price > 0.0
+                && d.time > 0
+                && (d.deal_type == "BUY" || d.deal_type == "SELL")
+        })
+        .collect();
+
+    let mut in_by_pos: HashMap<u64, &HistoryDealItem> = HashMap::new();
+    for &d in &sym_deals {
+        if d.position_id > 0 && (d.entry == "IN" || d.entry == "INOUT") {
+            in_by_pos.entry(d.position_id).or_insert(d);
+        }
+    }
+
+    let min_x = plot_rect.min.x - 12.0;
+    let max_x = plot_rect.max.x + 12.0;
+
+    for &d in &sym_deals {
+        if d.position_id > 0 && (d.entry == "OUT" || d.entry == "OUT_BY" || d.entry == "INOUT") {
+            if let Some(&in_d) = in_by_pos.get(&d.position_id) {
+                if in_d.ticket != d.ticket {
+                    let x0 = xf.candle_center_x(in_d.time);
+                    let x1 = xf.candle_center_x(d.time);
+                    if x0.max(x1) >= min_x && x0.min(x1) <= max_x {
+                        let p0 = Pos2::new(x0, price_to_y(in_d.price));
+                        let p1 = Pos2::new(x1, price_to_y(d.price));
+                        let line_col = if in_d.deal_type == "BUY" {
+                            pal.entry_buy_line
+                        } else {
+                            pal.entry_sell_line
+                        };
+                        draw_dashed_segment(plot_painter, p0, p1, Stroke::new(1.1, line_col));
+                    }
+                }
+            }
+        }
+    }
+
+    for &d in &sym_deals {
+        let x = xf.candle_center_x(d.time);
+        if x < min_x || x > max_x {
+            continue;
+        }
+        let is_buy = d.deal_type == "BUY";
+        let fill = if is_buy { pal.entry_buy_line } else { pal.entry_sell_line };
+        draw_triangle(Pos2::new(x, price_to_y(d.price)), is_buy, fill);
+    }
+
+    for pos in positions {
+        if pos.symbol != symbol || pos.open_time <= 0 || pos.open_price <= 0.0 {
+            continue;
+        }
+        let already_marked = sym_deals.iter().any(|d| {
+            (d.position_id == pos.ticket || d.ticket == pos.ticket)
+                || (d.time == pos.open_time && (d.price - pos.open_price).abs() < 1e-9)
+        });
+        if already_marked {
+            continue;
+        }
+        let x = xf.candle_center_x(pos.open_time);
+        if x < min_x || x > max_x {
+            continue;
+        }
+        let is_buy = pos.side.eq_ignore_ascii_case("BUY");
+        let fill = if is_buy { pal.entry_buy_line } else { pal.entry_sell_line };
+        draw_triangle(Pos2::new(x, price_to_y(pos.open_price)), is_buy, fill);
     }
 }

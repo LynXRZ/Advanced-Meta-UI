@@ -45,6 +45,9 @@ pub enum MenuCommand {
     ShowAllPanels,
     FocusChartOnly,
     OpenAbout,
+    ToggleAlwaysOnTop,
+    SetWindowOpacity(f32),
+    ToggleClickThrough,
 }
 
 pub struct MenuBarState<'a> {
@@ -77,6 +80,9 @@ pub struct MenuBarState<'a> {
     pub show_ema50: bool,
     pub show_trade_lines: bool,
     pub hide_sensitive_info: bool,
+    pub always_on_top: bool,
+    pub window_opacity: f32,
+    pub click_through: bool,
 }
 
 fn action_btn(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
@@ -277,6 +283,27 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
             if check_btn(ui, state.fullscreen, m.view_full_screen, "F11") {
                 cmd = Some(MenuCommand::ToggleFullscreen);
             }
+            ui.separator();
+            let (aot_lbl, op_lbl, ct_lbl) = match state.language {
+                Language::English => ("Always on Top", "Opacity", "Click-Through"),
+                Language::Turkish => ("Her Zaman Üstte", "Saydamlık", "Tıklama Geçişi"),
+            };
+            if check_btn(ui, state.always_on_top, aot_lbl, "") {
+                cmd = Some(MenuCommand::ToggleAlwaysOnTop);
+            }
+            if check_btn(ui, state.click_through, ct_lbl, "Ctrl+Alt+T") {
+                cmd = Some(MenuCommand::ToggleClickThrough);
+            }
+            let mut op_pct = (state.window_opacity * 100.0).round() as i32;
+            ui.horizontal(|ui| {
+                ui.label(op_lbl);
+                if ui
+                    .add(egui::Slider::new(&mut op_pct, 20..=100).suffix("%"))
+                    .changed()
+                {
+                    cmd = Some(MenuCommand::SetWindowOpacity(op_pct as f32 / 100.0));
+                }
+            });
         });
 
         // 3. Insert
@@ -398,6 +425,9 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
             }
             if check_btn(ui, state.chart_style == ChartStyle::Line, m.charts_line_chart, "Alt+3") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Line));
+            }
+            if check_btn(ui, state.chart_style == ChartStyle::Renko, m.charts_renko_chart, "") {
+                cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Renko));
             }
             ui.separator();
             ui.menu_button(m.charts_timeframes, |ui| {

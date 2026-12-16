@@ -3,27 +3,78 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use crate::config::OrderKind;
 use crate::i18n::{
     account_row, account_row_masked, account_row_offline, order_title, send_to_all_enabled_label,
+    terminal_display_label,
 };
 use crate::multi_account::{BroadcastLotMode, MultiCommand};
 use crate::protocol::DriverCommand;
 
 use super::AdvancedMetaApp;
 
+fn parse_strict_positive(raw: &str) -> Option<f64> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn parse_strict_optional_non_negative(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(0.0);
+    }
+    let v = trimmed.parse::<f64>().ok()?;
+    if v.is_finite() && v >= 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 impl AdvancedMetaApp {
     pub(super) fn submit_order(&mut self, side: &str) {
-        if let Some(reason) = self.guardian_block_reason() {
-            let tag = self.s().tags.guardian;
-            self.push_log(tag, reason, false, true);
+        let Some(vol) = parse_strict_positive(&self.order_volume) else {
+            let tag = self.s().tags.trade;
+            self.push_log(tag, "Invalid order volume", false, true);
             return;
-        }
-        let vol = self.order_volume.trim().parse::<f64>().unwrap_or(0.01).max(0.01);
+        };
         let price = if self.order_kind == OrderKind::Market {
             0.0
+        } else if let Some(p) = parse_strict_positive(&self.order_price) {
+            p
         } else {
-            self.order_price.trim().parse::<f64>().unwrap_or(0.0)
+            let tag = self.s().tags.trade;
+            self.push_log(tag, "Invalid pending order price", false, true);
+            return;
         };
-        let sl = self.order_sl.trim().parse::<f64>().unwrap_or(0.0);
-        let tp = self.order_tp.trim().parse::<f64>().unwrap_or(0.0);
+        let Some(sl) = parse_strict_optional_non_negative(&self.order_sl) else {
+            let tag = self.s().tags.trade;
+            self.push_log(tag, "Invalid stop-loss price", false, true);
+            return;
+        };
+        let Some(tp) = parse_strict_optional_non_negative(&self.order_tp) else {
+            let tag = self.s().tags.trade;
+            self.push_log(tag, "Invalid take-profit price", false, true);
+            return;
+        };
+
+        let order_sym = self.active_symbol().to_string();
+        let ref_price = if self.order_kind == OrderKind::Market {
+            self.ticks.get(&order_sym).map(|t| if side.eq_ignore_ascii_case("BUY") { t.ask } else { t.bid }).filter(|p| *p > 0.0)
+        } else {
+            Some(price)
+        };
+        if let Some(rp) = ref_price {
+            let is_buy = side.eq_ignore_ascii_case("BUY");
+            let sl_bad = sl > 0.0 && if is_buy { sl >= rp } else { sl <= rp };
+            let tp_bad = tp > 0.0 && if is_buy { tp <= rp } else { tp >= rp };
+            if sl_bad || tp_bad {
+                let tag = self.s().tags.trade;
+                self.push_log(tag, "SL/TP is on the wrong side of order price", false, true);
+                return;
+            }
+        }
 
         let primary_exe = self.active_terminal_exe();
         let target_exes: Vec<String> = if self.broadcast_all_accounts {
@@ -45,6 +96,18 @@ impl AdvancedMetaApp {
             Vec::new()
         };
 
+        if let Some(reason) = self.guardian_block_reason_for_targets(&target_exes) {
+            let tag = self.s().tags.guardian;
+            self.push_log(tag, reason, false, true);
+            return;
+        }
+
+        if self.broadcast_all_accounts && target_exes.is_empty() {
+            let tag = self.s().tags.trade;
+            self.push_log(tag, "No connected target accounts enabled for broadcast", false, true);
+            return;
+        }
+
         if !target_exes.is_empty() {
             let batch_id = self.next_id;
             self.next_id += 1;
@@ -52,7 +115,7 @@ impl AdvancedMetaApp {
             self.multi_bridge.send(MultiCommand::BroadcastOrder {
                 batch_id,
                 targets: target_exes,
-                symbol: self.active_symbol().to_string(),
+                symbol: order_sym,
                 side: side.to_string(),
                 order_kind: self.order_kind.as_str().to_string(),
                 base_volume: vol,
@@ -67,7 +130,6 @@ impl AdvancedMetaApp {
         }
 
         let req_id = self.next_req_id("ord");
-        let order_sym = self.active_symbol().to_string();
         self.worker.send(&DriverCommand::PlaceOrder {
             request_id: req_id,
             symbol: order_sym,
@@ -90,6 +152,7 @@ impl AdvancedMetaApp {
         let s = self.s();
         let title = order_title(lang, self.active_symbol());
         egui::Window::new(title)
+            .id(egui::Id::NULL.with("order_ticket_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -191,19 +254,25 @@ impl AdvancedMetaApp {
                             .id_salt("order_targets_scroll")
                             .max_height(88.0)
                             .show(ui, |ui| {
-                                for slot in &self.multi_slots {
+                                for (idx, slot) in self.multi_slots.iter().enumerate() {
                                     let is_primary = !primary_exe.is_empty()
                                         && primary_exe.eq_ignore_ascii_case(&slot.exe_path);
                                     let entry = self
                                         .multi_enabled
                                         .entry(slot.exe_path.clone())
                                         .or_insert(true);
+                                    let display_label = terminal_display_label(
+                                        lang,
+                                        &slot.label,
+                                        idx,
+                                        self.hide_sensitive_info,
+                                    );
                                     let info = match &slot.account {
                                         Some(_) if self.hide_sensitive_info => {
-                                            account_row_masked(lang, &slot.label)
+                                            account_row_masked(lang, &display_label)
                                         }
-                                        Some(a) => account_row(lang, &slot.label, a.login, a.equity, &a.currency),
-                                        None => account_row_offline(lang, &slot.label),
+                                        Some(a) => account_row(lang, &display_label, a.login, a.equity, &a.currency),
+                                        None => account_row_offline(lang, &display_label),
                                     };
                                     ui.horizontal(|ui| {
                                         ui.add_enabled_ui(slot.connected, |ui| {
@@ -237,8 +306,18 @@ impl AdvancedMetaApp {
                 let tk = self.ticks.get(&ord_sym);
                 let bid_str = tk.map(|t| format!("{:.d$}", t.bid)).unwrap_or_else(|| "---".into());
                 let ask_str = tk.map(|t| format!("{:.d$}", t.ask)).unwrap_or_else(|| "---".into());
-                let has_pipe = self.multi_slots.iter().any(|s| s.connected);
-                let can_trade = self.mt5_connected || has_pipe;
+                let has_pipe = if self.broadcast_all_accounts {
+                    self.multi_slots
+                        .iter()
+                        .any(|s| s.connected && *self.multi_enabled.get(&s.exe_path).unwrap_or(&true))
+                } else {
+                    self.multi_slots.iter().any(|s| s.connected)
+                };
+                let can_trade = if self.broadcast_all_accounts {
+                    has_pipe
+                } else {
+                    self.mt5_connected || has_pipe
+                };
 
                 ui.columns(2, |cols| {
                     let sell_btn = egui::Button::new(

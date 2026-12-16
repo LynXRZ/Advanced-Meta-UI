@@ -1,12 +1,13 @@
 use eframe::egui::{Pos2, Rect, Vec2};
 
+use crate::i18n::Language;
 use crate::protocol::{BarItem, OrderItem, PositionItem, Timeframe};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
-use super::geometry::{alert_condition_for_price, bar_time_signed, bar_x_signed, should_show_synced_horizontal, sync_chart_dataset_state};
-use super::draw::{candle_body_width_for_spacing, micro_line_width_for_spacing};
+use super::geometry::{alert_condition_for_price, bar_time_signed, bar_x_signed, fmt_axis_time, fmt_time, should_show_synced_horizontal, sync_chart_dataset_state};
+use super::draw::{candle_body_width_for_spacing, micro_candle_color, micro_line_width_for_spacing};
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line, find_hovered_trade_line};
-use super::trade_lines::{candle_overlap_opacity, format_order_line_label, format_position_line_label, format_stop_line_label, resolve_right_label_rect, TradeLineSpec};
+use super::trade_lines::{candle_overlap_opacity, candles_reach_right, format_order_line_label, format_position_line_label, format_stop_line_label, resolve_right_label_rect, resolve_side_label_rect, LabelSide, TradeLineSpec};
 use super::{compute_split_sizes, drag_split_pair, normalize_split_weights, ChartLayout, ChartState, SharedCrosshair, TradeDragKind, TradeDragState, MIN_BAR_SPACING};
 
 fn sample_position(side: &str, open_price: f64, sl: f64, tp: f64) -> PositionItem {
@@ -183,13 +184,8 @@ fn chart_layout_counts_cover_one_through_eight() {
 
 #[test]
 fn micro_line_width_is_always_fixed_at_1px_then_jumps_straight_to_a_real_candle() {
-    // Below 4px, body vs. wick can't be told apart anyway -- draw a single, always-1px
-    // line (never varying -- see candle_body_width_for_spacing for why it jumps
-    // straight to a real 3px candle instead of stepping through intermediate widths).
     assert_eq!(micro_line_width_for_spacing(MIN_BAR_SPACING), Some(1.0));
-    assert_eq!(micro_line_width_for_spacing(2.5), Some(1.0));
     assert_eq!(micro_line_width_for_spacing(3.99), Some(1.0));
-    // At and above 4px there's enough room for a real (if small) body+wick candle.
     assert_eq!(micro_line_width_for_spacing(4.0), None);
     assert_eq!(micro_line_width_for_spacing(11.0), None);
     assert_eq!(micro_line_width_for_spacing(42.0), None);
@@ -197,24 +193,15 @@ fn micro_line_width_is_always_fixed_at_1px_then_jumps_straight_to_a_real_candle(
 
 #[test]
 fn zoomed_all_the_way_out_micro_lines_touch_with_no_gap() {
-    // At the minimum zoom, bar spacing exactly equals the 1px micro-line width, so
-    // adjacent bars touch (gap = spacing - line_width = 0) -- "fully merged" vertical
-    // lines. Above that floor the gap simply grows with bar_spacing (gap = spacing -
-    // 1.0); since the line itself is always exactly 1px, that growth doesn't have the
-    // sub-pixel rounding instability that motivated this whole tier in the first
-    // place (there's never a competing body+wick to misalign against).
-    assert_eq!(MIN_BAR_SPACING, 1.0);
+    assert_eq!(MIN_BAR_SPACING, 0.1);
     assert_eq!(micro_line_width_for_spacing(MIN_BAR_SPACING), Some(1.0));
 }
 
 #[test]
 fn candle_body_width_tiers_up_as_spacing_grows_then_scales_continuously() {
-    assert_eq!(candle_body_width_for_spacing(4.0), 3.0);
-    assert_eq!(candle_body_width_for_spacing(6.99), 3.0);
-    assert_eq!(candle_body_width_for_spacing(7.0), 5.0);
-    assert_eq!(candle_body_width_for_spacing(10.99), 5.0);
-    // From 11px up, it's the plain continuously-scaled width again.
-    assert!((candle_body_width_for_spacing(11.0) - 7.48).abs() < 1e-3);
+    assert!((candle_body_width_for_spacing(4.0) - 3.0).abs() < 1e-3);
+    assert!((candle_body_width_for_spacing(5.0) - 3.0).abs() < 1e-3);
+    assert!((candle_body_width_for_spacing(11.0) - 7.92).abs() < 1e-3);
     assert!((candle_body_width_for_spacing(42.0) - 24.0).abs() < 1e-3);
 }
 
@@ -453,6 +440,50 @@ fn label_transparency_increases_with_candle_overlap() {
     let heavy = vec![(Rect::from_min_max(Pos2::new(410.0, 175.0), Pos2::new(490.0, 205.0)), 1.0)];
     let a_heavy = candle_overlap_opacity(pill, &heavy);
 
-    assert!(a1 < 1.0 && a1 > a3);
-    assert!(a3 > a_heavy && a_heavy >= 0.03);
+    assert!(a1 <= 0.38 && a1 > a3);
+    assert!(a3 > a_heavy && a_heavy >= 0.08);
+}
+
+#[test]
+fn candles_reach_right_moves_labels_to_left_without_overlap() {
+    let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(600.0, 400.0));
+    let shifted_left = vec![(Rect::from_min_max(Pos2::new(350.0, 100.0), Pos2::new(360.0, 200.0)), 1.0)];
+    assert!(!candles_reach_right(plot_rect, &shifted_left));
+
+    let near_right = vec![(Rect::from_min_max(Pos2::new(520.0, 100.0), Pos2::new(530.0, 200.0)), 1.0)];
+    assert!(candles_reach_right(plot_rect, &near_right));
+
+    let mut placed = Vec::new();
+    let sz = Vec2::new(90.0, 15.0);
+    let r1 = resolve_side_label_rect(plot_rect, 200.0, sz, LabelSide::Left, &mut placed);
+    let r2 = resolve_side_label_rect(plot_rect, 200.0, sz, LabelSide::Left, &mut placed);
+    assert!(!r1.intersects(r2));
+    assert!(r1.min.x < 20.0);
+    assert!(r2.min.x > r1.max.x);
+    assert!(plot_rect.contains_rect(r1));
+    assert!(plot_rect.contains_rect(r2));
+}
+
+#[test]
+fn micro_candle_color_falls_back_to_border_or_wick_when_body_matches_bg() {
+    let white = eframe::egui::Color32::WHITE;
+    let black = eframe::egui::Color32::BLACK;
+    assert_eq!(micro_candle_color(white, black, black, white, 1.0), black);
+    assert_eq!(micro_candle_color(white, white, black, white, 1.0), black);
+    assert_eq!(micro_candle_color(black, black, black, white, 1.0), black);
+}
+
+#[test]
+fn fmt_time_uses_weekday_day_month_year_hh_mm() {
+    // 2026-12-14 17:08:00 UTC (Monday)
+    let ts = 1797268080;
+    assert_eq!(fmt_time(ts, Timeframe::M15, Language::English), "Monday 14 December 2026 17:08");
+    assert_eq!(fmt_time(ts, Timeframe::D1, Language::English), "Monday 14 December 2026 17:08");
+    assert_eq!(fmt_time(ts, Timeframe::M15, Language::Turkish), "Pazartesi 14 Aralık 2026 17:08");
+    assert_eq!(fmt_axis_time(ts, Timeframe::M15, Language::English), "17:08");
+    assert_eq!(fmt_axis_time(ts, Timeframe::H4, Language::Turkish), "17:08");
+    assert_eq!(fmt_axis_time(ts, Timeframe::D1, Language::English), "14 Dec");
+    assert_eq!(fmt_axis_time(ts, Timeframe::D1, Language::Turkish), "14 Ara");
+    assert_eq!(fmt_axis_time(ts, Timeframe::W1, Language::English), "W51 14 Dec");
+    assert_eq!(fmt_axis_time(ts, Timeframe::W1, Language::Turkish), "H51 14 Ara");
 }

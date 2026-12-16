@@ -141,7 +141,7 @@ pub(crate) fn find_hovered_trade_line(
     }
     for o in orders {
         if o.symbol == symbol {
-            check_levels(o.ticket, true, o.order_type.starts_with("BUY"), o.price, o.sl, o.tp);
+            check_levels(o.ticket, true, o.order_type.to_uppercase().contains("BUY"), o.price, o.sl, o.tp);
         }
     }
 

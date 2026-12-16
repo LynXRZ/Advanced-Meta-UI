@@ -8,13 +8,8 @@ use crate::protocol::Timeframe;
 use super::AdvancedMetaApp;
 
 const TITLEBAR_RESIZE_BORDER_PX: f32 = 6.0;
-// Height matches the top drawer's full content area (34px drawer minus the
-// floating panel's 6px inset on top and bottom, see overlay.rs) so the
-// button -- and its hover highlight, and its native hit-test rect, all
-// driven by this same size -- fills the row edge-to-edge like a real
-// titlebar button, instead of floating as a small square with gaps above
-// and below it.
-const TITLEBAR_BTN_SIZE: egui::Vec2 = egui::vec2(34.0, 22.0);
+pub(super) const TITLEBAR_BTN_WIDTH: f32 = 36.0;
+pub(super) const TITLEBAR_CONTROLS_WIDTH: f32 = TITLEBAR_BTN_WIDTH * 4.0;
 
 fn titlebar_icon_box(rect: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0))
@@ -33,13 +28,17 @@ fn titlebar_icon_box(rect: egui::Rect) -> egui::Rect {
 /// and then vanished even though the cursor was still sitting right there.
 fn titlebar_button(
     ui: &mut egui::Ui,
+    btn_height: f32,
     hover_bg: egui::Color32,
     hover_fg: egui::Color32,
     hover_text: &str,
     force_hover: bool,
     draw_icon: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32, bool),
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(TITLEBAR_BTN_SIZE, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(TITLEBAR_BTN_WIDTH, btn_height),
+        egui::Sense::click(),
+    );
     let hovered = response.hovered() || force_hover;
     let fg = if hovered { hover_fg } else { ui.visuals().text_color() };
     if hovered {
@@ -80,6 +79,23 @@ fn draw_close_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::C
     let stroke = egui::Stroke::new(1.0, color);
     painter.line_segment([box_rect.left_top(), box_rect.right_bottom()], stroke);
     painter.line_segment([box_rect.right_top(), box_rect.left_bottom()], stroke);
+}
+
+fn draw_pin_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::Color32, pinned: bool) {
+    let stroke = egui::Stroke::new(if pinned { 1.4 } else { 1.1 }, color);
+    let cx = box_rect.center().x;
+    let top_y = box_rect.top() + 1.0;
+    let head_bot = box_rect.center().y + 1.0;
+    let hw = box_rect.width() * 0.35;
+    // Pin head + needle
+    painter.line_segment([egui::pos2(cx - hw * 0.7, top_y), egui::pos2(cx + hw * 0.7, top_y)], stroke);
+    painter.line_segment([egui::pos2(cx - hw * 0.5, top_y), egui::pos2(cx - hw, head_bot)], stroke);
+    painter.line_segment([egui::pos2(cx + hw * 0.5, top_y), egui::pos2(cx + hw, head_bot)], stroke);
+    painter.line_segment([egui::pos2(cx - hw, head_bot), egui::pos2(cx + hw, head_bot)], stroke);
+    painter.line_segment([egui::pos2(cx, head_bot), egui::pos2(cx, box_rect.bottom())], stroke);
+    if pinned {
+        painter.circle_filled(egui::pos2(cx, (top_y + head_bot) * 0.5), 1.6, color);
+    }
 }
 
 impl AdvancedMetaApp {
@@ -161,16 +177,16 @@ impl AdvancedMetaApp {
             show_ema50: self.show_ema50,
             show_trade_lines: self.show_trade_lines,
             hide_sensitive_info: self.hide_sensitive_info,
+            always_on_top: self.always_on_top,
+            window_opacity: self.window_opacity,
+            click_through: self.click_through,
         };
-        // `egui::MenuBar` greedily claims its *entire* given `ui`'s available
-        // width for itself (`ui.set_min_size(vec2(ui.available_width(), ..))`
-        // internally) -- fine when it's the sole content of its row, but
-        // fatal now that the timeframe toolbar and window buttons share this
-        // same row after it: without bounding its width here, it would eat
-        // all the remaining space and push everything after it off-screen.
-        const MENU_WIDTH_BUDGET: f32 = 480.0;
+        // `egui::MenuBar` greedily claims its entire given `ui`'s available
+        // width, so cap its width to what the menu items actually need (or less
+        // on very narrow windows) so the toolbar and window buttons still fit.
+        let menu_w = ui.available_width().clamp(80.0, 320.0);
         let pending_menu_cmd = ui
-            .allocate_ui(egui::vec2(MENU_WIDTH_BUDGET, 20.0), |ui| render_mt5_menubar(ui, &menu_state))
+            .allocate_ui(egui::vec2(menu_w, 20.0), |ui| render_mt5_menubar(ui, &menu_state))
             .inner;
         if let Some(cmd) = pending_menu_cmd {
             self.handle_menu_command(cmd, ctx);
@@ -185,7 +201,8 @@ impl AdvancedMetaApp {
     /// toolbar take up.
     pub(super) fn render_window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        ui.add_space(4.0);
+        let btn_h = ui.available_height().max(22.0);
+        ui.spacing_mut().item_spacing.x = 0.0;
         let m = &self.s().menu;
         let pal = crate::theme::ThemePalette::for_theme(self.theme);
         let panel_bg = ui.visuals().panel_fill;
@@ -194,61 +211,71 @@ impl AdvancedMetaApp {
         // Queried before painting (one frame behind the rects it's based on,
         // which never move frame-to-frame -- see titlebar_button's doc).
         let native_hovered = super::native_titlebar::hovered_button_index();
-        let force_min_hover = native_hovered == Some(0);
-        let force_max_hover = native_hovered == Some(1);
-        let force_close_hover = native_hovered == Some(2);
 
         let close_resp = titlebar_button(
             ui,
+            btn_h,
             pal.err_fg,
             egui::Color32::WHITE,
             m.titlebar_close,
-            force_close_hover,
+            native_hovered == Some(2),
             |p, r, c, _| draw_close_icon(p, r, c),
         );
         if close_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        let (max_resp, clicked_max) = if is_maximized {
-            let r = titlebar_button(
-                ui,
-                pal.widget_hovered_bg,
-                hover_fg,
-                m.titlebar_restore,
-                force_max_hover,
-                |p, r, c, hovered| {
+        let max_tip = if is_maximized { m.titlebar_restore } else { m.titlebar_maximize };
+        let max_resp = titlebar_button(
+            ui,
+            btn_h,
+            pal.widget_hovered_bg,
+            hover_fg,
+            max_tip,
+            native_hovered == Some(1),
+            |p, r, c, hovered| {
+                if is_maximized {
                     draw_restore_icon(p, r, c, if hovered { pal.widget_hovered_bg } else { panel_bg });
-                },
-            );
-            let clicked = r.clicked();
-            (r, clicked)
-        } else {
-            let r = titlebar_button(
-                ui,
-                pal.widget_hovered_bg,
-                hover_fg,
-                m.titlebar_maximize,
-                force_max_hover,
-                |p, r, c, _| draw_maximize_icon(p, r, c),
-            );
-            let clicked = r.clicked();
-            (r, clicked)
-        };
-        if clicked_max {
+                } else {
+                    draw_maximize_icon(p, r, c);
+                }
+            },
+        );
+        if max_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
         }
 
         let min_resp = titlebar_button(
             ui,
+            btn_h,
             pal.widget_hovered_bg,
             hover_fg,
             m.titlebar_minimize,
-            force_min_hover,
+            native_hovered == Some(0),
             |p, r, c, _| draw_minimize_icon(p, r, c),
         );
         if min_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        let pin_tip = match self.language {
+            crate::i18n::Language::English => "Always on Top",
+            crate::i18n::Language::Turkish => "Her Zaman Üstte",
+        };
+        let pin_active = self.always_on_top;
+        let pin_hover_bg = if pin_active { pal.accent } else { pal.widget_hovered_bg };
+        let pin_fg = if pin_active { pal.accent } else { hover_fg };
+        let pin_resp = titlebar_button(
+            ui,
+            btn_h,
+            pin_hover_bg,
+            if pin_active { egui::Color32::WHITE } else { pin_fg },
+            pin_tip,
+            pin_active,
+            |p, r, c, _| draw_pin_icon(p, r, c, pin_active),
+        );
+        if pin_resp.clicked() {
+            self.always_on_top = !self.always_on_top;
         }
 
         let drag_rect = ui.available_rect_before_wrap();
@@ -384,6 +411,21 @@ impl AdvancedMetaApp {
             MenuCommand::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            MenuCommand::ToggleAlwaysOnTop => {
+                self.always_on_top = !self.always_on_top;
+                if !self.always_on_top {
+                    self.click_through = false;
+                }
+            }
+            MenuCommand::SetWindowOpacity(v) => {
+                self.window_opacity = v.clamp(0.20, 1.0);
+            }
+            MenuCommand::ToggleClickThrough => {
+                self.click_through = !self.click_through;
+                if self.click_through {
+                    self.always_on_top = true;
+                }
             }
             MenuCommand::SetChartLayout(layout) => self.set_chart_layout(layout),
             MenuCommand::SetChartStyle(style) => self.chart_style = style,

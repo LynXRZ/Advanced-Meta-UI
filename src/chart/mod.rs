@@ -14,14 +14,14 @@ pub use render::render_chart;
 use serde::{Deserialize, Serialize};
 
 use crate::drawings::{DrawingManager, PlannedOrder};
-use crate::protocol::{BarItem, OrderItem, PositionItem, TickItem, Timeframe};
-use crate::theme::AppTheme;
+use crate::protocol::{BarItem, HistoryDealItem, OrderItem, PositionItem, TickItem, Timeframe};
+use crate::theme::{AppTheme, ThemePalette};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
 /// Zoomed all the way out, bars sit exactly as wide as the smallest micro-candle line
 /// (see `draw::micro_line_width_for_spacing`), so adjacent bars touch with no gap --
 /// the "fully merged" look one more zoom-out step past a visible 1px gap.
-pub const MIN_BAR_SPACING: f32 = 1.0;
+pub const MIN_BAR_SPACING: f32 = 0.1;
 /// Zoomed all the way in.
 pub const MAX_BAR_SPACING: f32 = 42.0;
 
@@ -31,6 +31,7 @@ pub enum ChartStyle {
     #[default]
     Candlesticks,
     Line,
+    Renko,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -229,6 +230,7 @@ pub struct ChartOutput {
     pub open_settings: bool,
     pub open_order_ticket: bool,
     pub refresh_chart: bool,
+    pub magnifier_need_older_ts: Option<i64>,
     /// Orders to submit for a `TradeSetup`, built by the "Place Order(s)" button in
     /// its context menu -- the app sends one `DriverCommand::PlaceOrder` per entry and
     /// never tracks the setup afterward.
@@ -250,6 +252,7 @@ pub struct ChartState {
     pub last_right_idx_f: f32,
     pub drag_mode: DragMode,
     pub trade_drag: Option<TradeDragState>,
+    pub trade_pill_hits: Vec<(eframe::egui::Rect, TradeDragState)>,
     pub alarm_drag: Option<AlarmDragState>,
     pub context_menu_price: Option<f64>,
     pub context_menu_alarm: Option<AlarmDragState>,
@@ -264,7 +267,12 @@ pub struct ChartState {
     /// Whether this pane's magnifier (lower-timeframe detail lens, shown near the
     /// cursor while hovering) is turned on. Per-pane, transient -- not persisted.
     pub magnifier_enabled: bool,
+    pub magnifier_diameter: f32,
 }
+
+pub const DEFAULT_MAGNIFIER_DIAMETER: f32 = 260.0;
+pub const MIN_MAGNIFIER_DIAMETER: f32 = 140.0;
+pub const MAX_MAGNIFIER_DIAMETER: f32 = 520.0;
 
 impl Default for ChartState {
     fn default() -> Self {
@@ -281,6 +289,7 @@ impl Default for ChartState {
             last_right_idx_f: 0.0,
             drag_mode: DragMode::None,
             trade_drag: None,
+            trade_pill_hits: Vec::new(),
             alarm_drag: None,
             context_menu_price: None,
             context_menu_alarm: None,
@@ -290,12 +299,14 @@ impl Default for ChartState {
             last_dataset_symbol: String::new(),
             prev_bar_count: 0,
             magnifier_enabled: false,
+            magnifier_diameter: DEFAULT_MAGNIFIER_DIAMETER,
         }
     }
 }
 
 pub struct ChartParams<'a> {
     pub pane_id: u64,
+    pub is_active: bool,
     pub symbol: &'a str,
     pub timeframe: Timeframe,
     pub digits: usize,
@@ -304,9 +315,11 @@ pub struct ChartParams<'a> {
     pub server_now_sec: i64,
     pub positions: &'a [PositionItem],
     pub orders: &'a [OrderItem],
+    pub history_deals: &'a [HistoryDealItem],
     pub alerts: &'a [PriceAlert],
     pub synced_crosshair: Option<&'a SharedCrosshair>,
     pub chart_style: ChartStyle,
+    pub renko_brick_size: f64,
     pub show_grid: bool,
     pub show_volume: bool,
     pub show_ema20: bool,
@@ -316,11 +329,13 @@ pub struct ChartParams<'a> {
     pub empty_status: Option<&'a str>,
     pub can_retry: bool,
     pub theme: AppTheme,
+    pub palette: ThemePalette,
     /// Lower-timeframe bars for the magnifier (see `ChartState::magnifier_enabled`).
     /// Empty when the magnifier is off or its fetch hasn't landed yet.
     pub magnifier_bars: &'a [BarItem],
     pub magnifier_timeframe: Option<Timeframe>,
     pub magnifier_loading: bool,
+    pub magnifier_diameter: f32,
     /// Account equity, for the Setup tool's `RiskMode::Percent` sizing.
     pub account_equity: f64,
     /// This pane's symbol spec, for the Setup tool's risk-based lot sizing. Zeroed

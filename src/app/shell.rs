@@ -4,10 +4,13 @@ use crate::chart::{ChartLayout, ChartStyle};
 use crate::config::{ChartHoverStyle, RightDrawerTab};
 use crate::i18n::{status_balance_line, status_pane_summary, status_pl_line, Language};
 use crate::protocol::{candle_countdown_seconds, format_candle_countdown, BridgeMode};
-use crate::theme::{apply_native_window_theme, apply_theme, save_theme, AppTheme, ThemePalette};
+use crate::theme::{
+    apply_native_window_theme, apply_theme, save_theme, AppTheme, CustomThemeConfig, LineStyle,
+    ThemePalette,
+};
 
 use super::overlay::{floating_slide_panel, HoverBar, SlideFrom};
-use super::AdvancedMetaApp;
+use super::{AdvancedMetaApp, SettingsTab};
 
 impl AdvancedMetaApp {
     pub(super) fn set_theme(&mut self, theme: AppTheme, ctx: &egui::Context) {
@@ -35,6 +38,31 @@ impl AdvancedMetaApp {
             self.native_theme_sync_frames = self.native_theme_sync_frames.max(3);
             ctx.request_repaint();
         }
+        let hotkey_down = super::tray::is_click_through_hotkey_down();
+        if hotkey_down && !self.prev_click_through_hotkey {
+            self.click_through = !self.click_through;
+            if self.click_through {
+                self.always_on_top = true;
+            }
+        }
+        self.prev_click_through_hotkey = hotkey_down;
+
+        let hwnd = self.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+        if self.always_on_top != self.last_applied_always_on_top
+            || (self.window_opacity - self.last_applied_window_opacity).abs() > 0.002
+            || self.click_through != self.last_applied_click_through
+        {
+            super::tray::apply_window_overlay_style(
+                ctx,
+                hwnd,
+                self.always_on_top,
+                self.window_opacity,
+                self.click_through,
+            );
+            self.last_applied_always_on_top = self.always_on_top;
+            self.last_applied_window_opacity = self.window_opacity;
+            self.last_applied_click_through = self.click_through;
+        }
         if self.native_theme_sync_frames > 0 {
             self.native_theme_sync_frames -= 1;
             #[cfg(target_os = "windows")]
@@ -46,6 +74,7 @@ impl AdvancedMetaApp {
                 ctx.request_repaint();
             }
         }
+        #[cfg(not(target_os = "windows"))]
         let _ = frame;
     }
 
@@ -71,36 +100,39 @@ impl AdvancedMetaApp {
     /// non-resizing overlay.
     fn render_top_toolbar_docked(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
         let ctx = ui.ctx().clone();
-        egui::Panel::top("topbar").show(ui, |ui| {
-            self.render_toolbar_row(ui, &ctx, all_symbols);
+        let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin {
+            left: 6,
+            right: 0,
+            top: 0,
+            bottom: 0,
         });
+        egui::Panel::top("topbar")
+            .exact_size(28.0)
+            .frame(frame)
+            .show(ui, |ui| {
+                self.render_toolbar_row(ui, &ctx, all_symbols);
+            });
     }
 
     /// The combined menu/toolbar/window-controls row, shared by the docked
     /// panel above and the floating overlay below.
     ///
-    /// The window control buttons are rendered right-aligned via
-    /// `Layout::right_to_left`, which places them flush against the row's
-    /// right edge regardless of how much width the content before them
-    /// consumed -- so without reserving their width up front, a narrow
-    /// window let the flexible content run right underneath them instead
-    /// of stopping short, which is what actually produced the reported
-    /// overlapping text. `render_toolbar_body` is given the true remaining
-    /// width after that reservation so it can collapse (see there) instead.
+    /// Reserves `TITLEBAR_CONTROLS_WIDTH` up front so the window buttons always
+    /// stay flush against the right edge and never get pushed off-screen on
+    /// narrow windows.
     fn render_toolbar_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
         let mut chosen_tf = None;
         let mut chosen_layout = None;
+        let row_h = ui.available_height().max(22.0);
+        let left_w = (ui.available_width() - super::menu_commands::TITLEBAR_CONTROLS_WIDTH - 4.0).max(0.0);
         ui.horizontal(|ui| {
-            self.render_menu_items(ui, ctx, all_symbols);
-            ui.separator();
-
-            const WINDOW_CONTROLS_RESERVED_W: f32 = 120.0;
-            let body_w = (ui.available_width() - WINDOW_CONTROLS_RESERVED_W).max(0.0);
             ui.allocate_ui_with_layout(
-                egui::vec2(body_w, ui.available_height()),
+                egui::vec2(left_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    self.render_menu_items(ui, ctx, all_symbols);
+                    ui.separator();
                     self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
                 },
             );
@@ -109,7 +141,13 @@ impl AdvancedMetaApp {
                 self.render_window_controls(ui, ctx);
             });
         });
-        self.apply_toolbar_choices(chosen_tf, chosen_layout);
+        if let Some(tf) = chosen_tf {
+            let sym = self.active_symbol().to_string();
+            self.switch_symbol_or_tf(sym, tf);
+        }
+        if let Some(layout) = chosen_layout {
+            self.set_chart_layout(layout);
+        }
     }
 
     /// The toolbar's actual controls (timeframe buttons, Vol/Orders toggles,
@@ -187,19 +225,6 @@ impl AdvancedMetaApp {
         });
     }
 
-    fn apply_toolbar_choices(
-        &mut self,
-        chosen_tf: Option<crate::protocol::Timeframe>,
-        chosen_layout: Option<ChartLayout>,
-    ) {
-        if let Some(tf) = chosen_tf {
-            let sym = self.active_symbol().to_string();
-            self.switch_symbol_or_tf(sym, tf);
-        }
-        if let Some(layout) = chosen_layout {
-            self.set_chart_layout(layout);
-        }
-    }
 
     /// Hover-expanded floating preview of the toolbar, used in place of the
     /// docked panel above while Wide Mode is hiding the top bar: hovering a
@@ -213,18 +238,22 @@ impl AdvancedMetaApp {
         let anim_id = egui::Id::unique("top_toolbar_overlay_anim");
 
         let full_rect = ui.available_rect_before_wrap();
-        const OVERLAY_H: f32 = 34.0;
+        const OVERLAY_H: f32 = 28.0;
+        const EDGE_TRIGGER_PX: f32 = 3.0;
         let overlay_rect =
             egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
+        let trigger_rect = egui::Rect::from_min_max(
+            full_rect.min,
+            egui::pos2(full_rect.max.x, full_rect.min.y + EDGE_TRIGGER_PX),
+        );
 
         let pointer_pos = ctx.pointer_latest_pos();
-        // Hovering the native min/max/close buttons reports the cursor as
-        // having left the client area to Windows (they hit-test as
-        // HTMINBUTTON/HTMAXBUTTON/HTCLOSE -- see `native_titlebar.rs`), so
-        // egui's own pointer position goes stale there; fall back to the
-        // raw WM_NCHITTEST-driven flag so the drawer doesn't close under
-        // the user's cursor while it sits on one of those buttons.
-        let hovering_now = pointer_pos.is_some_and(|p| overlay_rect.contains(p))
+        let active_rect = if self.active_hover_bar == Some(HoverBar::Top) {
+            overlay_rect
+        } else {
+            trigger_rect
+        };
+        let hovering_now = pointer_pos.is_some_and(|p| active_rect.contains(p))
             || super::native_titlebar::is_hovering_any_button();
 
         // A combo box's (chart layout, account, File/View/Insert submenus)
@@ -369,6 +398,7 @@ impl AdvancedMetaApp {
                     ui.horizontal(|ui| {
                         let title = match active_tab {
                             RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
+                            RightDrawerTab::Drawings => s.shell.drawer_drawings_title,
                             RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
                             RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
                             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
@@ -385,6 +415,7 @@ impl AdvancedMetaApp {
 
                     match active_tab {
                         RightDrawerTab::Watchlist => self.render_right_watchlist(ui),
+                        RightDrawerTab::Drawings => self.render_right_drawings(ui),
                         RightDrawerTab::Alarms => {
                             alarm_actions = self.render_right_alarms(ui, all_symbols);
                         }
@@ -450,7 +481,13 @@ impl AdvancedMetaApp {
             ui.add_space(4.0);
             let wl_active =
                 self.right_drawer == RightDrawerTab::Watchlist || self.right_overlay_tab == Some(RightDrawerTab::Watchlist);
-            let wl_resp = draw_right_rail_button(ui, wl_active, false, pal, paint_watchlist_icon)
+            let wl_resp = draw_right_rail_button(
+                ui,
+                wl_active,
+                pal,
+                egui::include_image!("../../assets/icons/watchlist.svg"),
+                None,
+            )
                 .on_hover_text(s.shell.rail_watchlist_hover);
             if wl_resp.hovered() {
                 hovered_tab = Some(RightDrawerTab::Watchlist);
@@ -461,10 +498,34 @@ impl AdvancedMetaApp {
 
             ui.add_space(4.0);
 
+            let dr_active =
+                self.right_drawer == RightDrawerTab::Drawings || self.right_overlay_tab == Some(RightDrawerTab::Drawings);
+            let dr_resp = draw_right_rail_button(
+                ui,
+                dr_active,
+                pal,
+                egui::include_image!("../../assets/icons/drawings.svg"),
+                None,
+            )
+                .on_hover_text(s.shell.rail_drawings_hover);
+            if dr_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Drawings);
+            }
+            if dr_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::Drawings, docked);
+            }
+
+            ui.add_space(4.0);
+
             let al_active =
                 self.right_drawer == RightDrawerTab::Alarms || self.right_overlay_tab == Some(RightDrawerTab::Alarms);
-            let has_armed = self.alerts.iter().any(|a| a.enabled);
-            let al_resp = draw_right_rail_button(ui, al_active, has_armed, pal, paint_alarm_icon)
+            let al_resp = draw_right_rail_button(
+                ui,
+                al_active,
+                pal,
+                egui::include_image!("../../assets/icons/alarms.svg"),
+                None,
+            )
                 .on_hover_text(s.shell.rail_alarms_hover);
             if al_resp.hovered() {
                 hovered_tab = Some(RightDrawerTab::Alarms);
@@ -477,8 +538,13 @@ impl AdvancedMetaApp {
 
             let acc_active =
                 self.right_drawer == RightDrawerTab::Accounts || self.right_overlay_tab == Some(RightDrawerTab::Accounts);
-            let has_multi_pipe = self.multi_slots.iter().filter(|s| s.connected).count() > 1;
-            let acc_resp = draw_right_rail_button(ui, acc_active, has_multi_pipe, pal, paint_accounts_icon)
+            let acc_resp = draw_right_rail_button(
+                ui,
+                acc_active,
+                pal,
+                egui::include_image!("../../assets/icons/accounts.svg"),
+                None,
+            )
                 .on_hover_text(s.shell.rail_accounts_hover);
             if acc_resp.hovered() {
                 hovered_tab = Some(RightDrawerTab::Accounts);
@@ -491,9 +557,13 @@ impl AdvancedMetaApp {
 
             let guardian_active =
                 self.right_drawer == RightDrawerTab::Guardian || self.right_overlay_tab == Some(RightDrawerTab::Guardian);
-            let has_guardian_breach = self.guardian_config.enabled && !self.guardian_state.breaches.is_empty();
-            let guardian_resp =
-                draw_right_rail_button(ui, guardian_active, has_guardian_breach, pal, paint_guardian_icon)
+            let guardian_resp = draw_right_rail_button(
+                ui,
+                guardian_active,
+                pal,
+                egui::include_image!("../../assets/icons/guardian.svg"),
+                self.guardian_config.enabled.then_some(pal.ok_fg),
+            )
                     .on_hover_text(s.shell.rail_guardian_hover);
             if guardian_resp.hovered() {
                 hovered_tab = Some(RightDrawerTab::Guardian);
@@ -541,11 +611,21 @@ impl AdvancedMetaApp {
         let ctx = ui.ctx().clone();
         let full_rect = ui.available_rect_before_wrap();
         const RAIL_W: f32 = 40.0;
+        const EDGE_TRIGGER_PX: f32 = 3.0;
         let rail_rect =
             egui::Rect::from_min_max(egui::pos2(full_rect.max.x - RAIL_W, full_rect.min.y), full_rect.max);
+        let trigger_rect = egui::Rect::from_min_max(
+            egui::pos2(full_rect.max.x - EDGE_TRIGGER_PX, full_rect.min.y),
+            full_rect.max,
+        );
 
         let pointer_pos = ctx.pointer_latest_pos();
-        let hovering_rail = pointer_pos.is_some_and(|p| rail_rect.contains(p));
+        let active_rect = if self.active_hover_bar == Some(HoverBar::Right) {
+            rail_rect
+        } else {
+            trigger_rect
+        };
+        let hovering_rail = pointer_pos.is_some_and(|p| active_rect.contains(p));
         let can_open = matches!(self.active_hover_bar, None | Some(HoverBar::Right));
 
         let rail_anim_id = egui::Id::unique("right_rail_overlay_anim");
@@ -653,6 +733,7 @@ impl AdvancedMetaApp {
         let s = self.s();
         let title = match tab {
             RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
+            RightDrawerTab::Drawings => s.shell.drawer_drawings_title,
             RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
             RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
@@ -684,6 +765,7 @@ impl AdvancedMetaApp {
                 ui.separator();
                 match tab {
                     RightDrawerTab::Watchlist => self.render_right_watchlist(ui),
+                    RightDrawerTab::Drawings => self.render_right_drawings(ui),
                     RightDrawerTab::Alarms => {
                         alarm_actions = self.render_right_alarms(ui, all_symbols);
                     }
@@ -801,13 +883,8 @@ impl AdvancedMetaApp {
                         .on_hover_text(tb_tip)
                         .clicked()
                     {
-                        if is_open {
-                            self.show_toolbox = false;
-                            self.toolbox_minimized = false;
-                        } else {
-                            self.show_toolbox = true;
-                            self.toolbox_minimized = false;
-                        }
+                        self.show_toolbox = !is_open;
+                        self.toolbox_minimized = false;
                     }
                 });
             });
@@ -822,6 +899,7 @@ impl AdvancedMetaApp {
         let s = self.s();
         let lang = self.language;
         egui::Window::new(s.about.window_title)
+            .id(egui::Id::NULL.with("about_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -850,9 +928,10 @@ impl AdvancedMetaApp {
     pub(super) fn capture_window_geometry(&mut self, ctx: &egui::Context) {
         ctx.input(|i| {
             let vp = i.viewport();
-            if !self.pending_maximize {
+            if !self.pending_maximize && !self.tray_hidden.load(std::sync::atomic::Ordering::SeqCst) {
                 if let Some(max) = vp.maximized {
                     self.window_maximized = max;
+                    self.tray_was_maximized.store(max, std::sync::atomic::Ordering::SeqCst);
                 }
             }
             if !self.window_maximized {
@@ -882,139 +961,350 @@ impl AdvancedMetaApp {
         let mut chosen_bridge_mode: Option<BridgeMode> = None;
         let s = self.s();
         egui::Window::new(s.settings.window_title)
+            .id(egui::Id::NULL.with("settings_modal"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(340.0)
+            .default_width(380.0)
             .show(ctx, |ui| {
-                ui.strong(s.settings.theme_heading);
-                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    for theme_opt in [AppTheme::Dark, AppTheme::Light] {
-                        let selected = self.theme == theme_opt;
-                        let theme_lbl = match theme_opt {
-                            AppTheme::Dark => s.settings.theme_dark_label,
-                            AppTheme::Light => s.settings.theme_light_label,
+                    for tab in SettingsTab::ALL {
+                        let lbl = match tab {
+                            SettingsTab::General => s.settings.tab_general,
+                            SettingsTab::Theme => s.settings.tab_theme,
+                            SettingsTab::Chart => s.settings.tab_chart,
+                            SettingsTab::Workspace => s.settings.tab_workspace,
+                            SettingsTab::Connection => s.settings.tab_connection,
                         };
-                        if ui.radio(selected, theme_lbl).clicked() && !selected {
-                            chosen_theme = Some(theme_opt);
+                        if ui.selectable_label(self.settings_tab == tab, lbl).clicked() {
+                            self.settings_tab = tab;
                         }
                     }
                 });
-
-                ui.add_space(8.0);
                 ui.separator();
-                ui.strong(s.settings.language_heading);
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    for lang_opt in Language::ALL {
-                        let selected = self.language == lang_opt;
-                        if ui.radio(selected, lang_opt.display_name()).clicked() && !selected {
-                            chosen_language = Some(lang_opt);
-                        }
-                    }
-                });
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong(s.settings.chart_indicators_heading);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(s.settings.style_label);
-                    for (style, lbl) in [
-                        (ChartStyle::Bars, s.settings.style_bars),
-                        (ChartStyle::Candlesticks, s.settings.style_candles),
-                        (ChartStyle::Line, s.settings.style_line),
-                    ] {
-                        if ui.selectable_label(self.chart_style == style, lbl).clicked() {
-                            self.chart_style = style;
-                        }
-                    }
-                });
-                ui.checkbox(&mut self.show_grid, s.settings.show_grid);
-                ui.checkbox(&mut self.show_volume, s.settings.show_volume);
-                ui.checkbox(&mut self.show_ema20, s.settings.show_ema20);
-                ui.checkbox(&mut self.show_ema50, s.settings.show_ema50);
-                ui.checkbox(&mut self.show_trade_lines, s.settings.show_trade_lines);
-                ui.checkbox(&mut self.show_chart_ohlc, s.settings.show_chart_ohlc);
-                ui.checkbox(&mut self.show_chart_bid_ask, s.settings.show_chart_bid_ask);
-                ui.checkbox(&mut self.chart_hover_mode, s.settings.chart_hover_mode)
-                    .on_hover_text(s.settings.chart_hover_mode_hover);
-                ui.indent("chart_hover_style_indent", |ui| {
-                    ui.add_enabled_ui(self.chart_hover_mode, |ui| {
+                match self.settings_tab {
+                    SettingsTab::General => {
+                        ui.strong(s.settings.theme_heading);
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            ui.label(s.settings.style_label);
-                            for style in ChartHoverStyle::ALL {
-                                let style_lbl = match style {
-                                    ChartHoverStyle::Classic => s.settings.hover_style_classic,
-                                    ChartHoverStyle::Popup => s.settings.hover_style_popup,
+                            for theme_opt in [AppTheme::Dark, AppTheme::Light] {
+                                let selected = self.theme == theme_opt;
+                                let theme_lbl = match theme_opt {
+                                    AppTheme::Dark => s.settings.theme_dark_label,
+                                    AppTheme::Light => s.settings.theme_light_label,
                                 };
-                                if ui
-                                    .radio(self.chart_hover_style == style, style_lbl)
-                                    .clicked()
-                                {
-                                    self.chart_hover_style = style;
+                                if ui.radio(selected, theme_lbl).clicked() && !selected {
+                                    chosen_theme = Some(theme_opt);
                                 }
                             }
-                        })
-                        .response
-                        .on_hover_text(s.settings.chart_hover_style_hover);
-                    });
-                });
-                let mut auto_scroll = self.active_pane().chart_state.auto_scroll;
-                let mut chart_shift = self.active_pane().chart_state.chart_shift;
-                if ui.checkbox(&mut auto_scroll, s.settings.auto_scroll).changed() {
-                    self.active_pane_mut().chart_state.auto_scroll = auto_scroll;
-                }
-                if ui.checkbox(&mut chart_shift, s.settings.chart_shift).changed() {
-                    let pane = self.active_pane_mut();
-                    pane.chart_state.chart_shift = chart_shift;
-                    pane.chart_state.right_offset_bars = if chart_shift { -10.0 } else { 0.0 };
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong(s.settings.workspace_panels_heading);
-                ui.add_space(4.0);
-                ui.checkbox(&mut self.show_toolbar, s.settings.top_toolbar);
-                ui.checkbox(&mut self.show_drawing_toolbar, s.settings.left_drawing_toolbar);
-                ui.checkbox(&mut self.show_status_bar, s.settings.bottom_status_bar);
-                ui.checkbox(&mut self.show_toolbox, s.settings.bottom_toolbox);
-                ui.checkbox(&mut self.wide_mode, s.settings.wide_mode)
-                    .on_hover_text(s.settings.wide_mode_hover);
-                ui.indent("wide_mode_sides_indent", |ui| {
-                    ui.add_enabled_ui(self.wide_mode, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.wide_mode_hide_top, s.settings.wide_mode_hide_top);
-                            ui.checkbox(&mut self.wide_mode_hide_left, s.settings.wide_mode_hide_left);
-                            ui.checkbox(&mut self.wide_mode_hide_right, s.settings.wide_mode_hide_right);
                         });
-                    });
-                });
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong(s.settings.bridge_engine_heading);
-                ui.add_space(4.0);
-                for mode in BridgeMode::ALL {
-                    if ui
-                        .radio(self.bridge_mode == mode, mode.label())
-                        .clicked()
-                    {
-                        chosen_bridge_mode = Some(mode);
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.strong(s.settings.language_heading);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for lang_opt in Language::ALL {
+                                let selected = self.language == lang_opt;
+                                if ui.radio(selected, lang_opt.display_name()).clicked() && !selected {
+                                    chosen_language = Some(lang_opt);
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.strong(s.settings.privacy_heading);
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.hide_sensitive_info, s.settings.hide_sensitive_info)
+                            .on_hover_text(s.settings.hide_sensitive_info_hover);
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        let tr = self.language == Language::Turkish;
+                        ui.strong(if tr { "Pencere Yerleşimi" } else { "Window Overlay" });
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.always_on_top,
+                            if tr { "Her Zaman Üstte" } else { "Always on Top" },
+                        );
+                        if ui
+                            .checkbox(
+                                &mut self.click_through,
+                                if tr {
+                                    "Tıklama Geçişi (Ctrl+Alt+T)"
+                                } else {
+                                    "Click-Through (Ctrl+Alt+T)"
+                                },
+                            )
+                            .changed()
+                            && self.click_through
+                        {
+                            self.always_on_top = true;
+                        }
+                        let mut op_pct = (self.window_opacity * 100.0).round() as i32;
+                        ui.horizontal(|ui| {
+                            ui.label(if tr { "Pencere Saydamlığı:" } else { "Window Opacity:" });
+                            if ui
+                                .add(egui::Slider::new(&mut op_pct, 20..=100).suffix("%"))
+                                .changed()
+                            {
+                                self.window_opacity = op_pct as f32 / 100.0;
+                            }
+                        });
+                    }
+                    SettingsTab::Theme => {
+                        let tr = self.language == Language::Turkish;
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                &mut self.custom_theme.enabled,
+                                if tr { "Özel Temayı Etkinleştir" } else { "Enable Custom Theme" },
+                            );
+                            if ui
+                                .small_button(if tr { "Koyu Varsayılan" } else { "Dark Preset" })
+                                .clicked()
+                            {
+                                let was_enabled = self.custom_theme.enabled;
+                                self.custom_theme = CustomThemeConfig::from_theme(AppTheme::Dark);
+                                self.custom_theme.enabled = was_enabled;
+                            }
+                            if ui
+                                .small_button(if tr { "Açık Varsayılan" } else { "Light Preset" })
+                                .clicked()
+                            {
+                                let was_enabled = self.custom_theme.enabled;
+                                self.custom_theme = CustomThemeConfig::from_theme(AppTheme::Light);
+                                self.custom_theme.enabled = was_enabled;
+                            }
+                        });
+                        ui.separator();
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("custom_theme_scroll")
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                ui.add_enabled_ui(self.custom_theme.enabled, |ui| {
+                                    ui.strong(if tr { "Mumlar" } else { "Candles" });
+                                    edit_rgba_pair(
+                                        ui,
+                                        if tr { "Yükseliş / Düşüş Gövde" } else { "Bullish / Bearish Body" },
+                                        &mut self.custom_theme.up_body,
+                                        &mut self.custom_theme.down_body,
+                                    );
+                                    edit_rgba_pair(
+                                        ui,
+                                        if tr { "Yükseliş / Düşüş Fitil" } else { "Bullish / Bearish Wick" },
+                                        &mut self.custom_theme.up_wick,
+                                        &mut self.custom_theme.down_wick,
+                                    );
+                                    edit_rgba_pair(
+                                        ui,
+                                        if tr { "Yükseliş / Düşüş Kenarlık" } else { "Bullish / Bearish Border" },
+                                        &mut self.custom_theme.up_border,
+                                        &mut self.custom_theme.down_border,
+                                    );
+
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.strong(if tr { "Grafik & Göstergeler" } else { "Chart & Indicators" });
+                                    edit_rgba_single(ui, if tr { "Grafik Arka Planı" } else { "Chart Background" }, &mut self.custom_theme.chart_bg);
+                                    edit_rgba_single(ui, if tr { "Izgara" } else { "Grid Lines" }, &mut self.custom_theme.chart_grid);
+                                    edit_rgba_single(ui, if tr { "Eksen Yazısı" } else { "Axis Text" }, &mut self.custom_theme.axis_text);
+                                    edit_rgba_single(ui, if tr { "Artı İmleç" } else { "Crosshair" }, &mut self.custom_theme.crosshair_stroke);
+                                    edit_rgba_single(ui, if tr { "Alış (Bid) Çizgisi" } else { "Bid Line" }, &mut self.custom_theme.bid_line);
+                                    edit_rgba_single(ui, if tr { "Çizgi Grafik" } else { "Line Series" }, &mut self.custom_theme.line_series);
+                                    edit_rgba_pair(ui, "EMA 20 / EMA 50", &mut self.custom_theme.ema20, &mut self.custom_theme.ema50);
+
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.strong(if tr { "Grafik Sekmeleri" } else { "Chart Tabs" });
+                                    edit_rgba_pair(
+                                        ui,
+                                        if tr { "Etkin / Pasif Arka Plan" } else { "Active / Inactive BG" },
+                                        &mut self.custom_theme.tab_active_bg,
+                                        &mut self.custom_theme.tab_inactive_bg,
+                                    );
+                                    edit_rgba_pair(
+                                        ui,
+                                        if tr { "Etkin Yazı / Vurgu" } else { "Active Text / Accent" },
+                                        &mut self.custom_theme.tab_active_fg,
+                                        &mut self.custom_theme.tab_accent,
+                                    );
+
+                                    ui.add_space(6.0);
+                                    ui.separator();
+                                    ui.strong(if tr { "Alarmlar & İşlem Çizgileri" } else { "Alarms & Trade Lines" });
+                                    edit_color_and_style(
+                                        ui,
+                                        "alarm_style",
+                                        if tr { "Alarm" } else { "Alarm" },
+                                        &mut self.custom_theme.alarm_color,
+                                        &mut self.custom_theme.alarm_line_style,
+                                        tr,
+                                    );
+                                    edit_rgba_pair(
+                                        ui,
+                                        if tr { "Giriş Alış / Satış" } else { "Entry Buy / Sell" },
+                                        &mut self.custom_theme.entry_buy_color,
+                                        &mut self.custom_theme.entry_sell_color,
+                                    );
+                                    edit_line_style_only(
+                                        ui,
+                                        "entry_style",
+                                        if tr { "Giriş Çizgi Tipi" } else { "Entry Line Type" },
+                                        &mut self.custom_theme.entry_line_style,
+                                        tr,
+                                    );
+                                    edit_color_and_style(
+                                        ui,
+                                        "sl_style",
+                                        "SL",
+                                        &mut self.custom_theme.sl_color,
+                                        &mut self.custom_theme.sl_line_style,
+                                        tr,
+                                    );
+                                    edit_color_and_style(
+                                        ui,
+                                        "tp_style",
+                                        "TP",
+                                        &mut self.custom_theme.tp_color,
+                                        &mut self.custom_theme.tp_line_style,
+                                        tr,
+                                    );
+                                    edit_color_and_style(
+                                        ui,
+                                        "pending_style",
+                                        if tr { "Bekleyen Emir" } else { "Pending Order" },
+                                        &mut self.custom_theme.pending_order_color,
+                                        &mut self.custom_theme.pending_line_style,
+                                        tr,
+                                    );
+                                });
+                            });
+                    }
+                    SettingsTab::Chart => {
+                        ui.strong(s.settings.chart_indicators_heading);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(s.settings.style_label);
+                            for (style, lbl) in [
+                                (ChartStyle::Bars, s.settings.style_bars),
+                                (ChartStyle::Candlesticks, s.settings.style_candles),
+                                (ChartStyle::Line, s.settings.style_line),
+                                (ChartStyle::Renko, s.settings.style_renko),
+                            ] {
+                                if ui.selectable_label(self.chart_style == style, lbl).clicked() {
+                                    self.chart_style = style;
+                                }
+                            }
+                        });
+                        if self.chart_style == ChartStyle::Renko {
+                            ui.indent("renko_brick_indent", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(s.settings.renko_brick_size_label);
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.renko_brick_size)
+                                            .range(0.0..=100_000.0)
+                                            .speed(0.0005)
+                                            .max_decimals(5),
+                                    );
+                                    ui.small(s.settings.renko_auto_hint);
+                                })
+                                .response
+                                .on_hover_text(s.settings.renko_brick_size_hover);
+                            });
+                        }
+                        ui.checkbox(&mut self.show_grid, s.settings.show_grid);
+                        ui.checkbox(&mut self.show_volume, s.settings.show_volume);
+                        ui.checkbox(&mut self.show_ema20, s.settings.show_ema20);
+                        ui.checkbox(&mut self.show_ema50, s.settings.show_ema50);
+                        ui.checkbox(&mut self.show_trade_lines, s.settings.show_trade_lines);
+                        ui.checkbox(&mut self.show_chart_ohlc, s.settings.show_chart_ohlc);
+                        ui.checkbox(&mut self.show_chart_bid_ask, s.settings.show_chart_bid_ask);
+                        ui.checkbox(&mut self.chart_hover_mode, s.settings.chart_hover_mode)
+                            .on_hover_text(s.settings.chart_hover_mode_hover);
+                        ui.indent("chart_hover_style_indent", |ui| {
+                            ui.add_enabled_ui(self.chart_hover_mode, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(s.settings.style_label);
+                                    for style in ChartHoverStyle::ALL {
+                                        let style_lbl = match style {
+                                            ChartHoverStyle::Classic => s.settings.hover_style_classic,
+                                            ChartHoverStyle::Popup => s.settings.hover_style_popup,
+                                        };
+                                        if ui
+                                            .radio(self.chart_hover_style == style, style_lbl)
+                                            .clicked()
+                                        {
+                                            self.chart_hover_style = style;
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text(s.settings.chart_hover_style_hover);
+                                ui.horizontal(|ui| {
+                                    ui.label(s.settings.chart_hover_deadzone_label);
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.chart_hover_deadzone_px)
+                                            .range(0.0..=50.0)
+                                            .speed(0.5)
+                                            .fixed_decimals(0)
+                                            .suffix(" px"),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(s.settings.chart_hover_deadzone_hover);
+                            });
+                        });
+                        let mut auto_scroll = self.active_pane().chart_state.auto_scroll;
+                        let mut chart_shift = self.active_pane().chart_state.chart_shift;
+                        if ui.checkbox(&mut auto_scroll, s.settings.auto_scroll).changed() {
+                            self.active_pane_mut().chart_state.auto_scroll = auto_scroll;
+                        }
+                        if ui.checkbox(&mut chart_shift, s.settings.chart_shift).changed() {
+                            let pane = self.active_pane_mut();
+                            pane.chart_state.chart_shift = chart_shift;
+                            pane.chart_state.right_offset_bars = if chart_shift { -10.0 } else { 0.0 };
+                        }
+                    }
+                    SettingsTab::Workspace => {
+                        ui.strong(s.settings.workspace_panels_heading);
+                        ui.add_space(4.0);
+                        ui.checkbox(&mut self.show_toolbar, s.settings.top_toolbar);
+                        ui.checkbox(&mut self.show_drawing_toolbar, s.settings.left_drawing_toolbar);
+                        ui.checkbox(&mut self.show_status_bar, s.settings.bottom_status_bar);
+                        ui.checkbox(&mut self.show_toolbox, s.settings.bottom_toolbox);
+                        ui.checkbox(&mut self.wide_mode, s.settings.wide_mode)
+                            .on_hover_text(s.settings.wide_mode_hover);
+                        ui.indent("wide_mode_sides_indent", |ui| {
+                            ui.add_enabled_ui(self.wide_mode, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut self.wide_mode_hide_top, s.settings.wide_mode_hide_top);
+                                    ui.checkbox(&mut self.wide_mode_hide_left, s.settings.wide_mode_hide_left);
+                                    ui.checkbox(&mut self.wide_mode_hide_right, s.settings.wide_mode_hide_right);
+                                });
+                            });
+                        });
+                    }
+                    SettingsTab::Connection => {
+                        ui.strong(s.settings.bridge_engine_heading);
+                        ui.add_space(4.0);
+                        for mode in BridgeMode::ALL {
+                            if ui
+                                .radio(self.bridge_mode == mode, mode.label())
+                                .clicked()
+                            {
+                                chosen_bridge_mode = Some(mode);
+                            }
+                        }
+                        ui.small(crate::i18n::settings_active_bridge_line(
+                            self.language,
+                            self.active_primary_bridge.label(),
+                        ));
                     }
                 }
-                ui.small(crate::i18n::settings_active_bridge_line(
-                    self.language,
-                    self.active_primary_bridge.label(),
-                ));
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong(s.settings.privacy_heading);
-                ui.add_space(4.0);
-                ui.checkbox(&mut self.hide_sensitive_info, s.settings.hide_sensitive_info)
-                    .on_hover_text(s.settings.hide_sensitive_info_hover);
             });
 
         if let Some(theme) = chosen_theme {
@@ -1036,9 +1326,9 @@ impl AdvancedMetaApp {
 fn draw_right_rail_button(
     ui: &mut egui::Ui,
     active: bool,
-    has_badge: bool,
     pal: &ThemePalette,
-    paint_icon: fn(&egui::Painter, egui::Rect, Color32),
+    icon: egui::ImageSource<'_>,
+    tint_override: Option<Color32>,
 ) -> egui::Response {
     let size = egui::Vec2::splat(28.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -1050,13 +1340,13 @@ fn draw_right_rail_button(
     } else {
         Color32::TRANSPARENT
     };
-    let fg = if active {
+    let fg = tint_override.unwrap_or(if active {
         pal.rail_btn_active_fg
     } else if hovered {
         pal.rail_btn_hover_fg
     } else {
         pal.rail_btn_idle_fg
-    };
+    });
     ui.painter().rect_filled(rect, egui::CornerRadius::same(5), bg);
     if active {
         ui.painter().rect_stroke(
@@ -1066,98 +1356,81 @@ fn draw_right_rail_button(
             egui::StrokeKind::Inside,
         );
     }
-    paint_icon(ui.painter(), rect.shrink(6.0), fg);
-    if has_badge {
-        let dot_pos = egui::Pos2::new(rect.max.x - 4.5, rect.min.y + 4.5);
-        ui.painter()
-            .circle_filled(dot_pos, 2.8, pal.warn_fg);
-    }
+    egui::Image::new(icon).tint(fg).paint_at(ui, rect.shrink(6.0));
     resp
 }
 
-fn paint_watchlist_icon(painter: &egui::Painter, r: egui::Rect, col: Color32) {
-    let stroke = Stroke::new(1.5, col);
-    for row in 0..3 {
-        let t = row as f32 / 2.0;
-        let y = r.min.y + 2.0 + t * (r.height() - 4.0);
-        painter.circle_filled(egui::Pos2::new(r.min.x + 1.5, y), 1.2, col);
-        painter.line_segment(
-            [
-                egui::Pos2::new(r.min.x + 4.8, y),
-                egui::Pos2::new(r.max.x - 0.5, y),
-            ],
-            stroke,
-        );
+fn line_style_label(style: LineStyle, tr: bool) -> &'static str {
+    match (style, tr) {
+        (LineStyle::Solid, false) => "Solid",
+        (LineStyle::Solid, true) => "Düz",
+        (LineStyle::Dashed, false) => "Dashed",
+        (LineStyle::Dashed, true) => "Kesikli",
+        (LineStyle::Dotted, false) => "Dotted",
+        (LineStyle::Dotted, true) => "Noktalı",
     }
 }
 
-fn paint_alarm_icon(painter: &egui::Painter, r: egui::Rect, col: Color32) {
-    let stroke = Stroke::new(1.4, col);
-    let cx = r.center().x;
-    let top_y = r.min.y + 1.5;
-    let base_y = r.max.y - 3.5;
-    let mid_y = (top_y + base_y) * 0.55;
-    let half_top = r.width() * 0.28;
-    let half_bot = r.width() * 0.44;
-
-    // Clapper knob on top & bottom skirt
-    painter.circle_filled(egui::Pos2::new(cx, top_y), 1.1, col);
-    let pts = [
-        egui::Pos2::new(cx - half_bot, base_y),
-        egui::Pos2::new(cx - half_top, mid_y),
-        egui::Pos2::new(cx - half_top * 0.65, top_y + 2.0),
-        egui::Pos2::new(cx + half_top * 0.65, top_y + 2.0),
-        egui::Pos2::new(cx + half_top, mid_y),
-        egui::Pos2::new(cx + half_bot, base_y),
-    ];
-    painter.line_segment([pts[0], pts[1]], stroke);
-    painter.line_segment([pts[1], pts[2]], stroke);
-    painter.line_segment([pts[2], pts[3]], stroke);
-    painter.line_segment([pts[3], pts[4]], stroke);
-    painter.line_segment([pts[4], pts[5]], stroke);
-    painter.line_segment([pts[5], pts[0]], stroke);
-    painter.circle_filled(egui::Pos2::new(cx, r.max.y - 1.2), 1.3, col);
-}
-
-fn paint_accounts_icon(painter: &egui::Painter, r: egui::Rect, col: Color32) {
-    let stroke = Stroke::new(1.3, col);
-    let c = r.center();
-    let top = egui::Pos2::new(c.x, r.min.y + 2.5);
-    let bot_l = egui::Pos2::new(r.min.x + 2.5, r.max.y - 2.5);
-    let bot_r = egui::Pos2::new(r.max.x - 2.5, r.max.y - 2.5);
-    painter.line_segment([top, bot_l], stroke);
-    painter.line_segment([top, bot_r], stroke);
-    painter.line_segment([bot_l, bot_r], stroke);
-    painter.circle_filled(top, 2.2, col);
-    painter.circle_filled(bot_l, 2.2, col);
-    painter.circle_filled(bot_r, 2.2, col);
-}
-
-fn paint_guardian_icon(painter: &egui::Painter, r: egui::Rect, col: Color32) {
-    let stroke = Stroke::new(1.4, col);
-    let cx = r.center().x;
-    let top_y = r.min.y + 1.0;
-    let mid_y = r.min.y + r.height() * 0.55;
-    let bot_y = r.max.y - 1.0;
-    let half_w = r.width() * 0.46;
-    // Simple shield outline: shoulders at top, tapering to a point at the bottom.
-    let pts = [
-        egui::Pos2::new(cx - half_w, top_y + 1.0),
-        egui::Pos2::new(cx, top_y),
-        egui::Pos2::new(cx + half_w, top_y + 1.0),
-        egui::Pos2::new(cx + half_w, mid_y),
-        egui::Pos2::new(cx, bot_y),
-        egui::Pos2::new(cx - half_w, mid_y),
-    ];
-    for i in 0..pts.len() {
-        painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
+fn edit_rgba_btn(ui: &mut egui::Ui, rgba: &mut [u8; 4]) {
+    let mut c = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+    if ui.color_edit_button_srgba(&mut c).changed() {
+        *rgba = c.to_srgba_unmultiplied();
     }
-    // Checkmark in the middle.
-    let check = [
-        egui::Pos2::new(cx - half_w * 0.45, mid_y - 0.5),
-        egui::Pos2::new(cx - half_w * 0.05, mid_y + 2.0),
-        egui::Pos2::new(cx + half_w * 0.5, mid_y - 2.0),
-    ];
-    painter.line_segment([check[0], check[1]], stroke);
-    painter.line_segment([check[1], check[2]], stroke);
+}
+
+fn edit_rgba_single(ui: &mut egui::Ui, label: &str, rgba: &mut [u8; 4]) {
+    ui.horizontal(|ui| {
+        edit_rgba_btn(ui, rgba);
+        ui.label(label);
+    });
+}
+
+fn edit_rgba_pair(ui: &mut egui::Ui, label: &str, a: &mut [u8; 4], b: &mut [u8; 4]) {
+    ui.horizontal(|ui| {
+        edit_rgba_btn(ui, a);
+        edit_rgba_btn(ui, b);
+        ui.label(label);
+    });
+}
+
+fn edit_line_style_only(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    style: &mut LineStyle,
+    tr: bool,
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(86.0)
+            .selected_text(line_style_label(*style, tr))
+            .show_ui(ui, |ui| {
+                for opt in LineStyle::ALL {
+                    ui.selectable_value(style, opt, line_style_label(opt, tr));
+                }
+            });
+    });
+}
+
+fn edit_color_and_style(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    rgba: &mut [u8; 4],
+    style: &mut LineStyle,
+    tr: bool,
+) {
+    ui.horizontal(|ui| {
+        edit_rgba_btn(ui, rgba);
+        ui.label(label);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(86.0)
+            .selected_text(line_style_label(*style, tr))
+            .show_ui(ui, |ui| {
+                for opt in LineStyle::ALL {
+                    ui.selectable_value(style, opt, line_style_label(opt, tr));
+                }
+            });
+    });
 }

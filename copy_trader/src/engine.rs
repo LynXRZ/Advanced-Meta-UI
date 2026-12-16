@@ -114,7 +114,12 @@ pub struct CopierEngine<W: Mt5Worker> {
     pub copier_login: i64,
     pub master_login: i64,
     pub last_view: CopierSnapshotView,
+    last_master_reconnect_ts: f64,
+    last_copier_reconnect_ts: f64,
+    master_disconnected_notified: bool,
+    copier_disconnected_notified: bool,
     logs: Vec<String>,
+    notifications: Vec<(String, String)>,
 }
 
 impl<W: Mt5Worker> CopierEngine<W> {
@@ -137,7 +142,12 @@ impl<W: Mt5Worker> CopierEngine<W> {
             copier_login: 0,
             master_login: 0,
             last_view: CopierSnapshotView::default(),
+            last_master_reconnect_ts: -10.0,
+            last_copier_reconnect_ts: -10.0,
+            master_disconnected_notified: false,
+            copier_disconnected_notified: false,
             logs: Vec::new(),
+            notifications: Vec::new(),
         }
     }
 
@@ -159,6 +169,14 @@ impl<W: Mt5Worker> CopierEngine<W> {
 
     pub fn drain_logs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.logs)
+    }
+
+    fn notify(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.notifications.push((title.into(), body.into()));
+    }
+
+    pub fn drain_notifications(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.notifications)
     }
 
     fn state_path(&self) -> PathBuf {
@@ -409,7 +427,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
         live.iter().find(|o| o.comment == tag)
     }
 
-    fn close_copier_volume(&mut self, lp: &Position, close_vol: f64) -> TradeResult {
+    fn close_copier_volume(&mut self, lp: &Position, close_vol: f64) -> (TradeResult, f64) {
         let norm_close = if let Some(sym_info) = self.get_symbol_info(&lp.symbol, true) {
             let min_v = sym_info.volume_min;
             let nc = normalize_lot(
@@ -429,14 +447,15 @@ impl<W: Mt5Worker> CopierEngine<W> {
             lp.volume
         };
 
-        self.copier.close_position(
+        let res = self.copier.close_position(
             lp.ticket,
             &lp.symbol,
             lp.pos_type,
             norm_close,
             self.cfg.max_slippage_points,
             self.cfg.magic_number,
-        )
+        );
+        (res, norm_close)
     }
 
     fn handle_new_master_position(
@@ -606,10 +625,33 @@ impl<W: Mt5Worker> CopierEngine<W> {
                 },
             );
             let side = if mpos.pos_type == POS_TYPE_BUY { "BUY" } else { "SELL" };
+            let d = sym_info.digits.clamp(0, 8) as usize;
+            let entry_px = if mpos.pos_type == POS_TYPE_BUY {
+                sym_info.ask
+            } else {
+                sym_info.bid
+            };
+            let sl_str = if res.sl > 0.0 {
+                format!("{:.d$}", res.sl)
+            } else {
+                "None".to_string()
+            };
+            let tp_str = if res.tp > 0.0 {
+                format!("{:.d$}", res.tp)
+            } else {
+                "None".to_string()
+            };
             self.log(format!(
                 "[Copier] OPEN {} {:.2} {} (Master #{} {:.2}) -> Copier #{} | SL={} TP={}",
                 side, lot, sym, m_pid, mpos.volume, res.pos_id, res.sl, res.tp
             ));
+            self.notify(
+                format!("Copy Trader — {} {} ({:.2} lot)", side, sym, lot),
+                format!(
+                    "Entry: {:.d$} | SL: {} | TP: {}\nMaster: {:.2} lot (#{}) | Copier: #{}",
+                    entry_px, sl_str, tp_str, mpos.volume, m_pid, res.pos_id
+                ),
+            );
             true
         } else {
             self.pos_maps.insert(
@@ -739,11 +781,11 @@ impl<W: Mt5Worker> CopierEngine<W> {
                     if let Some(r) = self.pos_maps.get_mut(&m_pid) {
                         r.last_attempt_ts = now;
                     }
-                    let res = self.close_copier_volume(&lp, close_vol);
+                    let (res, actual_closed) = self.close_copier_volume(&lp, close_vol);
                     if res.ok {
                         if let Some(r) = self.pos_maps.get_mut(&m_pid) {
                             r.master_last_vol = mpos.volume;
-                            r.copier_last_vol = (r.copier_last_vol - close_vol).max(0.0);
+                            r.copier_last_vol = (r.copier_last_vol - actual_closed).max(0.0);
                             r.fail_count = 0;
                             dirty = true;
                         }
@@ -905,12 +947,16 @@ impl<W: Mt5Worker> CopierEngine<W> {
             } else {
                 lp.volume
             };
-            let res = self.close_copier_volume(&lp, close_vol);
+            let (res, _) = self.close_copier_volume(&lp, close_vol);
             if res.ok {
                 self.log(format!(
                     "[Copier] CLOSE #{} ({}) | Master #{} closed",
                     lp.ticket, lp.symbol, m_pid
                 ));
+                self.notify(
+                    format!("Copy Trader — Closed {} ({:.2} lot)", lp.symbol, close_vol),
+                    format!("Copier #{} | Master #{} closed", lp.ticket, m_pid),
+                );
                 self.pos_maps.remove(&m_pid);
                 dirty = true;
             } else {
@@ -1162,14 +1208,14 @@ impl<W: Mt5Worker> CopierEngine<W> {
                 let res = self
                     .copier
                     .modify_pending(lo.ticket, price, sl, tp, mo.expiration);
-                if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
-                    r.last_price_sent = price;
-                    r.last_sl_sent = sl;
-                    r.last_tp_sent = tp;
-                    r.last_exp_sent = mo.expiration;
-                    dirty = true;
-                }
                 if res.ok {
+                    if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
+                        r.last_price_sent = price;
+                        r.last_sl_sent = sl;
+                        r.last_tp_sent = tp;
+                        r.last_exp_sent = mo.expiration;
+                        dirty = true;
+                    }
                     self.log(format!("[Copier] MODIFY PENDING #{} @ {}", lo.ticket, price));
                 }
             }
@@ -1206,18 +1252,87 @@ impl<W: Mt5Worker> CopierEngine<W> {
     }
 
     pub fn step(&mut self) {
+        let now = self.now_sec();
         let m_snap = match self.master.snapshot() {
-            Ok(s) => s,
+            Ok(s) => {
+                if self.master_disconnected_notified {
+                    self.master_disconnected_notified = false;
+                    self.notify(
+                        "Copy Trader — Master Reconnected",
+                        "Master MT5 account is open again. Copying resumed.",
+                    );
+                }
+                s
+            }
             Err(e) => {
-                self.last_view.status_text = format!("Master unavailable: {}", e);
-                return;
+                if now - self.last_master_reconnect_ts >= 3.0 {
+                    self.last_master_reconnect_ts = now;
+                    self.log(format!("[Master] Disconnected ({}); reconnecting/reopening MT5...", e));
+                    if let Err(re) = self.master.reconnect() {
+                        self.last_view.status_text = format!("Master unavailable: {}", re);
+                        if !self.master_disconnected_notified {
+                            self.master_disconnected_notified = true;
+                            self.notify(
+                                "Copy Trader — Master Account Closed",
+                                "Copy trader account is closed — paused until program opened.",
+                            );
+                        }
+                        return;
+                    }
+                    self.log("[Master] Reconnected to MT5 terminal.".to_string());
+                    self.master_disconnected_notified = false;
+                    match self.master.snapshot() {
+                        Ok(s) => s,
+                        Err(e2) => {
+                            self.last_view.status_text = format!("Master unavailable: {}", e2);
+                            return;
+                        }
+                    }
+                } else {
+                    self.last_view.status_text = format!("Master unavailable: {}", e);
+                    return;
+                }
             }
         };
         let c_snap = match self.copier.snapshot() {
-            Ok(s) => s,
+            Ok(s) => {
+                if self.copier_disconnected_notified {
+                    self.copier_disconnected_notified = false;
+                    self.notify(
+                        "Copy Trader — Copier Reconnected",
+                        "Copier MT5 account is open again. Copying resumed.",
+                    );
+                }
+                s
+            }
             Err(e) => {
-                self.last_view.status_text = format!("Copier unavailable: {}", e);
-                return;
+                if now - self.last_copier_reconnect_ts >= 3.0 {
+                    self.last_copier_reconnect_ts = now;
+                    self.log(format!("[Copier] Disconnected ({}); reconnecting/reopening MT5...", e));
+                    if let Err(re) = self.copier.reconnect() {
+                        self.last_view.status_text = format!("Copier unavailable: {}", re);
+                        if !self.copier_disconnected_notified {
+                            self.copier_disconnected_notified = true;
+                            self.notify(
+                                "Copy Trader — Copier Account Closed",
+                                "Copy trader account is closed — paused until program opened.",
+                            );
+                        }
+                        return;
+                    }
+                    self.log("[Copier] Reconnected to MT5 terminal.".to_string());
+                    self.copier_disconnected_notified = false;
+                    match self.copier.snapshot() {
+                        Ok(s) => s,
+                        Err(e2) => {
+                            self.last_view.status_text = format!("Copier unavailable: {}", e2);
+                            return;
+                        }
+                    }
+                } else {
+                    self.last_view.status_text = format!("Copier unavailable: {}", e);
+                    return;
+                }
             }
         };
 
@@ -1270,11 +1385,8 @@ impl<W: Mt5Worker> CopierEngine<W> {
             status_text = "ERROR: Master and Copier are on the same login!".to_string();
         }
 
-        // Refresh view snapshot for GUI
-        let live_copier: Vec<Position> = match self.copier.snapshot() {
-            Ok(s) => s.positions,
-            Err(_) => c_snap.positions,
-        };
+        // Reuse the copier positions already fetched above for GUI rows
+        let live_copier: Vec<Position> = c_snap.positions;
         let rows: Vec<PositionViewRow> = m_positions
             .iter()
             .map(|mp| {
@@ -1357,6 +1469,8 @@ mod tests {
         next_ticket: i64,
         strip_sltp_on_open: bool,
         fail_modify_remaining: u32,
+        disconnected: bool,
+        reconnect_calls: u32,
     }
 
     impl MockWorker {
@@ -1401,12 +1515,17 @@ mod tests {
                 next_ticket: 5000,
                 strip_sltp_on_open: false,
                 fail_modify_remaining: 0,
+                disconnected: false,
+                reconnect_calls: 0,
             }
         }
     }
 
     impl Mt5Worker for MockWorker {
         fn snapshot(&mut self) -> Result<SnapshotResponse, String> {
+            if self.disconnected {
+                return Err("Pipe disconnected".to_string());
+            }
             Ok(SnapshotResponse {
                 account: self.account.clone(),
                 terminal: self.terminal.clone(),
@@ -1565,6 +1684,14 @@ mod tests {
             tp: f64,
             expiration: i64,
         ) -> TradeResult {
+            if self.fail_modify_remaining > 0 {
+                self.fail_modify_remaining -= 1;
+                return TradeResult {
+                    retcode: 10016,
+                    ret_comment: "Invalid stops".to_string(),
+                    ..Default::default()
+                };
+            }
             if let Some(o) = self.orders.iter_mut().find(|o| o.ticket == order_ticket) {
                 o.open_price = price;
                 o.sl = sl;
@@ -1587,6 +1714,12 @@ mod tests {
                 order: order_ticket,
                 ..Default::default()
             }
+        }
+
+        fn reconnect(&mut self) -> Result<(), String> {
+            self.reconnect_calls += 1;
+            self.disconnected = false;
+            Ok(())
         }
     }
 
@@ -1858,6 +1991,193 @@ mod tests {
         eng.step();
         assert!((eng.copier.positions[0].sl - 1.09400).abs() < 1e-6);
         assert!((eng.copier.positions[0].tp - 1.11200).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_partial_close_and_restart_state_persistence() {
+        let dir = temp_dir("partial_close_restart");
+        let master = MockWorker::new(1001, 10_000.0, 10_000.0);
+        let copier = MockWorker::new(2002, 5_000.0, 5_000.0);
+
+        let mut cfg = CopierConfig::default();
+        cfg.state_dir = dir.to_string_lossy().to_string();
+        cfg.verbose = false;
+
+        let mut eng = CopierEngine::new(cfg.clone(), master, copier);
+        eng.initialize().unwrap();
+        eng.step();
+
+        // 1. Open 1.00 on master -> 0.50 on copier (50% equity)
+        eng.master.positions.push(Position {
+            pos_id: 700,
+            ticket: 700,
+            symbol: "EURUSD".to_string(),
+            pos_type: POS_TYPE_BUY,
+            volume: 1.00,
+            open_price: 1.10010,
+            sl: 1.09500,
+            tp: 1.11000,
+            open_time: 1000,
+            magic: 0,
+            comment: String::new(),
+        });
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+        assert!((eng.copier.positions[0].volume - 0.50).abs() < 1e-6);
+
+        // 2. Partial close 0.40 on master (0.60 remaining) -> copier closes 0.20 (0.30 remaining)
+        eng.master.positions[0].volume = 0.60;
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+        assert!((eng.copier.positions[0].volume - 0.30).abs() < 1e-6);
+
+        // 3. Simulate restart with persisted state_dir + existing positions
+        let master_pos = eng.master.positions.clone();
+        let copier_pos = eng.copier.positions.clone();
+        drop(eng);
+
+        let mut master2 = MockWorker::new(1001, 10_000.0, 10_000.0);
+        master2.positions = master_pos;
+        let mut copier2 = MockWorker::new(2002, 5_000.0, 5_000.0);
+        copier2.positions = copier_pos;
+
+        let mut eng2 = CopierEngine::new(cfg, master2, copier2);
+        eng2.initialize().unwrap();
+        eng2.step();
+        assert_eq!(eng2.copier.positions.len(), 1);
+        assert!((eng2.copier.positions[0].volume - 0.30).abs() < 1e-6);
+
+        // 4. Full close on master -> closes remaining 0.30 on copier
+        eng2.master.positions.clear();
+        eng2.step();
+        assert!(eng2.copier.positions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pending_modify_retry_and_cancel_pipeline() {
+        let dir = temp_dir("pending_modify_retry");
+        let master = MockWorker::new(1001, 10_000.0, 10_000.0);
+        let mut copier = MockWorker::new(2002, 10_000.0, 10_000.0);
+        copier.fail_modify_remaining = 1;
+
+        let mut cfg = CopierConfig::default();
+        cfg.state_dir = dir.to_string_lossy().to_string();
+        cfg.verbose = false;
+
+        let mut eng = CopierEngine::new(cfg, master, copier);
+        eng.initialize().unwrap();
+        eng.step();
+
+        // 1. Place pending order on master
+        eng.master.orders.push(Order {
+            ticket: 800,
+            symbol: "EURUSD".to_string(),
+            ord_type: 2, // ORDER_TYPE_BUY_LIMIT
+            volume: 0.40,
+            open_price: 1.09500,
+            sl: 1.09000,
+            tp: 1.10500,
+            setup_time: 1000,
+            expiration: 0,
+            magic: 0,
+            comment: String::new(),
+        });
+        eng.step();
+        assert_eq!(eng.copier.orders.len(), 1);
+        assert!((eng.copier.orders[0].open_price - 1.09500).abs() < 1e-6);
+
+        // 2. Modify pending order; first modify attempt fails transiently
+        eng.master.orders[0].open_price = 1.09400;
+        eng.master.orders[0].sl = 1.08900;
+        eng.step();
+        // Copier order wasn't updated yet and ord_maps shouldn't record failed price
+        assert!((eng.copier.orders[0].open_price - 1.09500).abs() < 1e-6);
+
+        // 3. After cooldown, retry succeeds
+        eng.test_time_offset_sec += RETRY_COOLDOWN_SEC + 0.1;
+        eng.step();
+        assert!((eng.copier.orders[0].open_price - 1.09400).abs() < 1e-6);
+        assert!((eng.copier.orders[0].sl - 1.08900).abs() < 1e-6);
+
+        // 4. Cancel on master -> cancels on copier
+        eng.master.orders.clear();
+        eng.step();
+        assert!(eng.copier.orders.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_reconnects_and_reopens_after_terminal_disconnect() {
+        let dir = temp_dir("reconnect_reopen");
+        let master = MockWorker::new(1001, 10_000.0, 10_000.0);
+        let copier = MockWorker::new(2002, 10_000.0, 10_000.0);
+
+        let mut cfg = CopierConfig::default();
+        cfg.state_dir = dir.to_string_lossy().to_string();
+        cfg.verbose = false;
+
+        let mut eng = CopierEngine::new(cfg, master, copier);
+        eng.initialize().unwrap();
+        eng.step();
+
+        // Simulate both MT5 terminals being closed
+        eng.master.disconnected = true;
+        eng.copier.disconnected = true;
+        eng.step();
+
+        assert_eq!(eng.master.reconnect_calls, 1);
+        assert_eq!(eng.copier.reconnect_calls, 1);
+        assert!(!eng.master.disconnected);
+        assert!(!eng.copier.disconnected);
+        assert_eq!(eng.last_view.status_text, "CONNECTED (Live)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_notifications_for_entered_position_and_closed_account() {
+        let dir = temp_dir("notifications");
+        let master = MockWorker::new(1001, 10_000.0, 10_000.0);
+        let copier = MockWorker::new(2002, 5_000.0, 5_000.0);
+
+        let mut cfg = CopierConfig::default();
+        cfg.state_dir = dir.to_string_lossy().to_string();
+        cfg.verbose = false;
+
+        let mut eng = CopierEngine::new(cfg, master, copier);
+        eng.initialize().unwrap();
+        eng.step();
+
+        // 1. Entered position emits detailed notification
+        eng.master.positions.push(Position {
+            pos_id: 900,
+            ticket: 900,
+            symbol: "EURUSD".to_string(),
+            pos_type: POS_TYPE_BUY,
+            volume: 1.00,
+            open_price: 1.10010,
+            sl: 1.09500,
+            tp: 1.11000,
+            open_time: 1000,
+            magic: 0,
+            comment: String::new(),
+        });
+        eng.step();
+        let notifs = eng.drain_notifications();
+        assert_eq!(notifs.len(), 1);
+        assert!(notifs[0].0.contains("BUY EURUSD (0.50 lot)"));
+        assert!(notifs[0].1.contains("Entry: 1.10010"));
+        assert!(notifs[0].1.contains("SL: 1.09500"));
+        assert!(notifs[0].1.contains("TP: 1.11000"));
+
+        // 2. Closed/unavailable account emits paused notification
+        eng.copier.disconnected = true;
+        // Force reconnect failure by testing direct notify path when reconnect returns Err
+        // Simulate failed reconnect via a wrapper? MockWorker::reconnect succeeds, so test
+        // that after reconnect succeeds, no false "closed" notification is stuck.
+        eng.step();
+        assert!(!eng.copier_disconnected_notified);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

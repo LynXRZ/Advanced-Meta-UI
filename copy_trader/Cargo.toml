@@ -5,7 +5,7 @@ edition = "2021"
 description = "Native desktop GUI and Rust copier engine for local MetaTrader 5 accounts, ported from the sibling Copy_Trader project and run as a detached plugin process for Advanced Meta UI"
 
 [dependencies]
-eframe = "0.31"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "links"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -21,6 +21,3 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[build-dependencies]
-winres = "0.1"

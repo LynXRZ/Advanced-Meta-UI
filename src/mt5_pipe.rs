@@ -153,8 +153,11 @@ pub struct PipeTradeResult {
     pub retcode: i32,
     pub ret_comment: String,
     pub error: String,
+    pub deal: i64,
     pub pos_id: i64,
     pub order: i64,
+    pub price: f64,
+    pub volume: f64,
     pub sl: f64,
     pub tp: f64,
 }
@@ -486,6 +489,7 @@ pub fn decode_history_deal(buf: &[u8]) -> Result<HistoryDealItem, String> {
     Ok(HistoryDealItem {
         ticket: read_u64_le(buf, 0x00),
         order: read_u64_le(buf, 0x08),
+        position_id: read_u64_le(buf, 0x30),
         time: read_i64_le(buf, 0x10),
         deal_type: pipe_deal_type_name(read_u32_le(buf, 0x20)).to_string(),
         entry: pipe_deal_entry_name(read_u32_le(buf, 0x24)).to_string(),
@@ -699,6 +703,8 @@ struct WireTradeResult {
     retcode: i32,
     deal: i64,
     order: i64,
+    volume: f64,
+    price: f64,
     comment: String,
 }
 
@@ -710,6 +716,8 @@ fn decode_trade_result(buf: &[u8]) -> Result<WireTradeResult, String> {
         retcode: read_u32_le(buf, 0x00) as i32,
         deal: read_u64_le(buf, 0x04) as i64,
         order: read_u64_le(buf, 0x0c) as i64,
+        volume: read_f64_le(buf, 0x14),
+        price: read_f64_le(buf, 0x1c),
         comment: decode_utf16_fixed(&buf[0x34..0xfc]),
     })
 }
@@ -844,7 +852,7 @@ impl DirectMt5Client {
                 std::ptr::null_mut(),
             );
             if h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY {
-                if WaitNamedPipeW(pipe_wide.as_ptr(), 1500) != 0 {
+                if WaitNamedPipeW(pipe_wide.as_ptr(), timeout_ms.clamp(100, 10_000) as u32) != 0 {
                     h = CreateFileW(
                         pipe_wide.as_ptr(),
                         access,
@@ -991,6 +999,7 @@ impl DirectMt5Client {
         }
         let resp_len = u32::from_le_bytes(len_buf) as usize;
         if resp_len < 8 || resp_len > 64 * 1024 * 1024 {
+            self.pipe = None;
             return Err(format!("[{}] Invalid pipe frame length: {}", self.role, resp_len));
         }
 
@@ -1421,6 +1430,7 @@ impl DirectMt5Client {
             };
         }
 
+        let norm_vol = normalize_lot(volume, info.volume_min, info.volume_max, info.volume_step);
         let norm_sl = round_to_digits(sl, info.digits);
         let norm_tp = round_to_digits(tp, info.digits);
         let has_stops = norm_sl > 0.0 || norm_tp > 0.0;
@@ -1429,7 +1439,7 @@ impl DirectMt5Client {
             action: TRADE_ACTION_DEAL,
             magic,
             symbol: symbol.to_string(),
-            volume,
+            volume: norm_vol,
             price,
             sl: norm_sl,
             tp: norm_tp,
@@ -1486,12 +1496,15 @@ impl DirectMt5Client {
         }
 
         PipeTradeResult {
-            ok: success,
+            ok: success && extra_err.is_empty(),
             retcode: res.retcode,
             ret_comment: res.comment,
             error: extra_err,
+            deal: res.deal,
             pos_id,
             order: res.order,
+            price: if res.price > 0.0 { res.price } else { price },
+            volume: if res.volume > 0.0 { res.volume } else { norm_vol },
             sl: live_sl,
             tp: live_tp,
         }
@@ -1632,11 +1645,18 @@ impl DirectMt5Client {
         };
         let close_type = if pos_type == POS_TYPE_BUY { ORDER_TYPE_SELL } else { ORDER_TYPE_BUY };
         let price = if close_type == ORDER_TYPE_SELL { info.bid } else { info.ask };
+        if price <= 0.0 {
+            return PipeTradeResult {
+                error: format!("Zero quote price for {}", symbol),
+                ..Default::default()
+            };
+        }
+        let norm_vol = normalize_lot(volume, info.volume_min, info.volume_max, info.volume_step);
         let req = WireTradeRequest {
             action: TRADE_ACTION_DEAL,
             position: position_ticket as u64,
             symbol: symbol.to_string(),
-            volume,
+            volume: norm_vol,
             price,
             deviation: deviation.max(0) as u64,
             magic,
@@ -1879,6 +1899,7 @@ impl PythonPipeClient {
                 order: v["order"].as_i64().unwrap_or(0),
                 sl: v["sl"].as_f64().unwrap_or(0.0),
                 tp: v["tp"].as_f64().unwrap_or(0.0),
+                ..Default::default()
             },
             Err(e) => PipeTradeResult { error: e, ..Default::default() },
         }
