@@ -2,8 +2,7 @@ use eframe::egui;
 
 use crate::chart::ChartStyle;
 use crate::config::RightDrawerTab;
-use crate::menubar::{render_mt5_menubar, MenuBarState, MenuCommand};
-use crate::protocol::Timeframe;
+use crate::menubar::MenuCommand;
 
 use super::AdvancedMetaApp;
 
@@ -81,27 +80,10 @@ fn draw_close_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::C
     painter.line_segment([box_rect.right_top(), box_rect.left_bottom()], stroke);
 }
 
-fn draw_pin_icon(painter: &egui::Painter, box_rect: egui::Rect, color: egui::Color32, pinned: bool) {
-    let stroke = egui::Stroke::new(if pinned { 1.4 } else { 1.1 }, color);
-    let cx = box_rect.center().x;
-    let top_y = box_rect.top() + 1.0;
-    let head_bot = box_rect.center().y + 1.0;
-    let hw = box_rect.width() * 0.35;
-    // Pin head + needle
-    painter.line_segment([egui::pos2(cx - hw * 0.7, top_y), egui::pos2(cx + hw * 0.7, top_y)], stroke);
-    painter.line_segment([egui::pos2(cx - hw * 0.5, top_y), egui::pos2(cx - hw, head_bot)], stroke);
-    painter.line_segment([egui::pos2(cx + hw * 0.5, top_y), egui::pos2(cx + hw, head_bot)], stroke);
-    painter.line_segment([egui::pos2(cx - hw, head_bot), egui::pos2(cx + hw, head_bot)], stroke);
-    painter.line_segment([egui::pos2(cx, head_bot), egui::pos2(cx, box_rect.bottom())], stroke);
-    if pinned {
-        painter.circle_filled(egui::pos2(cx, (top_y + head_bot) * 0.5), 1.6, color);
-    }
-}
-
 impl AdvancedMetaApp {
     /// Lazily uploads the app icon as an egui texture for the custom titlebar (there's
     /// no native OS titlebar to show it anymore).
-    fn titlebar_icon_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+    pub(super) fn titlebar_icon_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
         if let Some(tex) = &self.titlebar_icon {
             return tex.clone();
         }
@@ -114,90 +96,18 @@ impl AdvancedMetaApp {
 
     /// Window-edge resize handles need to keep working every frame
     /// regardless of hover-drawer state, since they're not tied to any
-    /// panel. The rest of the custom window chrome (app icon,
-    /// File/View/Insert/... menu, drag-to-move region, minimize/maximize/
-    /// close buttons) lives entirely inside the hover-reveal top drawer now
-    /// (see `render_menu_items`, `shell.rs::render_top_toolbar_overlay`), so
-    /// none of it takes up permanent space.
+    /// panel. The rest of the custom window chrome (app icon, chart tabs,
+    /// drag-to-move region, minimize/maximize/close buttons) lives in the
+    /// top bar (`shell.rs::render_toolbar_row`).
     pub(super) fn render_menu_bar(&mut self, ctx: &egui::Context) {
         self.handle_titlebar_edge_resize(ctx);
     }
 
-    /// The app icon + File/View/Insert/.../Help menu -- meant to be called
-    /// first inside the single combined row rendered by the hover-reveal top
-    /// drawer (`shell.rs::render_top_toolbar_overlay`), with the timeframe
-    /// toolbar continuing immediately to the right of "Help" and
-    /// `render_window_controls` flush against the row's right edge.
-    pub(super) fn render_menu_items(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
-        let icon_tex = self.titlebar_icon_texture(ctx);
-
-        let primary_terminal_exe = self.active_terminal_exe();
-        let panes_summary: Vec<(String, Timeframe)> = self
-            .panes
-            .iter()
-            .map(|p| (p.symbol.clone(), p.timeframe))
-            .collect();
-        let active_pane_idx = self.active_pane.min(self.panes.len().saturating_sub(1));
-        let active_sym = self.active_symbol().to_string();
-        let active_tf = self.active_timeframe();
-        let active_auto_scroll = self.active_pane().chart_state.auto_scroll;
-        let active_chart_shift = self.active_pane().chart_state.chart_shift;
-
-        ui.add_space(3.0);
-        ui.add(egui::Image::new(&icon_tex).fit_to_exact_size(egui::vec2(15.0, 15.0)));
-        ui.add_space(3.0);
-
-        let menu_state = MenuBarState {
-            active_symbol: &active_sym,
-            timeframe: active_tf,
-            watchlist: &self.watchlist,
-            all_symbols,
-            terminals: &self.terminals,
-            selected_terminal: &self.selected_terminal,
-            primary_terminal: &primary_terminal_exe,
-            multi_slots: &self.multi_slots,
-            show_toolbar: self.show_toolbar,
-            show_drawing_toolbar: self.show_drawing_toolbar,
-            show_status_bar: self.show_status_bar,
-            show_watchlist: self.right_drawer == RightDrawerTab::Watchlist,
-            show_accounts: self.right_drawer == RightDrawerTab::Accounts,
-            show_toolbox: self.show_toolbox,
-            theme: self.theme,
-            language: self.language,
-            fullscreen: self.fullscreen,
-            chart_layout: self.chart_layout,
-            panes_summary: &panes_summary,
-            active_pane: active_pane_idx,
-            chart_style: self.chart_style,
-            show_grid: self.show_grid,
-            auto_scroll: active_auto_scroll,
-            chart_shift: active_chart_shift,
-            show_volume: self.show_volume,
-            show_ema20: self.show_ema20,
-            show_ema50: self.show_ema50,
-            show_trade_lines: self.show_trade_lines,
-            hide_sensitive_info: self.hide_sensitive_info,
-            always_on_top: self.always_on_top,
-            window_opacity: self.window_opacity,
-            click_through: self.click_through,
-        };
-        // `egui::MenuBar` greedily claims its entire given `ui`'s available
-        // width, so cap its width to what the menu items actually need (or less
-        // on very narrow windows) so the toolbar and window buttons still fit.
-        let menu_w = ui.available_width().clamp(80.0, 320.0);
-        let pending_menu_cmd = ui
-            .allocate_ui(egui::vec2(menu_w, 20.0), |ui| render_mt5_menubar(ui, &menu_state))
-            .inner;
-        if let Some(cmd) = pending_menu_cmd {
-            self.handle_menu_command(cmd, ctx);
-        }
-    }
-
-    /// Minimize/maximize/close buttons + the drag-to-move region filling
+    /// Minimize/maximize/close/transparency buttons + the drag-to-move region filling
     /// whatever space is left before them -- meant to be called last inside
-    /// the same combined row as `render_menu_items`/the toolbar body, via
+    /// the same combined row as the chart tabs/toolbar body, via
     /// `ui.with_layout(Layout::right_to_left(...), ...)` so it's flush
-    /// against the row's right edge regardless of how much the menu +
+    /// against the row's right edge regardless of how much the tabs +
     /// toolbar take up.
     pub(super) fn render_window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -258,25 +168,7 @@ impl AdvancedMetaApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
 
-        let pin_tip = match self.language {
-            crate::i18n::Language::English => "Always on Top",
-            crate::i18n::Language::Turkish => "Her Zaman Üstte",
-        };
-        let pin_active = self.always_on_top;
-        let pin_hover_bg = if pin_active { pal.accent } else { pal.widget_hovered_bg };
-        let pin_fg = if pin_active { pal.accent } else { hover_fg };
-        let pin_resp = titlebar_button(
-            ui,
-            btn_h,
-            pin_hover_bg,
-            if pin_active { egui::Color32::WHITE } else { pin_fg },
-            pin_tip,
-            pin_active,
-            |p, r, c, _| draw_pin_icon(p, r, c, pin_active),
-        );
-        if pin_resp.clicked() {
-            self.always_on_top = !self.always_on_top;
-        }
+        self.transparency_button(ui, btn_h, &pal);
 
         let drag_rect = ui.available_rect_before_wrap();
         let drag_resp = ui.interact(
@@ -303,6 +195,60 @@ impl AdvancedMetaApp {
             [min_resp.rect, max_resp.rect, close_resp.rect],
             ctx.pixels_per_point(),
         );
+    }
+
+    /// Left-click toggles transparency mode; right-click opens its controls.
+    fn transparency_button(&mut self, ui: &mut egui::Ui, btn_h: f32, pal: &crate::theme::ThemePalette) {
+        let lang = self.language;
+        let mut overlay = self.overlay_settings();
+        let on = overlay.on;
+        let tip = crate::i18n::transparency_hover(lang, on);
+        let fg = if on { egui::Color32::WHITE } else { ui.visuals().text_color() };
+        let hover_bg = if on { pal.accent } else { pal.widget_hovered_bg };
+        let resp = titlebar_button(ui, btn_h, hover_bg, fg, tip, on, |_, _, _, _| {});
+        egui::Image::new(egui::include_image!("../../assets/icons/drawings/transparency.svg"))
+            .tint(fg)
+            .paint_at(ui, egui::Rect::from_center_size(resp.rect.center(), egui::vec2(19.0, 19.0)));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, tip));
+        if resp.clicked() {
+            overlay = overlay.toggled();
+        }
+        // Stays open while the slider and checkboxes are used.
+        egui::Popup::context_menu(&resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let [mode_lbl, opacity_lbl, ct_lbl] = crate::i18n::transparency_menu_labels(lang);
+                let mut on = overlay.on;
+                if ui.checkbox(&mut on, mode_lbl).changed() {
+                    overlay = overlay.toggled();
+                    // This menu has its own click-through box; passing clicks through here would lock it.
+                    overlay.click_through = false;
+                }
+                ui.separator();
+                let mut pct = (overlay.opacity * 100.0).round() as i32;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(opacity_lbl);
+                    changed |= ui.add(egui::Slider::new(&mut pct, 20..=100).suffix("%")).changed();
+                });
+                ui.horizontal(|ui| {
+                    for preset in [30, 50, 70, 85] {
+                        if ui.selectable_label(pct == preset, format!("{preset}%")).clicked() {
+                            pct = preset;
+                            changed = true;
+                        }
+                    }
+                });
+                if changed {
+                    overlay.opacity = pct as f32 / 100.0;
+                    overlay.on |= pct < 100;
+                }
+                ui.separator();
+                if ui.checkbox(&mut overlay.click_through, ct_lbl).changed() && overlay.click_through {
+                    overlay.on = true;
+                }
+            });
+        self.set_overlay_settings(overlay);
     }
 
     /// Since the native OS titlebar/decorations are off, winit no longer gives us
@@ -420,12 +366,13 @@ impl AdvancedMetaApp {
             }
             MenuCommand::SetWindowOpacity(v) => {
                 self.window_opacity = v.clamp(0.20, 1.0);
-            }
-            MenuCommand::ToggleClickThrough => {
-                self.click_through = !self.click_through;
-                if self.click_through {
+                // Opacity only shows in transparency mode, so lowering it turns that on.
+                if self.window_opacity < 0.999 {
                     self.always_on_top = true;
                 }
+            }
+            MenuCommand::ToggleClickThrough => {
+                self.set_overlay_settings(self.overlay_settings().click_through_toggled());
             }
             MenuCommand::SetChartLayout(layout) => self.set_chart_layout(layout),
             MenuCommand::SetChartStyle(style) => self.chart_style = style,
@@ -508,8 +455,41 @@ impl AdvancedMetaApp {
         }
     }
 
+    /// Undo/redo on the active pane's symbol, mirrored to panes showing it too.
+    fn step_drawing_history(&mut self, redo: bool) {
+        let pane = self.active_pane_mut();
+        let symbol = pane.symbol.clone();
+        let drawings = &mut pane.chart_state.drawings;
+        let changed = if redo {
+            drawings.redo(&symbol)
+        } else {
+            drawings.undo(&symbol)
+        };
+        if !changed {
+            return;
+        }
+        let source = std::mem::take(drawings);
+        for pane in &mut self.panes {
+            if pane.symbol == symbol {
+                pane.chart_state.drawings.mirror_symbol(&symbol, &source);
+            }
+        }
+        // The active pane was left holding a default manager; put its own back.
+        self.active_pane_mut().chart_state.drawings = source;
+    }
+
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.open_symbol_search_on_type(ctx) {
+            return;
+        }
+        let (undo, redo) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl && !i.modifiers.alt;
+            let z = ctrl && i.key_pressed(egui::Key::Z);
+            let y = ctrl && i.key_pressed(egui::Key::Y);
+            (z && !i.modifiers.shift, y || (z && i.modifiers.shift))
+        });
+        if undo || redo {
+            self.step_drawing_history(redo);
             return;
         }
         let mut cmd: Option<MenuCommand> = None;
@@ -542,8 +522,6 @@ impl AdvancedMetaApp {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Line));
             } else if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
                 cmd = Some(MenuCommand::ZoomIn);
-            } else if i.key_pressed(egui::Key::Minus) {
-                cmd = Some(MenuCommand::ZoomOut);
             }
         });
         if let Some(c) = cmd {

@@ -1,11 +1,9 @@
 use chrono::{DateTime, Datelike, Weekday};
 use eframe::egui::{self, Pos2, Rect, Stroke};
 
-use crate::drawings::{ChartPoint, DrawingGeometry, DrawingTool};
 use crate::i18n::Language;
 use crate::protocol::{BarItem, Timeframe};
 use crate::theme::LineStyle;
-use crate::toolbox::AlertCondition;
 
 use super::{ChartState, DragMode, SharedCrosshair};
 
@@ -62,6 +60,13 @@ pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
     let Some(dt) = DateTime::from_timestamp(ts, 0) else {
         return String::new();
     };
+    // Date-style labels for custom day/week/month timeframes too.
+    let tf = match tf {
+        _ if tf.months().is_some() => Timeframe::MN1,
+        _ if tf.is_weekly() => Timeframe::W1,
+        _ if tf.seconds() >= 86_400 => Timeframe::D1,
+        _ => tf,
+    };
     match (tf, lang) {
         (Timeframe::D1, Language::English) => dt.format("%d %b").to_string(),
         (Timeframe::D1, Language::Turkish) => {
@@ -74,6 +79,10 @@ pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
             dt.day(),
             tr_month_short(dt.month())
         ),
+        (Timeframe::MN1, Language::English) => dt.format("%b %Y").to_string(),
+        (Timeframe::MN1, Language::Turkish) => {
+            format!("{} {}", tr_month_short(dt.month()), dt.year())
+        }
         _ => dt.format("%H:%M").to_string(),
     }
 }
@@ -174,14 +183,6 @@ pub(crate) fn round_price(price: f64, digits: usize) -> f64 {
     ((price * factor).round() / factor).max(1.0 / factor)
 }
 
-pub fn alert_condition_for_price(price: f64, ref_bid: Option<f64>) -> AlertCondition {
-    if ref_bid.is_some_and(|bid| price < bid) {
-        AlertCondition::BidLte
-    } else {
-        AlertCondition::BidGte
-    }
-}
-
 pub fn should_show_synced_horizontal(synced: &SharedCrosshair, chart_symbol: &str) -> bool {
     synced.symbol.eq_ignore_ascii_case(chart_symbol)
 }
@@ -211,29 +212,6 @@ pub(crate) fn bar_time_signed(bars: &[BarItem], tf: Timeframe, idx: isize) -> Op
         Some(bars[0].time + (idx as i64) * tf_sec)
     } else {
         Some(bars[bars.len() - 1].time + ((idx - (n - 1)) as i64) * tf_sec)
-    }
-}
-
-pub(crate) fn line_price_at(p1: ChartPoint, p2: ChartPoint, t: i64) -> f64 {
-    let dt = p2.time - p1.time;
-    if dt == 0 {
-        p2.price
-    } else {
-        p1.price + (p2.price - p1.price) * ((t - p1.time) as f64 / dt as f64)
-    }
-}
-
-pub(crate) fn build_two_point_geometry(
-    tool: DrawingTool,
-    p1: ChartPoint,
-    p2: ChartPoint,
-) -> Option<DrawingGeometry> {
-    match tool {
-        DrawingTool::TrendLine => Some(DrawingGeometry::TrendLine { p1, p2 }),
-        DrawingTool::Ray => Some(DrawingGeometry::Ray { p1, p2 }),
-        DrawingTool::FibRetracement => Some(DrawingGeometry::FibRetracement { p1, p2 }),
-        DrawingTool::Rectangle => Some(DrawingGeometry::Rectangle { p1, p2 }),
-        _ => None,
     }
 }
 

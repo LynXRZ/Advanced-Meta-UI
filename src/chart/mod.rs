@@ -2,6 +2,10 @@ mod context_menu;
 mod draw;
 mod geometry;
 mod hit_test;
+mod news;
+pub use news::NewsOverlay;
+mod quick_order;
+pub use quick_order::toggle_button as quick_order_toggle;
 mod render;
 mod trade_lines;
 
@@ -16,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::drawings::{DrawingManager, PlannedOrder};
 use crate::protocol::{BarItem, HistoryDealItem, OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
-use crate::toolbox::{AlertCondition, PriceAlert};
+use crate::toolbox::{AlarmDisplay, PriceAlert};
 
 /// Zoomed all the way out, bars sit exactly as wide as the smallest micro-candle line
 /// (see `draw::micro_line_width_for_spacing`), so adjacent bars touch with no gap --
@@ -223,18 +227,23 @@ pub struct ChartOutput {
     /// `(ticket, price, new_sl, new_tp)` emitted on drag release when pending order SL or TP changed.
     pub modify_order: Option<(u64, f64, f64, f64)>,
     pub hovered_crosshair: Option<SharedCrosshair>,
-    pub add_alert: Option<(f64, AlertCondition)>,
+    pub add_alert: Option<f64>,
     pub move_alert: Option<(u64, f64)>,
     pub toggle_alert: Option<u64>,
     pub delete_alert: Option<u64>,
     pub open_settings: bool,
     pub open_order_ticket: bool,
+    /// `(side, lots)` market order from the Quick Order widget.
+    pub quick_order: Option<(&'static str, f64)>,
     pub refresh_chart: bool,
     pub magnifier_need_older_ts: Option<i64>,
+    /// The left+middle chord just turned the magnifier on, so its bars need fetching.
+    pub magnifier_turned_on: bool,
     /// Orders to submit for a `TradeSetup`, built by the "Place Order(s)" button in
     /// its context menu -- the app sends one `DriverCommand::PlaceOrder` per entry and
     /// never tracks the setup afterward.
     pub place_setup_orders: Vec<PlannedOrder>,
+    pub selected_favorite_tool: Option<crate::drawings::DrawingTool>,
 }
 
 pub struct ChartState {
@@ -260,6 +269,8 @@ pub struct ChartState {
     /// menu, if any -- lets `show_chart_context_menu` render that setup's risk/entry
     /// config instead of (or alongside) the generic chart menu.
     pub context_menu_setup: Option<u64>,
+    pub drawing_settings_id: Option<u64>,
+    pub drawing_settings_tab: DrawingSettingsTab,
     pub drawings: DrawingManager,
     pub last_dataset_key: String,
     pub last_dataset_symbol: String,
@@ -268,11 +279,50 @@ pub struct ChartState {
     /// cursor while hovering) is turned on. Per-pane, transient -- not persisted.
     pub magnifier_enabled: bool,
     pub magnifier_diameter: f32,
+    /// Set from a left+right chord until the buttons are released.
+    pub magnifier_chord_active: bool,
+    pub radial_press_pos: Option<eframe::egui::Pos2>,
+    pub radial_press_at: Option<std::time::Instant>,
+    pub radial_wheel_active: bool,
+    pub quick_order: quick_order::QuickOrderState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrawingSettingsTab {
+    #[default]
+    Style,
+    Inputs,
+    Visibility,
 }
 
 pub const DEFAULT_MAGNIFIER_DIAMETER: f32 = 260.0;
 pub const MIN_MAGNIFIER_DIAMETER: f32 = 140.0;
 pub const MAX_MAGNIFIER_DIAMETER: f32 = 520.0;
+
+impl ChartState {
+    /// Toggles the magnifier on "left held + right pressed". Returns true while the chord
+    /// owns the mouse (until both buttons are up), so nothing else may act on it.
+    pub(crate) fn apply_magnifier_chord(
+        &mut self,
+        pointer: &eframe::egui::PointerState,
+        over_plot: bool,
+    ) -> bool {
+        use eframe::egui::PointerButton::{Primary, Secondary};
+        // A fresh left press clears a stale chord, but not while right is still held.
+        if pointer.button_pressed(Primary) && !pointer.secondary_down() {
+            self.magnifier_chord_active = false;
+        }
+        if over_plot && pointer.primary_down() && pointer.button_pressed(Secondary) {
+            self.magnifier_enabled = !self.magnifier_enabled;
+            self.magnifier_chord_active = true;
+        }
+        let owned = self.magnifier_chord_active;
+        if !pointer.any_down() {
+            self.magnifier_chord_active = false;
+        }
+        owned
+    }
+}
 
 impl Default for ChartState {
     fn default() -> Self {
@@ -294,12 +344,19 @@ impl Default for ChartState {
             context_menu_price: None,
             context_menu_alarm: None,
             context_menu_setup: None,
+            drawing_settings_id: None,
+            drawing_settings_tab: DrawingSettingsTab::Style,
             drawings: DrawingManager::default(),
             last_dataset_key: String::new(),
             last_dataset_symbol: String::new(),
             prev_bar_count: 0,
             magnifier_enabled: false,
             magnifier_diameter: DEFAULT_MAGNIFIER_DIAMETER,
+            magnifier_chord_active: false,
+            radial_press_pos: None,
+            radial_press_at: None,
+            radial_wheel_active: false,
+            quick_order: Default::default(),
         }
     }
 }
@@ -317,6 +374,7 @@ pub struct ChartParams<'a> {
     pub orders: &'a [OrderItem],
     pub history_deals: &'a [HistoryDealItem],
     pub alerts: &'a [PriceAlert],
+    pub alarm_display: AlarmDisplay,
     pub synced_crosshair: Option<&'a SharedCrosshair>,
     pub chart_style: ChartStyle,
     pub renko_brick_size: f64,
@@ -336,6 +394,7 @@ pub struct ChartParams<'a> {
     pub magnifier_timeframe: Option<Timeframe>,
     pub magnifier_loading: bool,
     pub magnifier_diameter: f32,
+    pub favorite_tools: &'a [crate::drawings::DrawingTool],
     /// Account equity, for the Setup tool's `RiskMode::Percent` sizing.
     pub account_equity: f64,
     /// This pane's symbol spec, for the Setup tool's risk-based lot sizing. Zeroed
@@ -348,4 +407,6 @@ pub struct ChartParams<'a> {
     pub setup_volume_max: f64,
     pub setup_volume_step: f64,
     pub lang: crate::i18n::Language,
+    /// `None` when the news clock is turned off.
+    pub news: Option<NewsOverlay<'a>>,
 }

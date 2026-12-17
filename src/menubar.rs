@@ -1,3 +1,6 @@
+// The top menu bar is no longer shown; only `MenuCommand` is still used (hotkeys).
+#![allow(dead_code)]
+
 use eframe::egui::{self, Button, OpenUrl, Ui};
 
 use crate::chart::{ChartLayout, ChartStyle};
@@ -291,7 +294,7 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
             if check_btn(ui, state.always_on_top, aot_lbl, "") {
                 cmd = Some(MenuCommand::ToggleAlwaysOnTop);
             }
-            if check_btn(ui, state.click_through, ct_lbl, "Ctrl+Alt+T") {
+            if check_btn(ui, state.click_through, ct_lbl, "Ctrl+Shift+F12") {
                 cmd = Some(MenuCommand::ToggleClickThrough);
             }
             let mut op_pct = (state.window_opacity * 100.0).round() as i32;
@@ -373,14 +376,20 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                     if action_btn(ui, m.insert_fib_retracement, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::FibRetracement));
                     }
-                    disabled_item(ui, m.insert_fib_expansion, "");
+                    if action_btn(ui, m.insert_fib_expansion, "") {
+                        cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::FibExtension));
+                    }
                 });
                 ui.menu_button(m.insert_shapes, |ui| {
                     if action_btn(ui, m.insert_rectangle, "") {
                         cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::Rectangle));
                     }
-                    disabled_item(ui, m.insert_triangle, "");
-                    disabled_item(ui, m.insert_ellipse, "");
+                    if action_btn(ui, m.insert_triangle, "") {
+                        cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::Triangle));
+                    }
+                    if action_btn(ui, m.insert_ellipse, "") {
+                        cmd = Some(MenuCommand::SelectDrawingTool(DrawingTool::Ellipse));
+                    }
                 });
                 ui.menu_button(m.insert_arrows, |ui| {
                     disabled_item(ui, m.insert_arrow_up, "");
@@ -432,10 +441,11 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
             ui.separator();
             ui.menu_button(m.charts_timeframes, |ui| {
                 for tf in Timeframe::ALL {
+                    let short = tf.short_label();
                     let label = if tf == Timeframe::M45 {
                         m.charts_m45_synthetic
                     } else {
-                        tf.as_str()
+                        &short
                     };
                     if check_btn(ui, state.timeframe == tf, label, "") {
                         cmd = Some(MenuCommand::SwitchTimeframe(tf));
@@ -467,7 +477,7 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
             if action_btn(ui, m.charts_zoom_in, "+") {
                 cmd = Some(MenuCommand::ZoomIn);
             }
-            if action_btn(ui, m.charts_zoom_out, "-") {
+            if action_btn(ui, m.charts_zoom_out, "") {
                 cmd = Some(MenuCommand::ZoomOut);
             }
             if action_btn(ui, m.charts_reset_view, "") {
@@ -519,7 +529,7 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                 check_btn(
                     ui,
                     idx == state.active_pane,
-                    &format!("{}  {}, {}", idx + 1, sym, tf.as_str()),
+                    &format!("{}  {}, {}", idx + 1, sym, tf.short_label()),
                     "",
                 );
             }

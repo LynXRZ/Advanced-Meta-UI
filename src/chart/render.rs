@@ -1,7 +1,7 @@
 use eframe::egui::{self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Stroke};
 
 use crate::drawings::{
-    apply_drawing_drag, hit_test_drawings, render_all_drawings, ChartDrawing,
+    apply_drawing_drag, build_geometry, freehand_geometry,hit_test_drawings, render_all_drawings, ChartDrawing,
     ChartTransform, DrawingDragState, DrawingGeometry, DrawingTool, MeasureOverlay, PendingDrawing,
     RiskMode,
 };
@@ -12,9 +12,9 @@ use crate::theme::{contrast_text, LineStyle};
 use super::context_menu::show_chart_context_menu;
 use super::draw;
 use super::geometry::{
-    alert_condition_for_price, bar_time_signed, bar_x_signed, build_two_point_geometry,
-    draw_dotted_segment, draw_styled_hline, fmt_price, fmt_time, line_price_at, plus_button_rect,
-    round_price, should_show_synced_horizontal, sync_chart_dataset_state,
+    bar_time_signed,bar_x_signed, draw_dotted_segment,
+    draw_styled_hline, fmt_price, fmt_time, plus_button_rect, round_price,
+    should_show_synced_horizontal, sync_chart_dataset_state,
 };
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line};
 use super::trade_lines::{
@@ -76,7 +76,9 @@ pub fn render_chart(
         )
         .size()
         .x;
-    let cd_sample = if params.timeframe.seconds() >= 604800 {
+    let cd_sample = if params.timeframe.seconds() >= 2_592_000 {
+        ("30d 23:59:59", 10.5)
+    } else if params.timeframe.seconds() >= 604800 {
         ("6d 23:59:59", 10.5)
     } else if params.timeframe.seconds() >= 3600 {
         ("23:59:59", 11.5)
@@ -122,7 +124,7 @@ pub fn render_chart(
 
     if params.bars.is_empty() {
         let msg = params.empty_status.map(str::to_string).unwrap_or_else(|| {
-            crate::i18n::chart_waiting_for_candles(params.lang, params.symbol, params.timeframe.as_str())
+            crate::i18n::chart_waiting_for_candles(params.lang, params.symbol, &params.timeframe.short_label())
         });
         let text_pos = if params.can_retry {
             plot_rect.center() - egui::Vec2::new(0.0, 14.0)
@@ -166,8 +168,73 @@ pub fn render_chart(
     };
     let series_bars = renko_storage.as_deref().unwrap_or(params.bars);
     let n = series_bars.len();
-    let hover_pos = response.hover_pos();
-    let (shift_held, ctrl_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+    let quick_rect = state.quick_order.rect;
+    let over_quick = |p: &Pos2| quick_rect.is_some_and(|r| r.contains(*p));
+    let hover_pos = response.hover_pos().filter(|p| !over_quick(p));
+    let (shift_held, ctrl_held, sec_down, sec_pressed, sec_released, ptr_latest) = ui.input(|i| {
+        (
+            i.modifiers.shift,
+            i.modifiers.ctrl,
+            i.pointer.secondary_down(),
+            i.pointer.secondary_pressed(),
+            i.pointer.secondary_released(),
+            i.pointer.latest_pos(),
+        )
+    });
+    let over_plot = response.contains_pointer()
+        && ptr_latest.is_some_and(|p| plot_rect.contains(p) && !over_quick(&p));
+    let magnifier_was_on = state.magnifier_enabled;
+    let chord = ui.input(|i| state.apply_magnifier_chord(&i.pointer, over_plot));
+    out.magnifier_turned_on = state.magnifier_enabled && !magnifier_was_on;
+    if chord {
+        // The right button belongs to the chord: no favorites wheel.
+        state.radial_press_pos = None;
+        state.radial_press_at = None;
+        state.radial_wheel_active = false;
+        // Abandon whatever the held left button had started (pan, line drag, drag-to-draw).
+        if matches!(
+            state.drawings.pending,
+            Some(
+                PendingDrawing::Brush { .. }
+                    | PendingDrawing::TwoPoint { drag_gesture: true, .. }
+                    | PendingDrawing::ThreePoint { drag_gesture: true, .. }
+            )
+        ) {
+            state.drawings.pending = None;
+        }
+        if state.drag_mode == DragMode::Drawing {
+            state.drawings.measure = None;
+        }
+        state.drag_mode = DragMode::None;
+        state.trade_drag = None;
+        state.alarm_drag = None;
+        state.drawings.active_drag = None;
+    } else {
+        if sec_pressed {
+            if let Some(p) = ptr_latest.filter(|p| plot_rect.contains(*p) && !over_quick(p)) {
+                state.radial_press_pos = Some(p);
+                state.radial_press_at = Some(std::time::Instant::now());
+                state.radial_wheel_active = false;
+            }
+        }
+        if sec_down {
+            if let Some(origin) = state.radial_press_pos {
+                if !state.radial_wheel_active {
+                    let elapsed = state
+                        .radial_press_at
+                        .map(|t| t.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    let moved = ptr_latest.is_some_and(|p| p.distance(origin) >= 8.0);
+                    if elapsed >= 0.16 || moved {
+                        state.radial_wheel_active = true;
+                    } else {
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
+    }
+    let suppress_context_menu = chord || state.radial_wheel_active;
     let magnet_mode = state.drawings.magnet_mode ^ ctrl_held;
 
     // Cancel pending drawing / exit active drawing tool on Escape or right-click; Delete selected on Del/Backspace
@@ -188,29 +255,23 @@ pub fn render_chart(
         max_p: state.last_max_price,
     });
 
-    // Right-clicking directly on a TradeSetup opens its risk/entry config menu
-    // instead of the generic chart menu, and must keep it selected rather than
-    // falling into the Escape/right-click deselect branch below.
-    let right_clicked_setup = response.secondary_clicked().then(|| {
+    // Right-clicking directly on ANY visible drawing selects it and opens its
+    // drawing context menu (settings, quick text/setup edit, delete) rather than
+    // falling into the generic chart menu or deselect branch.
+    let right_clicked_setup = (!chord && response.secondary_clicked()).then(|| {
         hover_pos.zip(prev_xf.as_ref()).and_then(|(p, xf)| {
-            if !plot_rect.contains(p) {
+            if !plot_rect.contains(p) || !state.drawings.show_drawings {
                 return None;
             }
-            let vis = state.drawings.visible_drawings_for(params.symbol);
-            let (id, _) = hit_test_drawings(p, &vis, state.drawings.selected_id, xf)?;
-            state
-                .drawings
-                .drawings_for(params.symbol)
-                .iter()
-                .find(|d| d.id == id && matches!(d.geometry, DrawingGeometry::TradeSetup { .. }))
-                .map(|_| id)
+            let vis = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
+            hit_test_drawings(p, &vis, state.drawings.selected_id, xf).map(|(id, _)| id)
         })
     });
     let right_clicked_setup = right_clicked_setup.flatten();
 
-    if right_clicked_setup.is_some() {
+    if right_clicked_setup.is_some() && !suppress_context_menu {
         state.drawings.selected_id = right_clicked_setup;
-    } else if esc_pressed || response.secondary_clicked() {
+    } else if esc_pressed || (response.secondary_clicked() && !suppress_context_menu) {
         if state.drawings.pending.is_some()
             || state.drawings.measure.is_some()
             || state.drawings.active_tool != DrawingTool::Cursor
@@ -247,7 +308,7 @@ pub fn render_chart(
         DrawingTool::LongSetup | DrawingTool::ShortSetup
     ) || state
         .drawings
-        .visible_drawings_for(params.symbol)
+        .visible_drawings_for_tf(params.symbol, params.timeframe)
         .iter()
         .any(|d| matches!(d.geometry, DrawingGeometry::TradeSetup { .. }));
 
@@ -282,13 +343,14 @@ pub fn render_chart(
                 state.last_max_price,
                 params.alerts,
                 params.symbol,
+                params.alarm_display.hide_triggered,
             )
         })
     } else {
         None
     };
 
-    if response.secondary_clicked() {
+    if !chord && response.secondary_clicked() {
         state.context_menu_price = hover_pos
             .zip(prev_xf.as_ref())
             .filter(|(p, _)| plot_rect.contains(*p))
@@ -311,7 +373,7 @@ pub fn render_chart(
     {
         hover_pos.zip(prev_xf.as_ref()).and_then(|(p, xf)| {
             if plot_rect.contains(p) {
-                let vis = state.drawings.visible_drawings_for(params.symbol);
+                let vis = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
                 hit_test_drawings(
                     p,
                     &vis,
@@ -327,10 +389,10 @@ pub fn render_chart(
     };
 
     // Middle-click deletes the hovered drawing under the cursor.
-    if response.clicked_by(egui::PointerButton::Middle) && state.drawings.show_drawings {
+    if !chord && response.clicked_by(egui::PointerButton::Middle) && state.drawings.show_drawings {
         if let (Some(p), Some(xf)) = (hover_pos, prev_xf.as_ref()) {
             if plot_rect.contains(p) {
-                let vis = state.drawings.visible_drawings_for(params.symbol);
+                let vis = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
                 if let Some((id, _)) = hit_test_drawings(p, &vis, state.drawings.selected_id, xf) {
                     if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
                         list.retain(|d| d.id != id);
@@ -347,15 +409,11 @@ pub fn render_chart(
     }
 
     // Single-click placement / step completion for drawing tools & selection for Cursor
-    if response.clicked() {
+    if !chord && response.clicked() {
         if let (Some(pos), Some(xf)) = (hover_pos, prev_xf.as_ref()) {
             if hovered_plus_rect.is_some() {
                 let price = round_price(xf.y_to_price(pos.y), params.digits);
-                let ref_bid = params
-                    .latest_tick
-                    .map(|t| t.bid)
-                    .or_else(|| params.bars.last().map(|b| b.close));
-                out.add_alert = Some((price, alert_condition_for_price(price, ref_bid)));
+                out.add_alert = Some(price);
             } else if plot_rect.contains(pos) {
                 let pt = xf.pos_to_chart_point_snapped(pos, params.digits, magnet_mode);
                 let tool = state.drawings.active_tool;
@@ -366,34 +424,17 @@ pub fn render_chart(
                             state.drawings.measure = None;
                         }
                     }
-                    DrawingTool::HorizontalLine => {
-                        let id = state.drawings.alloc_id();
-                        state.drawings.add_drawing(
-                            params.symbol,
-                            ChartDrawing {
-                                id,
-                                color: tool.color(),
-                                geometry: DrawingGeometry::HorizontalLine { price: pt.price },
-                                group: None,
-                            },
-                        );
+                    t if t.anchor_count() == 1 => {
+                        if let Some(geometry) = build_geometry(t, pt, pt, pt) {
+                            let geometry = localize_note(geometry, params.lang);
+                            let id = state.drawings.alloc_id();
+                            state.drawings.add_drawing(
+                                params.symbol,
+                                state.drawings.new_drawing(id, tool, geometry),
+                            );
+                        }
                     }
-                    DrawingTool::VerticalLine => {
-                        let id = state.drawings.alloc_id();
-                        state.drawings.add_drawing(
-                            params.symbol,
-                            ChartDrawing {
-                                id,
-                                color: tool.color(),
-                                geometry: DrawingGeometry::VerticalLine { time: pt.time },
-                                group: None,
-                            },
-                        );
-                    }
-                    DrawingTool::TrendLine
-                    | DrawingTool::Ray
-                    | DrawingTool::FibRetracement
-                    | DrawingTool::Rectangle => {
+                    t if t.anchor_count() == 2 => {
                         let completed = match state.drawings.pending.take() {
                             Some(PendingDrawing::TwoPoint {
                                 tool: p_tool,
@@ -406,7 +447,8 @@ pub fn render_chart(
                                 } else {
                                     pt
                                 };
-                                build_two_point_geometry(tool, p1, end_pt)
+                                build_geometry(tool, p1, end_pt, end_pt)
+                                    .map(|g| localize_note(g, params.lang))
                             }
                             _ => {
                                 state.drawings.pending = Some(PendingDrawing::TwoPoint {
@@ -422,50 +464,55 @@ pub fn render_chart(
                             let id = state.drawings.alloc_id();
                             state.drawings.add_drawing(
                                 params.symbol,
-                                ChartDrawing {
-                                    id,
-                                    color: tool.color(),
-                                    geometry,
-                                    group: None,
-                                },
+                                state.drawings.new_drawing(id, tool, geometry),
                             );
                         }
                     }
-                    DrawingTool::Channel => {
+                    t if t.anchor_count() == 3 => {
                         let completed = match state.drawings.pending.take() {
-                            Some(PendingDrawing::Channel {
+                            Some(PendingDrawing::ThreePoint {
+                                tool: p_tool,
                                 p1,
                                 stage: 1,
                                 drag_gesture: false,
                                 ..
-                            }) => {
+                            }) if p_tool == tool => {
                                 let end_pt = if shift_held {
                                     xf.snap_angle_point(p1, pos, params.digits)
                                 } else {
                                     pt
                                 };
-                                state.drawings.pending = Some(PendingDrawing::Channel {
+                                state.drawings.pending = Some(PendingDrawing::ThreePoint {
+                                    tool,
                                     p1,
                                     p2: end_pt,
-                                    p3_offset: 0.0,
+                                    p3: end_pt,
                                     stage: 2,
                                     drag_gesture: false,
                                 });
                                 None
                             }
-                            Some(PendingDrawing::Channel { p1, p2, stage: 2, .. }) => {
-                                let dp = pt.price - line_price_at(p1, p2, pt.time);
-                                Some(DrawingGeometry::Channel {
-                                    p1,
-                                    p2,
-                                    price_offset: dp,
-                                })
+                            Some(PendingDrawing::ThreePoint {
+                                tool: p_tool,
+                                p1,
+                                p2,
+                                stage: 2,
+                                ..
+                            }) if p_tool == tool => {
+                                // A channel's third click is an offset, not a line end.
+                                let p3 = if shift_held && tool != DrawingTool::Channel {
+                                    xf.snap_angle_point(p2, pos, params.digits)
+                                } else {
+                                    pt
+                                };
+                                build_geometry(tool, p1, p2, p3)
                             }
                             _ => {
-                                state.drawings.pending = Some(PendingDrawing::Channel {
+                                state.drawings.pending = Some(PendingDrawing::ThreePoint {
+                                    tool,
                                     p1: pt,
                                     p2: pt,
-                                    p3_offset: 0.0,
+                                    p3: pt,
                                     stage: 1,
                                     drag_gesture: false,
                                 });
@@ -476,12 +523,7 @@ pub fn render_chart(
                             let id = state.drawings.alloc_id();
                             state.drawings.add_drawing(
                                 params.symbol,
-                                ChartDrawing {
-                                    id,
-                                    color: tool.color(),
-                                    geometry,
-                                    group: None,
-                                },
+                                state.drawings.new_drawing(id, tool, geometry),
                             );
                         }
                     }
@@ -497,7 +539,7 @@ pub fn render_chart(
                             });
                         }
                     }
-                    DrawingTool::Brush => {}
+                    DrawingTool::Brush | DrawingTool::Highlighter => {}
                     DrawingTool::LongSetup | DrawingTool::ShortSetup => {
                         let is_long = tool == DrawingTool::LongSetup;
                         let price_span = (xf.max_p - xf.min_p).abs().max(1e-6);
@@ -516,10 +558,10 @@ pub fn render_chart(
                         let id = state.drawings.alloc_id();
                         state.drawings.add_drawing(
                             params.symbol,
-                            ChartDrawing {
+                            state.drawings.new_drawing(
                                 id,
-                                color: tool.color(),
-                                geometry: DrawingGeometry::TradeSetup {
+                                tool,
+                                DrawingGeometry::TradeSetup {
                                     is_long,
                                     entry_time: pt.time,
                                     end_time: pt.time + 20 * params.timeframe.seconds().max(1),
@@ -532,18 +574,19 @@ pub fn render_chart(
                                     ladder_from_price,
                                     order_type: crate::drawings::SetupOrderType::Auto,
                                 },
-                                group: None,
-                            },
+                            ),
                         );
                         state.drawings.selected_id = Some(id);
                     }
+                    // Every anchored tool is covered by the guards above.
+                    _ => {}
                 }
             }
         }
     }
 
-    // Determine active drag zone (lock on drag_started so leaving strip mid-drag stays smooth)
-    if response.drag_started() {
+    // Determine active drag zone (lock on left-button drag_started so right-hold radial wheel never pans)
+    if !chord && response.drag_started_by(egui::PointerButton::Primary) {
         let origin = ui.input(|i| i.pointer.press_origin()).or(hover_pos);
         if let Some(p) = origin {
             if price_axis_rect.contains(p) {
@@ -567,16 +610,14 @@ pub fn render_chart(
                     if let Some(xf) = prev_xf.as_ref() {
                         let pt = xf.pos_to_chart_point_snapped(p, params.digits, magnet_mode);
                         match tool {
-                            DrawingTool::Brush => {
+                            DrawingTool::Brush | DrawingTool::Highlighter => {
                                 state.drag_mode = DragMode::Drawing;
                                 state.drawings.pending = Some(PendingDrawing::Brush {
+                                    tool,
                                     points: vec![pt],
                                 });
                             }
-                            DrawingTool::TrendLine
-                            | DrawingTool::Ray
-                            | DrawingTool::FibRetracement
-                            | DrawingTool::Rectangle => {
+                            t if t.anchor_count() == 2 => {
                                 state.drag_mode = DragMode::Drawing;
                                 if state.drawings.pending.is_none() {
                                     state.drawings.pending = Some(PendingDrawing::TwoPoint {
@@ -587,13 +628,14 @@ pub fn render_chart(
                                     });
                                 }
                             }
-                            DrawingTool::Channel => {
+                            t if t.anchor_count() == 3 => {
                                 state.drag_mode = DragMode::Drawing;
                                 if state.drawings.pending.is_none() {
-                                    state.drawings.pending = Some(PendingDrawing::Channel {
+                                    state.drawings.pending = Some(PendingDrawing::ThreePoint {
+                                        tool,
                                         p1: pt,
                                         p2: pt,
-                                        p3_offset: 0.0,
+                                        p3: pt,
                                         stage: 1,
                                         drag_gesture: true,
                                     });
@@ -607,11 +649,7 @@ pub fn render_chart(
                                     active: true,
                                 });
                             }
-                            DrawingTool::HorizontalLine
-                            | DrawingTool::VerticalLine
-                            | DrawingTool::LongSetup
-                            | DrawingTool::ShortSetup
-                            | DrawingTool::Cursor => {
+                            _ => {
                                 state.drag_mode = DragMode::Plot;
                             }
                         }
@@ -646,6 +684,7 @@ pub fn render_chart(
                             state.last_max_price,
                             params.alerts,
                             params.symbol,
+                            params.alarm_display.hide_triggered,
                         )
                     })
                     .flatten()
@@ -657,7 +696,7 @@ pub fn render_chart(
                 } else if let (Some((id, handle)), Some(xf)) = (
                     if state.drawings.show_drawings {
                         prev_xf.as_ref().and_then(|xf| {
-                            let vis = state.drawings.visible_drawings_for(params.symbol);
+                            let vis = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
                             hit_test_drawings(p, &vis, state.drawings.selected_id, xf)
                         })
                     } else {
@@ -725,15 +764,14 @@ pub fn render_chart(
                 let mut completed_drawing: Option<ChartDrawing> = None;
                 let mut next_pending: Option<PendingDrawing> = None;
                 match state.drawings.pending.take() {
-                    Some(PendingDrawing::Brush { points }) => {
+                    Some(PendingDrawing::Brush { tool, points }) => {
                         if points.len() >= 2 {
                             let id = state.drawings.alloc_id();
-                            completed_drawing = Some(ChartDrawing {
+                            completed_drawing = Some(state.drawings.new_drawing(
                                 id,
-                                color: DrawingTool::Brush.color(),
-                                geometry: DrawingGeometry::Brush { points },
-                                group: None,
-                            });
+                                tool,
+                                freehand_geometry(tool, points),
+                            ));
                         }
                     }
                     Some(PendingDrawing::TwoPoint {
@@ -744,14 +782,12 @@ pub fn render_chart(
                     }) => {
                         let dist = xf.chart_point_to_pos(p1).distance(xf.chart_point_to_pos(p2));
                         if dist > 8.0 {
-                            if let Some(geometry) = build_two_point_geometry(tool, p1, p2) {
+                            if let Some(geometry) = build_geometry(tool, p1, p2, p2)
+                                .map(|g| localize_note(g, params.lang))
+                            {
                                 let id = state.drawings.alloc_id();
-                                completed_drawing = Some(ChartDrawing {
-                                    id,
-                                    color: tool.color(),
-                                    geometry,
-                                    group: None,
-                                });
+                                completed_drawing =
+                                    Some(state.drawings.new_drawing(id, tool, geometry));
                             }
                         } else {
                             next_pending = Some(PendingDrawing::TwoPoint {
@@ -762,31 +798,23 @@ pub fn render_chart(
                             });
                         }
                     }
-                    Some(PendingDrawing::Channel {
+                    Some(PendingDrawing::ThreePoint {
+                        tool,
                         p1,
                         p2,
-                        p3_offset,
+                        p3,
                         stage: 1,
                         drag_gesture: true,
                     }) => {
                         let dist = xf.chart_point_to_pos(p1).distance(xf.chart_point_to_pos(p2));
-                        if dist > 8.0 {
-                            next_pending = Some(PendingDrawing::Channel {
-                                p1,
-                                p2,
-                                p3_offset,
-                                stage: 2,
-                                drag_gesture: false,
-                            });
-                        } else {
-                            next_pending = Some(PendingDrawing::Channel {
-                                p1,
-                                p2,
-                                p3_offset,
-                                stage: 1,
-                                drag_gesture: false,
-                            });
-                        }
+                        next_pending = Some(PendingDrawing::ThreePoint {
+                            tool,
+                            p1,
+                            p2,
+                            p3,
+                            stage: if dist > 8.0 { 2 } else { 1 },
+                            drag_gesture: false,
+                        });
                     }
                     other => next_pending = other,
                 }
@@ -847,7 +875,7 @@ pub fn render_chart(
     let max_scroll = (n as f32 - 2.0).max(0.0);
 
     // Bottom time-axis drag (horizontal zoom) & Plot horizontal pan
-    if response.dragged() {
+    if response.dragged_by(egui::PointerButton::Primary) && !state.radial_wheel_active {
         let delta = response.drag_delta();
         match state.drag_mode {
             DragMode::Plot => {
@@ -867,7 +895,7 @@ pub fn render_chart(
         }
     }
 
-    if response.double_clicked() {
+    if !chord && response.double_clicked() {
         if hover_pos.is_some_and(|p| price_axis_rect.contains(p)) {
             state.auto_price_scale = true;
         } else if hover_pos.is_some_and(|p| time_axis_rect.contains(p)) {
@@ -879,7 +907,7 @@ pub fn render_chart(
         }
     }
 
-    if response.clicked() && hover_pos.is_some_and(|p| corner_rect.contains(p)) {
+    if !chord && response.clicked() && hover_pos.is_some_and(|p| corner_rect.contains(p)) {
         state.auto_price_scale = !state.auto_price_scale;
     }
 
@@ -964,7 +992,7 @@ pub fn render_chart(
     auto_max_p += raw_span * 0.08;
 
     // Apply right price-axis vertical drag scaling and unlocked vertical panning
-    if response.dragged() {
+    if response.dragged_by(egui::PointerButton::Primary) && !state.radial_wheel_active {
         let dy = response.drag_delta().y;
         if state.drag_mode == DragMode::PriceAxis && dy.abs() > 0.01 {
             if state.auto_price_scale {
@@ -1041,23 +1069,26 @@ pub fn render_chart(
         if state.drag_mode == DragMode::Drawing && response.dragged() {
             if let Some(drag) = state.drawings.active_drag.as_ref() {
                 let drag_pt = if shift_held {
-                    let opp_anchor = match (&drag.original, drag.handle) {
-                        (
-                            DrawingGeometry::TrendLine { p1: _, p2 }
-                            | DrawingGeometry::Ray { p1: _, p2 }
-                            | DrawingGeometry::FibRetracement { p1: _, p2 }
-                            | DrawingGeometry::Rectangle { p1: _, p2 }
-                            | DrawingGeometry::Channel { p1: _, p2, .. },
-                            crate::drawings::DrawingHandle::Point1,
-                        ) => Some(*p2),
-                        (
-                            DrawingGeometry::TrendLine { p1, p2: _ }
-                            | DrawingGeometry::Ray { p1, p2: _ }
-                            | DrawingGeometry::FibRetracement { p1, p2: _ }
-                            | DrawingGeometry::Rectangle { p1, p2: _ }
-                            | DrawingGeometry::Channel { p1, p2: _, .. },
-                            crate::drawings::DrawingHandle::Point2,
-                        ) => Some(*p1),
+                    use crate::drawings::DrawingHandle::{Point1, Point2, Point3};
+                    let anchors = match &drag.original {
+                        DrawingGeometry::Channel { p1, p2, .. } => vec![*p1, *p2],
+                        other => other.anchors(),
+                    };
+                    // Snap against the neighbouring anchor of the dragged one.
+                    let opp_anchor = match drag.handle {
+                        // Box corners snap against the opposite corner; edge dots don't angle-snap.
+                        crate::drawings::DrawingHandle::Box(t @ 1.., p @ 1..) => {
+                            match anchors.as_slice() {
+                                [a, b] => Some(crate::drawings::ChartPoint {
+                                    time: if t == 1 { b.time } else { a.time },
+                                    price: if p == 1 { b.price } else { a.price },
+                                }),
+                                _ => None,
+                            }
+                        }
+                        Point1 => anchors.get(1).copied(),
+                        Point2 => anchors.first().copied(),
+                        Point3 => anchors.get(1).copied(),
                         _ => None,
                     };
                     opp_anchor
@@ -1065,6 +1096,16 @@ pub fn render_chart(
                         .unwrap_or(pt)
                 } else {
                     pt
+                };
+                // Side dots change only time, so magnet must not depend on pointer height.
+                let drag_pt = match drag.handle {
+                    crate::drawings::DrawingHandle::Box(_, 0) if magnet_mode => {
+                        crate::drawings::ChartPoint {
+                            time: cur_xf.x_to_candle_time(clamped.x),
+                            ..drag_pt
+                        }
+                    }
+                    _ => drag_pt,
                 };
                 if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
                     if let Some(item) = list.iter_mut().find(|d| d.id == drag.id) {
@@ -1088,10 +1129,11 @@ pub fn render_chart(
                     pt
                 };
             }
-            Some(PendingDrawing::Channel {
+            Some(PendingDrawing::ThreePoint {
+                tool,
                 p1,
                 p2,
-                p3_offset,
+                p3,
                 stage,
                 ..
             }) => {
@@ -1101,11 +1143,16 @@ pub fn render_chart(
                     } else {
                         pt
                     };
+                    *p3 = *p2;
                 } else {
-                    *p3_offset = pt.price - line_price_at(*p1, *p2, pt.time);
+                    *p3 = if shift_held && *tool != DrawingTool::Channel {
+                        cur_xf.snap_angle_point(*p2, clamped, params.digits)
+                    } else {
+                        pt
+                    };
                 }
             }
-            Some(PendingDrawing::Brush { points }) if response.dragged() => {
+            Some(PendingDrawing::Brush { points, .. }) if response.dragged() => {
                 let add = points
                     .last()
                     .map(|last| cur_xf.chart_point_to_pos(*last).distance(clamped) >= 3.0)
@@ -1262,7 +1309,7 @@ pub fn render_chart(
     }
 
     // Price lines for positions, SL/TP, and pending orders
-    let vis_drawings = state.drawings.visible_drawings_for(params.symbol);
+    let vis_drawings = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
     let label_side = if candles_reach_right(plot_rect, &candle_shapes)
         || crate::drawings::trade_setup_overlaps_right(plot_rect, &vis_drawings, &cur_xf)
     {
@@ -1584,6 +1631,7 @@ pub fn render_chart(
         &candle_shapes,
         &mut placed_right_rects.borrow_mut(),
         &mut placed_left_rects.borrow_mut(),
+        params.alarm_display,
     );
 
     draw::draw_live_bid_line(
@@ -1602,6 +1650,10 @@ pub fn render_chart(
         &pal,
         params.lang,
     );
+
+    if let Some(news) = params.news {
+        super::news::draw_news(&painter, plot_rect, time_axis_rect, &cur_xf, params.symbol, news, hover_pos, &pal);
+    }
 
     // Crosshair + synced crosshair + hovered candle lookup + '+' alarm button left of price
     let active_draw_pos = hover_pos.or_else(|| {
@@ -1747,6 +1799,7 @@ pub fn render_chart(
                             orders: params.orders,
                             history_deals: params.history_deals,
                             alerts: params.alerts,
+                            alarm_display: params.alarm_display,
                             latest_tick: params.latest_tick,
                             trade_drag: state.trade_drag,
                             alarm_drag: state.alarm_drag,
@@ -1808,16 +1861,85 @@ pub fn render_chart(
 
     draw::draw_auto_pill(&painter, corner_rect, state.auto_price_scale, &pal, params.lang);
 
-    show_chart_context_menu(
-        &response,
-        state,
-        &params,
-        state.context_menu_alarm,
-        state.context_menu_price,
-        state.context_menu_setup,
-        &mut out,
+    out.quick_order = super::quick_order::show(
+        ui,
+        plot_rect,
+        &mut state.quick_order,
+        super::quick_order::QuickOrderView {
+            symbol: params.symbol,
+            bid: params.latest_tick.map(|t| t.bid),
+            ask: params.latest_tick.map(|t| t.ask),
+            digits: params.digits,
+            spec: super::quick_order::LotSpec {
+                min: params.setup_volume_min,
+                max: params.setup_volume_max,
+                step: params.setup_volume_step,
+            },
+            pal: &pal,
+            lang: params.lang,
+        },
     );
+
+    let wheel_anim = ui.ctx().animate_bool_with_time(
+        ui.scope_id().with("radial_wheel_open"),
+        state.radial_wheel_active,
+        0.10,
+    );
+    if state.radial_wheel_active {
+        if let Some(origin) = state.radial_press_pos {
+            let wheel_center = Pos2::new(
+                origin.x.clamp(full_rect.min.x + 124.0, (full_rect.max.x - 124.0).max(full_rect.min.x + 124.0)),
+                origin.y.clamp(full_rect.min.y + 124.0, (full_rect.max.y - 124.0).max(full_rect.min.y + 124.0)),
+            );
+            let area_rect = Rect::from_center_size(wheel_center, egui::Vec2::splat(260.0));
+            let mut hovered_sector = None;
+            egui::Area::new(egui::Id::unique(("radial_fav_wheel", params.pane_id)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(area_rect.min)
+                .interactable(false)
+                .show(ui.ctx(), |area_ui| {
+                    area_ui.set_min_size(area_rect.size());
+                    hovered_sector = draw::draw_radial_favorites_wheel(
+                        area_ui,
+                        wheel_center,
+                        ptr_latest,
+                        params.favorite_tools,
+                        state.drawings.active_tool,
+                        wheel_anim,
+                        &pal,
+                        params.lang,
+                    );
+                });
+            if sec_released {
+                if let Some(idx) = hovered_sector {
+                    if let Some(&tool) = params.favorite_tools.get(idx) {
+                        state.drawings.select_tool(tool);
+                        out.selected_favorite_tool = Some(tool);
+                    }
+                }
+                state.radial_wheel_active = false;
+                state.radial_press_pos = None;
+                state.radial_press_at = None;
+            }
+        }
+    } else if sec_released {
+        state.radial_press_pos = None;
+        state.radial_press_at = None;
+    }
+
+    if !suppress_context_menu {
+        show_chart_context_menu(
+            &response,
+            state,
+            &params,
+            state.context_menu_alarm,
+            state.context_menu_price,
+            state.context_menu_setup,
+            &mut out,
+        );
+    }
     super::context_menu::show_setup_quick_window(ui, state, &params, plot_rect, &mut out);
+    super::context_menu::show_drawing_settings_modal(ui, state, &params, &mut out);
     out
 }
 
@@ -1849,4 +1971,14 @@ fn draw_crosshair_time_badge(
         time_badge.center().y - galley.size().y * 0.5,
     );
     painter.galley(text_pos, galley, fg);
+}
+
+/// Swaps the placeholder text of a newly placed note or callout for the UI language's.
+fn localize_note(mut geometry: DrawingGeometry, lang: crate::i18n::Language) -> DrawingGeometry {
+    if let DrawingGeometry::TextNote { text, .. } | DrawingGeometry::Callout { text, .. } =
+        &mut geometry
+    {
+        *text = crate::i18n::drawing_note_default(lang).to_string();
+    }
+    geometry
 }

@@ -1,8 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
+
+use crate::config::FontPreset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AppTheme {
@@ -36,7 +39,7 @@ impl LineStyle {
     pub const ALL: [LineStyle; 3] = [LineStyle::Solid, LineStyle::Dashed, LineStyle::Dotted];
 }
 
-fn rgba_to_c32(c: [u8; 4]) -> Color32 {
+pub(crate) fn rgba_to_c32(c: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
@@ -475,6 +478,27 @@ pub fn build_visuals(theme: AppTheme) -> egui::Visuals {
     visuals
 }
 
+/// Puts the preset's Windows font first; egui's built-ins stay behind it for missing glyphs.
+pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset, font_size: f32) {
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(file) = preset.file() {
+        // An unreadable file just leaves egui's default in charge.
+        if let Ok(bytes) = fs::read(PathBuf::from(r"C:\Windows\Fonts").join(file)) {
+            fonts
+                .font_data
+                .insert(file.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(family).or_default().insert(0, file.to_owned());
+            }
+        }
+    }
+    // Multiplied, not assigned: some egui fallback fonts carry their own scale tweak.
+    for data in fonts.font_data.values_mut() {
+        Arc::make_mut(data).tweak.scale *= font_size / 13.0;
+    }
+    ctx.set_fonts(fonts);
+}
+
 pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
     let pref = if theme.is_dark() {
         egui::ThemePreference::Dark
@@ -639,5 +663,22 @@ mod tests {
         assert_eq!(ctx.theme(), egui::Theme::Light);
         assert_eq!(ctx.style_of(egui::Theme::Light).visuals.panel_fill, light.panel_fill);
         assert!(!ctx.style_of(egui::Theme::Light).visuals.dark_mode);
+    }
+
+    #[test]
+    fn font_size_change_rescales_text_styles() {
+        let ctx = egui::Context::default();
+        let body_row = |size: f32| {
+            apply_fonts(&ctx, FontPreset::Tahoma, size);
+            // New fonts take effect at the start of the next pass.
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+            let id = egui::TextStyle::Body.resolve(&ctx.global_style());
+            ctx.fonts_mut(|f| f.row_height(&id))
+        };
+        let (small, default, large) = (body_row(10.0), body_row(12.5), body_row(18.0));
+        assert!(small < default && default < large, "{small} {default} {large}");
+        assert_eq!(body_row(12.5), default);
+        // apply_fonts divides by this so the setting equals the body size in points.
+        assert_eq!(egui::TextStyle::Body.resolve(&ctx.global_style()).size, 13.0);
     }
 }

@@ -18,12 +18,12 @@ pub(super) fn is_click_through_hotkey_down() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_CONTROL, VK_MENU,
+            GetAsyncKeyState, VK_CONTROL, VK_F12, VK_SHIFT,
         };
         unsafe {
             (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
-                && (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0
-                && (GetAsyncKeyState(b'T' as i32) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(VK_F12 as i32) as u16 & 0x8000) != 0
         }
     }
     #[cfg(not(windows))]
@@ -38,43 +38,72 @@ pub(super) fn apply_window_overlay_style(
     always_on_top: bool,
     opacity: f32,
     click_through: bool,
+    changed: bool,
 ) {
-    ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if always_on_top {
-        egui::WindowLevel::AlwaysOnTop
-    } else {
-        egui::WindowLevel::Normal
-    }));
+    if changed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+        // winit runs the command after this frame; the next one repairs the style it overwrote.
+        ctx.request_repaint();
+    }
 
     #[cfg(windows)]
     {
         if hwnd != 0 {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA,
-                WS_EX_LAYERED, WS_EX_TRANSPARENT,
             };
             unsafe {
-                let mut ex_style = GetWindowLongW(hwnd as _, GWL_EXSTYLE);
-                let clamped = opacity.clamp(0.20, 1.0);
-                let need_layered = clamped < 0.999 || click_through;
-                if need_layered {
-                    ex_style |= WS_EX_LAYERED as i32;
-                } else {
-                    ex_style &= !(WS_EX_LAYERED as i32);
-                }
-                if click_through {
-                    ex_style |= WS_EX_TRANSPARENT as i32;
-                } else {
-                    ex_style &= !(WS_EX_TRANSPARENT as i32);
-                }
-                SetWindowLongW(hwnd as _, GWL_EXSTYLE, ex_style);
-                if need_layered {
-                    let alpha = (clamped * 255.0).round() as u8;
-                    SetLayeredWindowAttributes(hwnd as _, 0, alpha, LWA_ALPHA);
+                let current = GetWindowLongW(hwnd as _, GWL_EXSTYLE);
+                if let Some(ex_style) = ex_style_to_write(current, opacity, click_through, changed) {
+                    SetWindowLongW(hwnd as _, GWL_EXSTYLE, ex_style);
+                    if needs_layered(opacity, click_through) {
+                        let alpha = (opacity.clamp(0.20, 1.0) * 255.0).round() as u8;
+                        SetLayeredWindowAttributes(hwnd as _, 0, alpha, LWA_ALPHA);
+                    }
                 }
             }
         }
     }
     let _ = (hwnd, opacity, click_through);
+}
+
+#[cfg(windows)]
+fn needs_layered(opacity: f32, click_through: bool) -> bool {
+    opacity < 0.999 || click_through
+}
+
+/// The extended style to write, if any. winit rewrites it from its own flags on window-level
+/// and maximize changes, dropping our bits, so a mismatch must be repaired on any frame.
+#[cfg(windows)]
+fn ex_style_to_write(current: i32, opacity: f32, click_through: bool, changed: bool) -> Option<i32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
+    let layered = needs_layered(opacity, click_through);
+    let mut want = current & !((WS_EX_LAYERED | WS_EX_TRANSPARENT) as i32);
+    if layered {
+        want |= WS_EX_LAYERED as i32;
+    }
+    if click_through {
+        want |= WS_EX_TRANSPARENT as i32;
+    }
+    (changed || (layered && want != current)).then_some(want)
+}
+
+#[cfg(all(test, windows))]
+mod ex_style_tests {
+    use super::ex_style_to_write;
+
+    #[test]
+    fn style_stripped_after_the_first_apply_is_written_again() {
+        let winit_style = 0x100; // WS_EX_WINDOWEDGE
+        let ours = ex_style_to_write(winit_style, 0.30, true, true).unwrap();
+        assert_eq!(ex_style_to_write(ours, 0.30, true, false), None);
+        assert_eq!(ex_style_to_write(winit_style, 0.30, true, false), Some(ours));
+        assert_eq!(ex_style_to_write(winit_style, 1.0, false, false), None);
+    }
 }
 
 pub(super) fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> isize {

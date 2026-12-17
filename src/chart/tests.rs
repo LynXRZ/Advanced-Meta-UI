@@ -4,7 +4,7 @@ use crate::i18n::Language;
 use crate::protocol::{BarItem, OrderItem, PositionItem, Timeframe};
 use crate::toolbox::{AlertCondition, PriceAlert};
 
-use super::geometry::{alert_condition_for_price, bar_time_signed, bar_x_signed, fmt_axis_time, fmt_time, should_show_synced_horizontal, sync_chart_dataset_state};
+use super::geometry::{bar_time_signed,bar_x_signed, fmt_axis_time, fmt_time, should_show_synced_horizontal, sync_chart_dataset_state};
 use super::draw::{candle_body_width_for_spacing, micro_candle_color, micro_line_width_for_spacing};
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line, find_hovered_trade_line};
 use super::trade_lines::{candle_overlap_opacity, candles_reach_right, format_order_line_label, format_position_line_label, format_stop_line_label, resolve_right_label_rect, resolve_side_label_rect, LabelSide, TradeLineSpec};
@@ -220,16 +220,16 @@ fn synced_crosshair_shows_horizontal_only_for_same_symbol() {
 
 #[test]
 fn chart_alarm_hit_test_and_condition_direction_work() {
-    assert_eq!(alert_condition_for_price(1.1050, Some(1.1000)), AlertCondition::BidGte);
-    assert_eq!(alert_condition_for_price(1.0950, Some(1.1000)), AlertCondition::BidLte);
-    assert_eq!(alert_condition_for_price(1.0950, None), AlertCondition::BidGte);
+    assert_eq!(AlertCondition::for_price(1.1050, Some(1.1000)), AlertCondition::AskOrBidGte);
+    assert_eq!(AlertCondition::for_price(1.0950, Some(1.1000)), AlertCondition::AskOrBidLte);
+    assert_eq!(AlertCondition::for_price(1.0950, None), AlertCondition::Pending);
 
     let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 400.0));
     let alerts = vec![
         PriceAlert {
             id: 10,
             symbol: "EURUSD".into(),
-            condition: AlertCondition::BidGte,
+            condition: AlertCondition::AskOrBidGte,
             value: 1.10500,
             note: String::new(),
             enabled: true,
@@ -239,7 +239,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
         PriceAlert {
             id: 11,
             symbol: "EURUSD".into(),
-            condition: AlertCondition::SpreadGte,
+            condition: AlertCondition::SpreadRetired,
             value: 1.10500,
             note: String::new(),
             enabled: true,
@@ -249,7 +249,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
         PriceAlert {
             id: 12,
             symbol: "GBPUSD".into(),
-            condition: AlertCondition::BidLte,
+            condition: AlertCondition::AskOrBidLte,
             value: 1.10500,
             note: String::new(),
             enabled: true,
@@ -260,17 +260,122 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
     let min_p = 1.09000;
     let max_p = 1.11000;
     let y = plot_rect.max.y - (((1.10500 - min_p) / (max_p - min_p)) as f32) * plot_rect.height();
-    let hit = find_hovered_alarm_line(
+    // Middle of chart should not hit since alarms have no line across the chart.
+    assert!(find_hovered_alarm_line(
         Pos2::new(300.0, y + 2.0),
         plot_rect,
         min_p,
         max_p,
         &alerts,
         "EURUSD",
+        false,
     )
-    .expect("should hit EURUSD price alert");
+    .is_none());
+    let hit = find_hovered_alarm_line(
+        Pos2::new(plot_rect.max.x - 6.0, y + 2.0),
+        plot_rect,
+        min_p,
+        max_p,
+        &alerts,
+        "EURUSD",
+        false,
+    )
+    .expect("should hit EURUSD price alert triangle at right edge");
     assert_eq!(hit.alert_id, 10);
     assert!((hit.orig_price - 1.10500).abs() < 1e-6);
+
+    // A triggered alarm leaves the chart (and can't be grabbed) only with the option on.
+    let mut fired = alerts[0].clone();
+    fired.enabled = false;
+    fired.hits = 1;
+    assert!(fired.visible_on_chart("EURUSD", false));
+    assert!(!fired.visible_on_chart("EURUSD", true));
+    assert!(alerts[0].visible_on_chart("EURUSD", true));
+    assert!(find_hovered_alarm_line(
+        Pos2::new(plot_rect.max.x - 6.0, y),
+        plot_rect,
+        min_p,
+        max_p,
+        &[fired],
+        "EURUSD",
+        true,
+    )
+    .is_none());
+}
+
+#[test]
+fn alarm_triggers_on_ask_or_bid_and_loads_legacy_conditions() {
+    use AlertCondition::{AskOrBidGte, AskOrBidLte, SpreadRetired};
+    let (bid, ask) = (1.1000, 1.1002);
+    assert!(AskOrBidGte.is_hit(bid, ask, 1.1001)); // Ask only reaches it
+    assert!(AskOrBidGte.is_hit(bid, ask, 1.0999)); // Bid reaches it
+    assert!(!AskOrBidGte.is_hit(bid, ask, 1.1003));
+    assert!(AskOrBidLte.is_hit(bid, ask, 1.1001)); // Bid only reaches it
+    assert!(AskOrBidLte.is_hit(bid, ask, 1.1003)); // Ask reaches it
+    assert!(!AskOrBidLte.is_hit(bid, ask, 1.0999));
+    assert!(!SpreadRetired.is_hit(bid, ask, 0.0001));
+
+    for (old, new) in [
+        ("BidGte", AskOrBidGte),
+        ("AskGte", AskOrBidGte),
+        ("BidLte", AskOrBidLte),
+        ("AskLte", AskOrBidLte),
+        ("SpreadGte", SpreadRetired),
+    ] {
+        let json = format!(
+            r#"[{{"id":1,"symbol":"EURUSD","condition":"{old}","value":1.1,"note":"","enabled":true,"hits":0,"last_triggered":""}}]"#
+        );
+        let loaded: Vec<PriceAlert> = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded[0].condition, new, "{old}");
+    }
+}
+
+#[test]
+fn alarm_direction_follows_price_on_create_drag_and_rearm() {
+    use AlertCondition::{AskOrBidGte, AskOrBidLte, Pending};
+    let mut a = PriceAlert {
+        id: 1,
+        symbol: "EURUSD".into(),
+        condition: Pending,
+        value: 1.1050,
+        note: String::new(),
+        enabled: false,
+        hits: 0,
+        last_triggered: String::new(),
+    };
+
+    // Above the market: fires on the way up.
+    a.arm(Some(1.1000));
+    assert_eq!(a.condition, AskOrBidGte);
+    assert!(!a.on_quote(1.1000, 1.1002));
+    assert!(a.on_quote(1.1049, 1.1050));
+    assert!(!a.enabled && a.hits == 1);
+
+    // Re-armed with the market now above it: fires on the way down.
+    a.arm(Some(1.1100));
+    assert_eq!(a.condition, AskOrBidLte);
+    assert!(!a.on_quote(1.1100, 1.1102));
+    assert!(a.on_quote(1.1050, 1.1052));
+
+    // Dragged across the current price, both ways.
+    a.value = 1.0900;
+    a.arm(Some(1.1000));
+    assert_eq!(a.condition, AskOrBidLte);
+    a.value = 1.1200;
+    a.arm(Some(1.1000));
+    assert_eq!(a.condition, AskOrBidGte);
+
+    // No quote yet: saved as pending, the first quote decides without firing.
+    for (value, expected) in [(1.1050, AskOrBidGte), (1.0950, AskOrBidLte)] {
+        a.value = value;
+        a.arm(None);
+        let json = serde_json::to_string(&a).unwrap();
+        a = serde_json::from_str(&json).unwrap();
+        assert_eq!(a.condition, Pending);
+        assert!(!a.on_quote(1.1000, 1.1002));
+        assert_eq!(a.condition, expected);
+        assert!(a.on_quote(value, value));
+    }
 }
 
 #[test]
@@ -486,4 +591,57 @@ fn fmt_time_uses_weekday_day_month_year_hh_mm() {
     assert_eq!(fmt_axis_time(ts, Timeframe::D1, Language::Turkish), "14 Ara");
     assert_eq!(fmt_axis_time(ts, Timeframe::W1, Language::English), "W51 14 Dec");
     assert_eq!(fmt_axis_time(ts, Timeframe::W1, Language::Turkish), "H51 14 Ara");
+}
+
+#[test]
+fn radial_favorites_wheel_maps_angles_and_deadzone() {
+    let center = Pos2::new(300.0, 300.0);
+    // Inside inner deadzone -> None
+    assert_eq!(super::draw::radial_sector_for_pos(center, Some(Pos2::new(310.0, 305.0)), 4, 34.0), None);
+    // Top -> sector 0
+    assert_eq!(super::draw::radial_sector_for_pos(center, Some(Pos2::new(300.0, 230.0)), 4, 34.0), Some(0));
+    // Right -> sector 1
+    assert_eq!(super::draw::radial_sector_for_pos(center, Some(Pos2::new(370.0, 300.0)), 4, 34.0), Some(1));
+    // Bottom -> sector 2
+    assert_eq!(super::draw::radial_sector_for_pos(center, Some(Pos2::new(300.0, 370.0)), 4, 34.0), Some(2));
+    // Left -> sector 3
+    assert_eq!(super::draw::radial_sector_for_pos(center, Some(Pos2::new(230.0, 300.0)), 4, 34.0), Some(3));
+}
+
+#[test]
+fn left_held_right_press_toggles_magnifier() {
+    use eframe::egui::{self, PointerButton::{Secondary, Primary}};
+    let ctx = egui::Context::default();
+    let mut state = ChartState::default();
+    // One frame with a single button change; returns whether the chord owned it.
+    let mut frame = |button, pressed| {
+        let pos = Pos2::new(10.0, 10.0);
+        let event = egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+        let input = egui::RawInput { events: vec![egui::Event::PointerMoved(pos), event], ..Default::default() };
+        let mut owned = false;
+        let mut out = ctx.run_ui(input, |ui| {
+            owned = ui.input(|i| state.apply_magnifier_chord(&i.pointer, true));
+        });
+        out.textures_delta.clear();
+        (owned, state.magnifier_enabled)
+    };
+
+    assert_eq!(frame(Secondary, true), (false, false), "plain right-click");
+    assert_eq!(frame(Secondary, false), (false, false));
+
+    for on in [true, false] {
+        assert_eq!(frame(Primary, true), (false, !on));
+        assert_eq!(frame(Secondary, true), (true, on));
+        assert_eq!(frame(Secondary, false), (true, on));
+        assert_eq!(frame(Primary, false), (true, on), "release click is swallowed");
+    }
+
+    assert_eq!(frame(Primary, true), (false, false), "next click is normal");
+
+    // Left released first, then pressed again while right is still held: chord keeps the mouse.
+    assert_eq!(frame(Secondary, true), (true, true));
+    assert_eq!(frame(Primary, false), (true, true));
+    assert_eq!(frame(Primary, true), (true, true));
+    assert_eq!(frame(Primary, false), (true, true));
+    assert_eq!(frame(Secondary, false), (true, true));
 }

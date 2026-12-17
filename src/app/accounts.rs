@@ -258,6 +258,7 @@ impl AdvancedMetaApp {
         self.orders.clear();
         self.exposure.clear();
         self.ticks.clear();
+        self.daily_ref_prices.clear();
         self.symbol_specs.clear();
         self.symbol_spec_pending.clear();
         self.server_clock_ref = None;
@@ -266,6 +267,7 @@ impl AdvancedMetaApp {
         self.history_fetched_once = false;
         self.last_positions_count = 0;
         self.guardian_state = Default::default();
+        self.agenda = Default::default();
         self.account = None;
         self.hello = None;
         self.worker.send(&DriverCommand::SelectTerminal { path: path.clone() });

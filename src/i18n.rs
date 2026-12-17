@@ -58,10 +58,226 @@ pub struct Strings {
     pub watchlist: WatchlistStrings,
     pub alarms: AlarmsStrings,
     pub guardian: GuardianStrings,
+    pub agenda: AgendaStrings,
+    pub news: NewsStrings,
     pub toolbox: ToolboxStrings,
     pub events: EventsStrings,
     pub setup_menu: SetupMenuStrings,
     pub tags: LogTagStrings,
+    pub symbol_search: SymbolSearchStrings,
+    pub timeframe_search: TimeframeSearchStrings,
+}
+
+/// Monthly PnL calendar drawer (src/app/agenda.rs). Weekdays start on Monday.
+#[derive(Debug, Clone, Copy)]
+pub struct AgendaStrings {
+    pub months: [&'static str; 12],
+    pub weekdays: [&'static str; 7],
+    pub prev_month: &'static str,
+    pub next_month: &'static str,
+    pub today: &'static str,
+    pub load_failed: &'static str,
+    pub net_pnl: &'static str,
+    pub total_win: &'static str,
+    pub total_loss: &'static str,
+    pub trading_days: &'static str,
+    pub trades: &'static str,
+    pub win_days: &'static str,
+    pub loss_days: &'static str,
+    pub no_trades: &'static str,
+    pub realized: &'static str,
+    pub floating: &'static str,
+    pub return_label: &'static str,
+    pub performance: &'static str,
+    pub win_rate: &'static str,
+    pub wins: &'static str,
+    pub losses: &'static str,
+    pub breakeven: &'static str,
+    pub profit_factor: &'static str,
+    pub expectancy: &'static str,
+    pub risk_reward: &'static str,
+    pub avg_win: &'static str,
+    pub avg_loss: &'static str,
+    pub best_trade: &'static str,
+    pub worst_trade: &'static str,
+    pub max_drawdown: &'static str,
+    pub sharpe: &'static str,
+    pub tip_profit_factor: &'static str,
+    pub tip_expectancy: &'static str,
+    pub tip_risk_reward: &'static str,
+    pub tip_max_drawdown: &'static str,
+    pub tip_sharpe: &'static str,
+}
+
+const AGENDA_EN: AgendaStrings = AgendaStrings {
+    months: [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September",
+        "October", "November", "December",
+    ],
+    weekdays: ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+    prev_month: "Previous month",
+    next_month: "Next month",
+    today: "Today",
+    load_failed: "Could not load history, retrying shortly",
+    net_pnl: "MONTHLY NET PnL",
+    total_win: "GROSS PROFIT",
+    total_loss: "GROSS LOSS",
+    trading_days: "trading days",
+    trades: "trades",
+    win_days: "Win days",
+    loss_days: "Loss days",
+    no_trades: "No trades on this day",
+    realized: "Realized",
+    floating: "Floating",
+    return_label: "Return",
+    performance: "PERFORMANCE",
+    win_rate: "Win rate",
+    wins: "Wins",
+    losses: "Losses",
+    breakeven: "Breakeven",
+    profit_factor: "Profit factor",
+    expectancy: "Expectancy",
+    risk_reward: "Risk / reward",
+    avg_win: "Average win",
+    avg_loss: "Average loss",
+    best_trade: "Best trade",
+    worst_trade: "Worst trade",
+    max_drawdown: "Max drawdown",
+    sharpe: "Sharpe ratio",
+    tip_profit_factor: "Gross profit / gross loss",
+    tip_expectancy: "Net PnL (with commission and swap) per closed trade",
+    tip_risk_reward: "Average win / average loss",
+    tip_max_drawdown: "Largest fall from a peak of this month's realized PnL",
+    tip_sharpe: "Daily PnL over trading days, annualized (√252), risk-free 0",
+};
+
+const AGENDA_TR: AgendaStrings = AgendaStrings {
+    months: [
+        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül",
+        "Ekim", "Kasım", "Aralık",
+    ],
+    weekdays: ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"],
+    prev_month: "Önceki ay",
+    next_month: "Sonraki ay",
+    today: "Bugün",
+    load_failed: "Geçmiş yüklenemedi, birazdan tekrar denenecek",
+    net_pnl: "AYLIK NET K/Z",
+    total_win: "BRÜT KÂR",
+    total_loss: "BRÜT ZARAR",
+    trading_days: "işlem günü",
+    trades: "işlem",
+    win_days: "Kârlı gün",
+    loss_days: "Zararlı gün",
+    no_trades: "Bu günde işlem yok",
+    realized: "Gerçekleşen",
+    floating: "Açık K/Z",
+    return_label: "Getiri",
+    performance: "PERFORMANS",
+    win_rate: "Kazanma oranı",
+    wins: "Kazanan",
+    losses: "Kaybeden",
+    breakeven: "Başabaş",
+    profit_factor: "Kâr faktörü",
+    expectancy: "Beklenti",
+    risk_reward: "Risk / ödül",
+    avg_win: "Ort. kazanç",
+    avg_loss: "Ort. kayıp",
+    best_trade: "En iyi işlem",
+    worst_trade: "En kötü işlem",
+    max_drawdown: "Maks. düşüş",
+    sharpe: "Sharpe oranı",
+    tip_profit_factor: "Brüt kâr / brüt zarar",
+    tip_expectancy: "Kapanan işlem başına net K/Z (komisyon ve swap dahil)",
+    tip_risk_reward: "Ortalama kazanç / ortalama kayıp",
+    tip_max_drawdown: "Bu ayın gerçekleşen K/Z zirvesinden en büyük geri çekilme",
+    tip_sharpe: "İşlem günlerinin günlük K/Z'si, yıllıklandırılmış (√252), risksiz faiz 0",
+};
+
+/// Economic calendar drawer (src/app/news.rs).
+#[derive(Debug, Clone, Copy)]
+pub struct NewsStrings {
+    pub refresh: &'static str,
+    pub loading: &'static str,
+    pub updated: &'static str,
+    pub failed: &'static str,
+    pub high: &'static str,
+    pub medium: &'static str,
+    pub low: &'static str,
+    pub symbol_only: &'static str,
+    pub show_past: &'static str,
+    pub search: &'static str,
+    pub show_on_chart: &'static str,
+    pub sound_alert: &'static str,
+    pub no_events: &'static str,
+    /// `{}` is the remaining time.
+    pub countdown: &'static str,
+    pub actual: &'static str,
+    pub forecast: &'static str,
+    pub previous: &'static str,
+}
+
+const NEWS_EN: NewsStrings = NewsStrings {
+    refresh: "Refresh",
+    loading: "Loading news...",
+    updated: "Updated",
+    failed: "Could not load news",
+    high: "High",
+    medium: "Medium",
+    low: "Low",
+    symbol_only: "Chart symbol only",
+    show_past: "Show past news",
+    search: "Currency or event...",
+    show_on_chart: "Show news on the chart",
+    sound_alert: "Sound 5m before high impact",
+    no_events: "No matching events",
+    countdown: "in {}",
+    actual: "Act",
+    forecast: "Fcst",
+    previous: "Prev",
+};
+
+const NEWS_TR: NewsStrings = NewsStrings {
+    refresh: "Yenile",
+    loading: "Haberler yükleniyor...",
+    updated: "Güncellendi",
+    failed: "Haberler yüklenemedi",
+    high: "Yüksek",
+    medium: "Orta",
+    low: "Düşük",
+    symbol_only: "Yalnız grafik sembolü",
+    show_past: "Geçmiş haberleri göster",
+    search: "Para birimi veya haber...",
+    show_on_chart: "Haberleri grafikte göster",
+    sound_alert: "Yüksek etkiden 5 dk önce sesli uyarı",
+    no_events: "Eşleşen haber yok",
+    countdown: "{} sonra",
+    actual: "Açık.",
+    forecast: "Bekl.",
+    previous: "Önc.",
+};
+
+/// Digit-triggered timeframe switcher (src/app/timeframe_search.rs). Units are (one, many).
+#[derive(Debug, Clone, Copy)]
+pub struct TimeframeSearchStrings {
+    pub title: &'static str,
+    pub unsupported: &'static str,
+    pub minute: (&'static str, &'static str),
+    pub hour: (&'static str, &'static str),
+    pub day: (&'static str, &'static str),
+    pub week: (&'static str, &'static str),
+    pub month: (&'static str, &'static str),
+}
+
+/// Type-to-search symbol popup (src/app/symbol_search.rs).
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolSearchStrings {
+    pub title: &'static str,
+    pub hint: &'static str,
+    pub no_matches: &'static str,
+    pub current: &'static str,
+    pub navigate: &'static str,
+    pub switch: &'static str,
+    pub close: &'static str,
 }
 
 /// Short category tags used as the `source` argument of `push_log` across the app
@@ -370,7 +586,7 @@ const MENU_EN: MenuStrings = MenuStrings {
     charts_line_chart: "Line Chart",
     charts_renko_chart: "Renko",
     charts_timeframes: "Timeframes",
-    charts_m45_synthetic: "M45 (Synthetic)",
+    charts_m45_synthetic: "45m (Synthetic)",
     charts_templates: "Templates",
     charts_save_template: "Save Template...",
     charts_load_template: "Load Template...",
@@ -517,7 +733,7 @@ const MENU_TR: MenuStrings = MenuStrings {
     charts_line_chart: "Çizgi Grafik",
     charts_renko_chart: "Renko",
     charts_timeframes: "Zaman Dilimleri",
-    charts_m45_synthetic: "M45 (Sentetik)",
+    charts_m45_synthetic: "45m (Sentetik)",
     charts_templates: "Şablonlar",
     charts_save_template: "Şablonu Kaydet...",
     charts_load_template: "Şablonu Yükle...",
@@ -569,15 +785,28 @@ pub struct ShellStrings {
     pub toolbar_orders: &'static str,
     pub toolbar_charts_label: &'static str,
     pub toolbar_layout_hover: &'static str,
+    pub tf_bar_hover: &'static str,
+    pub tf_bar_title: &'static str,
+    pub tf_bar_add: &'static str,
+    pub tf_bar_add_hint: &'static str,
+    pub tf_bar_normal: &'static str,
+    pub tf_bar_small: &'static str,
 
     pub rail_watchlist_hover: &'static str,
     pub rail_drawings_hover: &'static str,
+    pub rail_indicators_hover: &'static str,
     pub rail_alarms_hover: &'static str,
     pub rail_accounts_hover: &'static str,
     pub rail_guardian_hover: &'static str,
+    pub rail_agenda_hover: &'static str,
+    pub drawer_agenda_title: &'static str,
+    pub rail_news_hover: &'static str,
+    pub drawer_news_title: &'static str,
 
     pub drawer_watchlist_title: &'static str,
     pub drawer_drawings_title: &'static str,
+    pub drawer_indicators_title: &'static str,
+    pub indicators_under_construction: &'static str,
     pub drawer_alarms_title: &'static str,
     pub drawer_accounts_title: &'static str,
     pub drawer_guardian_title: &'static str,
@@ -599,15 +828,28 @@ const SHELL_EN: ShellStrings = ShellStrings {
     toolbar_orders: "Orders",
     toolbar_charts_label: "Charts:",
     toolbar_layout_hover: "Split chart screen into 1-8 independent sections",
+    tf_bar_hover: "Right-click to customize timeframes",
+    tf_bar_title: "Top-bar timeframes",
+    tf_bar_add: "Add",
+    tf_bar_add_hint: "3m, 2h, 2d",
+    tf_bar_normal: "Normal (button row)",
+    tf_bar_small: "Small (drop-down)",
 
     rail_watchlist_hover: "Watchlist (Ctrl+M)",
     rail_drawings_hover: "Drawings",
+    rail_indicators_hover: "Indicators",
     rail_alarms_hover: "Alarms / Price Alerts",
     rail_accounts_hover: "Multi-Account MT5 Pipes (Simultaneous Trading)",
     rail_guardian_hover: "Guardian (Account Loss Protection)",
+    rail_agenda_hover: "Agenda (Daily PnL Calendar)",
+    drawer_agenda_title: "AGENDA",
+    rail_news_hover: "News (Economic Calendar)",
+    drawer_news_title: "NEWS",
 
     drawer_watchlist_title: "WATCHLIST",
     drawer_drawings_title: "DRAWINGS",
+    drawer_indicators_title: "INDICATORS",
+    indicators_under_construction: "Under construction",
     drawer_alarms_title: "ALARMS",
     drawer_accounts_title: "MULTI-ACCOUNTS",
     drawer_guardian_title: "GUARDIAN",
@@ -629,15 +871,28 @@ const SHELL_TR: ShellStrings = ShellStrings {
     toolbar_orders: "Emirler",
     toolbar_charts_label: "Grafikler:",
     toolbar_layout_hover: "Grafik ekranını 1-8 bağımsız bölüme ayır",
+    tf_bar_hover: "Zaman dilimlerini özelleştirmek için sağ tıklayın",
+    tf_bar_title: "Üst çubuk zaman dilimleri",
+    tf_bar_add: "Ekle",
+    tf_bar_add_hint: "3m, 2h, 2d",
+    tf_bar_normal: "Normal (düğme sırası)",
+    tf_bar_small: "Küçük (açılır liste)",
 
     rail_watchlist_hover: "İzleme Listesi (Ctrl+M)",
     rail_drawings_hover: "Çizimler",
+    rail_indicators_hover: "Göstergeler",
     rail_alarms_hover: "Alarmlar / Fiyat Uyarıları",
     rail_accounts_hover: "Çok Hesaplı MT5 Bağlantıları (Eşzamanlı İşlem)",
     rail_guardian_hover: "Guardian (Hesap Zarar Koruması)",
+    rail_agenda_hover: "Ajanda (Günlük K/Z Takvimi)",
+    drawer_agenda_title: "AJANDA",
+    rail_news_hover: "Haberler (Ekonomik Takvim)",
+    drawer_news_title: "HABERLER",
 
     drawer_watchlist_title: "İZLEME LİSTESİ",
     drawer_drawings_title: "ÇİZİMLER",
+    drawer_indicators_title: "GÖSTERGELER",
+    indicators_under_construction: "Yapım aşamasında",
     drawer_alarms_title: "ALARMLAR",
     drawer_accounts_title: "ÇOK HESAP",
     drawer_guardian_title: "GUARDIAN",
@@ -714,6 +969,9 @@ pub struct SettingsStrings {
     pub theme_heading: &'static str,
     pub theme_dark_label: &'static str,
     pub theme_light_label: &'static str,
+    pub font_label: &'static str,
+    pub font_default: &'static str,
+    pub font_size_label: &'static str,
     pub language_heading: &'static str,
     pub chart_indicators_heading: &'static str,
     pub style_label: &'static str,
@@ -726,8 +984,6 @@ pub struct SettingsStrings {
     pub renko_auto_hint: &'static str,
     pub show_grid: &'static str,
     pub show_volume: &'static str,
-    pub show_ema20: &'static str,
-    pub show_ema50: &'static str,
     pub show_trade_lines: &'static str,
     pub show_chart_ohlc: &'static str,
     pub show_chart_bid_ask: &'static str,
@@ -741,6 +997,8 @@ pub struct SettingsStrings {
     pub auto_scroll: &'static str,
     pub chart_shift: &'static str,
     pub workspace_panels_heading: &'static str,
+    pub chart_tabs_heading: &'static str,
+    pub tab_size_label: &'static str,
     pub top_toolbar: &'static str,
     pub left_drawing_toolbar: &'static str,
     pub bottom_status_bar: &'static str,
@@ -766,6 +1024,9 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     theme_heading: "Theme",
     theme_dark_label: "Dark",
     theme_light_label: "Light",
+    font_label: "Font:",
+    font_default: "egui Default",
+    font_size_label: "Font Size:",
     language_heading: "Language",
     chart_indicators_heading: "Chart & Indicators",
     style_label: "Style:",
@@ -778,8 +1039,6 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     renko_auto_hint: "(0 = Auto)",
     show_grid: "Show Grid",
     show_volume: "Show Volume",
-    show_ema20: "Show EMA 20",
-    show_ema50: "Show EMA 50",
     show_trade_lines: "Show Order / Position Lines",
     show_chart_ohlc: "Show OHLCV in Chart Header",
     show_chart_bid_ask: "Show Bid/Ask/Spread in Chart Header",
@@ -793,6 +1052,8 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     auto_scroll: "Auto Scroll",
     chart_shift: "Chart Shift",
     workspace_panels_heading: "Workspace Panels",
+    chart_tabs_heading: "Chart tabs",
+    tab_size_label: "Size",
     top_toolbar: "Top Toolbar",
     left_drawing_toolbar: "Left Drawing Toolbar",
     bottom_status_bar: "Bottom Status Bar",
@@ -818,6 +1079,9 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     theme_heading: "Tema",
     theme_dark_label: "Koyu",
     theme_light_label: "Açık",
+    font_label: "Yazı Tipi:",
+    font_default: "egui Varsayılanı",
+    font_size_label: "Yazı Boyutu:",
     language_heading: "Dil",
     chart_indicators_heading: "Grafik ve Göstergeler",
     style_label: "Stil:",
@@ -830,8 +1094,6 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     renko_auto_hint: "(0 = Oto)",
     show_grid: "Izgarayı Göster",
     show_volume: "Hacmi Göster",
-    show_ema20: "EMA 20'yi Göster",
-    show_ema50: "EMA 50'yi Göster",
     show_trade_lines: "Emir / Pozisyon Çizgilerini Göster",
     show_chart_ohlc: "Grafik Başlığında OHLCV Göster",
     show_chart_bid_ask: "Grafik Başlığında Alış/Satış/Spread Göster",
@@ -845,6 +1107,8 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     auto_scroll: "Otomatik Kaydırma",
     chart_shift: "Grafik Kayması",
     workspace_panels_heading: "Çalışma Alanı Panelleri",
+    chart_tabs_heading: "Grafik sekmeleri",
+    tab_size_label: "Boyut",
     top_toolbar: "Üst Araç Çubuğu",
     left_drawing_toolbar: "Sol Çizim Araç Çubuğu",
     bottom_status_bar: "Alt Durum Çubuğu",
@@ -888,7 +1152,7 @@ const ABOUT_EN: AboutStrings = AboutStrings {
     heading_version: "Advanced Meta UI v0.1.0",
     subtitle: "Native Rust (eframe/egui) MetaTrader 5 Desktop Workspace",
     bullet_ipc: "• Native Rust Named Pipe IPC to MetaTrader 5 with automatic Python fallback",
-    bullet_m45: "• Synthetic M45 timeframe aggregated cleanly from M15 bars",
+    bullet_m45: "• Synthetic 45m timeframe aggregated cleanly from 15m bars",
     bullet_sltp_drag: "• Interactive SL / TP line dragging & entry-to-stop creation",
     broker_line_masked: "Broker: ••••• | Account #•••• | •••••",
 };
@@ -898,7 +1162,7 @@ const ABOUT_TR: AboutStrings = AboutStrings {
     heading_version: "Advanced Meta UI v0.1.0",
     subtitle: "Yerel Rust (eframe/egui) MetaTrader 5 Masaüstü Çalışma Alanı",
     bullet_ipc: "• MetaTrader 5'e otomatik Python yedeklemeli yerel Rust Named Pipe IPC bağlantısı",
-    bullet_m45: "• M15 barlarından temiz şekilde birleştirilmiş sentetik M45 zaman dilimi",
+    bullet_m45: "• 15m barlarından temiz şekilde birleştirilmiş sentetik 45m zaman dilimi",
     bullet_sltp_drag: "• Etkileşimli SL / TP çizgisi sürükleme ve girişten zarar durdura oluşturma",
     broker_line_masked: "Broker: ••••• | Hesap #•••• | •••••",
 };
@@ -1321,6 +1585,11 @@ pub struct WatchlistStrings {
     pub add_hint: &'static str,
     pub empty_hint: &'static str,
     pub market_watch_matches: &'static str,
+    pub col_symbol: &'static str,
+    pub col_bid: &'static str,
+    pub col_ask: &'static str,
+    pub col_spread: &'static str,
+    pub col_change: &'static str,
 }
 
 const WATCHLIST_EN: WatchlistStrings = WatchlistStrings {
@@ -1328,6 +1597,11 @@ const WATCHLIST_EN: WatchlistStrings = WatchlistStrings {
     add_hint: "Add (e.g. US30)",
     empty_hint: "Watchlist empty. Add a symbol above.",
     market_watch_matches: "Market Watch Matches:",
+    col_symbol: "Symbol",
+    col_bid: "Bid",
+    col_ask: "Ask",
+    col_spread: "Spread",
+    col_change: "Chg %",
 };
 
 const WATCHLIST_TR: WatchlistStrings = WatchlistStrings {
@@ -1335,6 +1609,11 @@ const WATCHLIST_TR: WatchlistStrings = WatchlistStrings {
     add_hint: "Ekle (örn. US30)",
     empty_hint: "İzleme listesi boş. Yukarıdan bir sembol ekleyin.",
     market_watch_matches: "Piyasa Gözlemi Eşleşmeleri:",
+    col_symbol: "Sembol",
+    col_bid: "Alış",
+    col_ask: "Satış",
+    col_spread: "Spread",
+    col_change: "Değ. %",
 };
 
 /// "Remove {sym} from watchlist" hover text.
@@ -1383,6 +1662,12 @@ pub struct AlarmsStrings {
     pub sound_toggle_hover: &'static str,
     pub test_sound_btn: &'static str,
     pub test_sound_hover: &'static str,
+    pub hide_triggered: &'static str,
+    pub show_line: &'static str,
+    pub line_style: &'static str,
+    pub line_width: &'static str,
+    pub line_color: &'static str,
+    pub theme_default: &'static str,
     pub no_alarms_hint: &'static str,
     pub delete_alarm_hover: &'static str,
     pub armed_label: &'static str,
@@ -1400,6 +1685,12 @@ const ALARMS_EN: AlarmsStrings = AlarmsStrings {
     sound_toggle_hover: "Toggle alarm notification sound",
     test_sound_btn: "Test Sound",
     test_sound_hover: "Play alarm chime",
+    hide_triggered: "Hide alarm from the chart if triggered",
+    show_line: "Draw alarm line on the chart",
+    line_style: "Line style",
+    line_width: "Line width",
+    line_color: "Custom color",
+    theme_default: "Theme default",
     no_alarms_hint: "No alarms configured.",
     delete_alarm_hover: "Delete alarm",
     armed_label: "Armed",
@@ -1417,6 +1708,12 @@ const ALARMS_TR: AlarmsStrings = AlarmsStrings {
     sound_toggle_hover: "Alarm bildirim sesini aç/kapat",
     test_sound_btn: "Sesi Test Et",
     test_sound_hover: "Alarm sesini çal",
+    hide_triggered: "Tetiklenen alarmı grafikte gizle",
+    show_line: "Grafikte alarm çizgisi çiz",
+    line_style: "Çizgi tipi",
+    line_width: "Çizgi kalınlığı",
+    line_color: "Özel renk",
+    theme_default: "Tema varsayılanı",
     no_alarms_hint: "Yapılandırılmış alarm yok.",
     delete_alarm_hover: "Alarmı sil",
     armed_label: "Aktif",
@@ -2319,6 +2616,9 @@ pub struct SetupMenuStrings {
     pub place_orders_btn: &'static str,
     pub delete_setup_btn: &'static str,
     pub fetching_symbol_info: &'static str,
+    pub type_label: &'static str,
+    pub lot: &'static str,
+    pub lot_size_label: &'static str,
 }
 
 const SETUP_MENU_EN: SetupMenuStrings = SetupMenuStrings {
@@ -2339,6 +2639,9 @@ const SETUP_MENU_EN: SetupMenuStrings = SetupMenuStrings {
     place_orders_btn: "Place Order(s)",
     delete_setup_btn: "Delete Setup",
     fetching_symbol_info: "Fetching symbol info...",
+    type_label: "Type:",
+    lot: "Lot",
+    lot_size_label: "Lot Size",
 };
 const SETUP_MENU_TR: SetupMenuStrings = SetupMenuStrings {
     new_order_f9: "Yeni Emir (F9)",
@@ -2358,6 +2661,9 @@ const SETUP_MENU_TR: SetupMenuStrings = SetupMenuStrings {
     place_orders_btn: "Emir(leri) Gönder",
     delete_setup_btn: "Kurulumu Sil",
     fetching_symbol_info: "Sembol bilgisi alınıyor...",
+    type_label: "Tür:",
+    lot: "Lot",
+    lot_size_label: "Lot Büyüklüğü",
 };
 
 /// "Pause Alarm ({price})" context-menu item.
@@ -2392,14 +2698,6 @@ pub fn add_alarm_at_label(lang: Language, price: &str) -> String {
     }
 }
 
-/// Setup-tool computed summary: "Lot {lot}  •  Risk ${risk}  •  Reward ${reward}".
-pub fn setup_summary_line(lang: Language, lot: f64, risk: f64, reward: f64) -> String {
-    match lang {
-        Language::English => format!("Lot {lot:.2}  •  Risk ${risk:.2}  •  Reward ${reward:.2}"),
-        Language::Turkish => format!("Lot {lot:.2}  •  Risk ${risk:.2}  •  Kazanç ${reward:.2}"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Left drawing toolbar (src/drawings.rs)
 // ---------------------------------------------------------------------------
@@ -2408,6 +2706,24 @@ pub fn setup_summary_line(lang: Language, lot: f64, risk: f64, reward: f64) -> S
 pub fn drawing_tool_label(lang: Language, tool: crate::drawings::DrawingTool) -> &'static str {
     use crate::drawings::DrawingTool;
     match (lang, tool) {
+        (Language::English, DrawingTool::ExtendedLine) => "Extended Line",
+        (Language::English, DrawingTool::HorizontalRay) => "Horizontal Ray",
+        (Language::English, DrawingTool::CrossLine) => "Cross Line",
+        (Language::English, DrawingTool::FibExtension) => "Fibonacci Extension",
+        (Language::English, DrawingTool::PriceRange) => "Price Range",
+        (Language::English, DrawingTool::Ellipse) => "Ellipse",
+        (Language::English, DrawingTool::Triangle) => "Triangle",
+        (Language::English, DrawingTool::ArrowLine) => "Arrow",
+        (Language::English, DrawingTool::TextNote) => "Text Note",
+        (Language::Turkish, DrawingTool::ExtendedLine) => "Uzatılmış Çizgi",
+        (Language::Turkish, DrawingTool::HorizontalRay) => "Yatay Işın",
+        (Language::Turkish, DrawingTool::CrossLine) => "Artı Çizgi",
+        (Language::Turkish, DrawingTool::FibExtension) => "Fibonacci Uzantısı",
+        (Language::Turkish, DrawingTool::PriceRange) => "Fiyat Aralığı",
+        (Language::Turkish, DrawingTool::Ellipse) => "Elips",
+        (Language::Turkish, DrawingTool::Triangle) => "Üçgen",
+        (Language::Turkish, DrawingTool::ArrowLine) => "Ok",
+        (Language::Turkish, DrawingTool::TextNote) => "Metin Notu",
         (Language::English, DrawingTool::Cursor) => "Crosshair / Select (Esc)",
         (Language::English, DrawingTool::TrendLine) => "Trend Line",
         (Language::English, DrawingTool::Ray) => "Ray",
@@ -2432,10 +2748,34 @@ pub fn drawing_tool_label(lang: Language, tool: crate::drawings::DrawingTool) ->
         (Language::Turkish, DrawingTool::Measure) => "Ölçüm / Cetvel",
         (Language::Turkish, DrawingTool::LongSetup) => "Long Kurulum",
         (Language::Turkish, DrawingTool::ShortSetup) => "Short Kurulum",
+        (Language::English, DrawingTool::Highlighter) => "Highlighter",
+        (Language::English, DrawingTool::Callout) => "Callout",
+        (Language::Turkish, DrawingTool::Highlighter) => "Vurgulayıcı",
+        (Language::Turkish, DrawingTool::Callout) => "Açıklama Balonu",
     }
 }
 
+/// Flyout header of each `drawings::TOOL_GROUPS` entry, in the same order.
+pub fn drawing_group_name(lang: Language, group: usize) -> &'static str {
+    let names = match lang {
+        Language::English => {
+            ["Lines", "Fibonacci", "Shapes", "Brushes", "Text", "Forecast & Measure"]
+        }
+        Language::Turkish => {
+            ["Çizgiler", "Fibonacci", "Şekiller", "Fırçalar", "Metin", "Tahmin ve Ölçüm"]
+        }
+    };
+    names[group]
+}
+
 /// "Stay in Drawing Mode (Lock Tool)" hover text.
+pub fn drawing_note_default(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Text",
+        Language::Turkish => "Metin",
+    }
+}
+
 pub fn drawing_lock_tool_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Stay in Drawing Mode (Lock Tool)",
@@ -2489,6 +2829,23 @@ pub fn drawing_magnet_hover(lang: Language, currently_on: bool) -> &'static str 
     }
 }
 
+pub fn transparency_hover(lang: Language, currently_on: bool) -> &'static str {
+    match (lang, currently_on) {
+        (Language::English, true) => "Transparency: ON (right-click for options)",
+        (Language::English, false) => "Transparency: OFF (right-click for options)",
+        (Language::Turkish, true) => "Saydamlık: AÇIK (seçenekler için sağ tık)",
+        (Language::Turkish, false) => "Saydamlık: KAPALI (seçenekler için sağ tık)",
+    }
+}
+
+/// Mode toggle, opacity slider, click-through.
+pub fn transparency_menu_labels(lang: Language) -> [&'static str; 3] {
+    match lang {
+        Language::English => ["Transparency (on top)", "Opacity", "Click-Through (Ctrl+Shift+F12)"],
+        Language::Turkish => ["Saydamlık (üstte)", "Opaklık", "Tıklama Geçişi (Ctrl+Shift+F12)"],
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Copy Trader plugin lifecycle (src/app/copy_trader.rs)
 // ---------------------------------------------------------------------------
@@ -2498,26 +2855,6 @@ pub fn copy_trader_activated_msg(lang: Language) -> &'static str {
     match lang {
         Language::English => "Copy Trader activated.",
         Language::Turkish => "Copy Trader etkinleştirildi.",
-    }
-}
-
-/// "Failed to launch copy_trader.exe: {err}"
-pub fn copy_trader_launch_failed_msg(lang: Language, err: &str) -> String {
-    match lang {
-        Language::English => format!("Failed to launch copy_trader.exe: {err}"),
-        Language::Turkish => format!("copy_trader.exe başlatılamadı: {err}"),
-    }
-}
-
-/// "copy_trader.exe not found. Build it once with `cargo build -p copy_trader --release`."
-pub fn copy_trader_not_found_msg(lang: Language) -> &'static str {
-    match lang {
-        Language::English => {
-            "copy_trader.exe not found. Build it once with `cargo build -p copy_trader --release`."
-        }
-        Language::Turkish => {
-            "copy_trader.exe bulunamadı. `cargo build -p copy_trader --release` ile bir kez derleyin."
-        }
     }
 }
 
@@ -2580,6 +2917,41 @@ pub fn chart_close_section_hover(lang: Language) -> &'static str {
 }
 
 /// "Retry Load" button shown over an empty/errored chart.
+pub fn quick_order_open_hover(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Quick Order",
+        Language::Turkish => "Hızlı Emir",
+    }
+}
+
+pub fn quick_order_close_hover(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Collapse Quick Order",
+        Language::Turkish => "Hızlı Emri daralt",
+    }
+}
+
+pub fn quick_order_lots_hover(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "Lot size (drag or type)",
+        Language::Turkish => "Lot miktarı (sürükleyin veya yazın)",
+    }
+}
+
+pub fn quick_order_sell(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "SELL",
+        Language::Turkish => "SAT",
+    }
+}
+
+pub fn quick_order_buy(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "BUY",
+        Language::Turkish => "AL",
+    }
+}
+
 pub fn chart_retry_load_btn(lang: Language) -> &'static str {
     match lang {
         Language::English => "Retry Load",
@@ -2692,10 +3064,30 @@ pub const ENGLISH: Strings = Strings {
     watchlist: WATCHLIST_EN,
     alarms: ALARMS_EN,
     guardian: GUARDIAN_EN,
+    agenda: AGENDA_EN,
+    news: NEWS_EN,
     toolbox: TOOLBOX_EN,
     events: EVENTS_EN,
     setup_menu: SETUP_MENU_EN,
     tags: TAGS_EN,
+    symbol_search: SymbolSearchStrings {
+        title: "Symbol Search",
+        hint: "Type a symbol...",
+        no_matches: "No matching symbols",
+        current: "CURRENT",
+        navigate: "Navigate",
+        switch: "Switch",
+        close: "Close",
+    },
+    timeframe_search: TimeframeSearchStrings {
+        title: "Change Interval",
+        unsupported: "not supported",
+        minute: ("minute", "minutes"),
+        hour: ("hour", "hours"),
+        day: ("day", "days"),
+        week: ("week", "weeks"),
+        month: ("month", "months"),
+    },
 };
 
 pub const TURKISH: Strings = Strings {
@@ -2708,10 +3100,30 @@ pub const TURKISH: Strings = Strings {
     watchlist: WATCHLIST_TR,
     alarms: ALARMS_TR,
     guardian: GUARDIAN_TR,
+    agenda: AGENDA_TR,
+    news: NEWS_TR,
     toolbox: TOOLBOX_TR,
     events: EVENTS_TR,
     setup_menu: SETUP_MENU_TR,
     tags: TAGS_TR,
+    symbol_search: SymbolSearchStrings {
+        title: "Sembol Arama",
+        hint: "Sembol yazın...",
+        no_matches: "Eşleşen sembol yok",
+        current: "AKTİF",
+        navigate: "Gezin",
+        switch: "Geçiş Yap",
+        close: "Kapat",
+    },
+    timeframe_search: TimeframeSearchStrings {
+        title: "Zaman Dilimi",
+        unsupported: "desteklenmiyor",
+        minute: ("dakika", "dakika"),
+        hour: ("saat", "saat"),
+        day: ("gün", "gün"),
+        week: ("hafta", "hafta"),
+        month: ("ay", "ay"),
+    },
 };
 
 #[cfg(test)]

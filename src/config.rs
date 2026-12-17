@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::chart::{normalize_split_weights, ChartLayout, ChartStyle, MAX_BAR_SPACING, MIN_BAR_SPACING};
-use crate::drawings::DrawingGeometry;
+use crate::drawings::{
+    DrawingGeometry, DrawingStyle, DrawingTool, TimeframeVisibility, ToolDrawingDefaults,
+};
 use crate::multi_account::BroadcastLotMode;
 use crate::protocol::{BridgeMode, Timeframe};
 use crate::theme::{load_theme, AppTheme, CustomThemeConfig};
@@ -17,9 +19,50 @@ pub enum RightDrawerTab {
     #[default]
     Watchlist,
     Drawings,
+    Indicators,
     Alarms,
     Accounts,
     Guardian,
+    Agenda,
+    News,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(from = "String")]
+pub enum NewsSource {
+    #[default]
+    ForexFactory,
+    TradingView,
+    FxStreet,
+}
+
+impl NewsSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ForexFactory => "ForexFactory",
+            Self::TradingView => "TradingView",
+            Self::FxStreet => "FXStreet",
+        }
+    }
+}
+
+/// Removed (`Investing`) or unknown sources must not make the whole config fail to load.
+impl From<String> for NewsSource {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "TradingView" => Self::TradingView,
+            "FxStreet" => Self::FxStreet,
+            _ => Self::ForexFactory,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NewsImpact {
+    High,
+    Medium,
+    Low,
+    Holiday,
 }
 
 /// Overall Guardian behavior when a limit is breached: Warning just flags it,
@@ -152,6 +195,10 @@ pub struct SavedDrawing {
     pub geometry: DrawingGeometry,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub style: DrawingStyle,
+    #[serde(default)]
+    pub visibility: TimeframeVisibility,
 }
 
 impl Default for SavedDrawing {
@@ -160,6 +207,8 @@ impl Default for SavedDrawing {
             color: [56, 189, 248, 255],
             geometry: DrawingGeometry::HorizontalLine { price: 0.0 },
             group: None,
+            style: DrawingStyle::default(),
+            visibility: TimeframeVisibility::default(),
         }
     }
 }
@@ -221,7 +270,7 @@ pub struct ChartTabConfig {
 impl Default for ChartTabConfig {
     fn default() -> Self {
         Self {
-            name: "Group 1".into(),
+            name: String::new(),
             chart_layout: ChartLayout::Single,
             chart_row_weights: vec![1.0],
             chart_col_weights: vec![vec![1.0]],
@@ -232,9 +281,86 @@ impl Default for ChartTabConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FontPreset {
+    #[default]
+    #[serde(alias = "SharpClassic")]
+    Tahoma,
+    #[serde(alias = "ModernUi")]
+    SegoeUi,
+    #[serde(alias = "ArialClean")]
+    Arial,
+    Consolas,
+    #[serde(alias = "PixelTerminal")]
+    LucidaConsole,
+    EguiDefault,
+}
+
+impl FontPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Tahoma,
+        Self::SegoeUi,
+        Self::Arial,
+        Self::Consolas,
+        Self::LucidaConsole,
+        Self::EguiDefault,
+    ];
+
+    /// File name in the Windows font folder; `None` = egui's own.
+    pub fn file(self) -> Option<&'static str> {
+        match self {
+            Self::Tahoma => Some("tahoma.ttf"),
+            Self::SegoeUi => Some("segoeui.ttf"),
+            Self::Arial => Some("arial.ttf"),
+            Self::Consolas => Some("consola.ttf"),
+            Self::LucidaConsole => Some("lucon.ttf"),
+            Self::EguiDefault => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TimeframeBarMode {
+    /// A row of buttons.
+    #[default]
+    Normal,
+    /// One button that drops down a vertical list.
+    Small,
+}
+
+/// Canonicalizes, sorts by duration and dedupes; an empty list becomes the default.
+pub fn normalize_timeframes(list: &mut Vec<Timeframe>) {
+    // The label round-trip maps hand-edited `Custom` entries to native ones and drops bad counts.
+    *list = list.iter().filter_map(|t| Timeframe::from_label(t.as_str())).collect();
+    list.sort_by_key(|t| (t.seconds(), t.months().is_some(), t.as_str()));
+    list.dedup();
+    if list.is_empty() {
+        *list = Timeframe::ALL.to_vec();
+    }
+}
+
+/// Removes `tf` if listed (never the last one), else adds it.
+pub fn toggle_timeframe(list: &mut Vec<Timeframe>, tf: Timeframe) {
+    if !list.contains(&tf) {
+        list.push(tf);
+        normalize_timeframes(list);
+    } else if list.len() > 1 {
+        list.retain(|&t| t != tf);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
+    pub top_bar_timeframes: Vec<Timeframe>,
+    pub timeframe_bar_mode: TimeframeBarMode,
+    #[serde(default)]
+    pub font_preset: FontPreset,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    /// Chart tab size: the width in points; height and font scale with it.
+    #[serde(default = "default_tab_size")]
+    pub tab_size: f32,
     #[serde(default)]
     pub chart_tabs: Vec<ChartTabConfig>,
     #[serde(default)]
@@ -281,6 +407,7 @@ pub struct WorkspaceConfig {
     pub custom_theme: CustomThemeConfig,
     pub language: crate::i18n::Language,
     pub alarm_sound: bool,
+    pub alarm_display: crate::toolbox::AlarmDisplay,
     pub show_toolbar: bool,
     pub show_drawing_toolbar: bool,
     pub show_status_bar: bool,
@@ -317,6 +444,19 @@ pub struct WorkspaceConfig {
     pub window_opacity: f32,
     #[serde(default = "default_magnifier_diameter")]
     pub magnifier_diameter: f32,
+    /// Magnifier lower timeframe chosen per chart timeframe; no entry means Auto.
+    /// Keyed by `Timeframe::as_str` because a `Custom` timeframe can't be a JSON map key.
+    #[serde(default)]
+    pub magnifier_ltf_by_tf: std::collections::BTreeMap<String, Timeframe>,
+    #[serde(default)]
+    pub favorite_tools: Vec<DrawingTool>,
+    /// Color, line and visibility last chosen for each drawing tool.
+    #[serde(default)]
+    pub tool_defaults: std::collections::BTreeMap<DrawingTool, ToolDrawingDefaults>,
+    #[serde(default)]
+    pub show_favorites_bar: bool,
+    #[serde(default)]
+    pub favorites_bar_vertical: bool,
 
     /// Whether the detached Copy Trader plugin process should be running; when true,
     /// it's relaunched minimized-to-tray every time Advanced Meta UI starts.
@@ -327,11 +467,27 @@ pub struct WorkspaceConfig {
     /// Per-terminal toggle of which multi-account slots are guarded by Guardian
     /// (missing keys default to guarded = true).
     pub guardian_accounts: HashMap<String, bool>,
+
+    pub news_source: NewsSource,
+    pub news_show_high: bool,
+    pub news_show_medium: bool,
+    pub news_show_low: bool,
+    #[serde(default)]
+    pub news_show_past: bool,
+    pub news_show_on_chart: bool,
+    pub news_sound_alert: bool,
+    /// Last observed broker server time minus UTC, for chart news markers.
+    pub news_server_offset_sec: i64,
 }
 
 impl Default for WorkspaceConfig {
     fn default() -> Self {
         Self {
+            top_bar_timeframes: Timeframe::ALL.to_vec(),
+            timeframe_bar_mode: TimeframeBarMode::Normal,
+            font_preset: FontPreset::default(),
+            font_size: default_font_size(),
+            tab_size: default_tab_size(),
             chart_tabs: Vec::new(),
             active_chart_tab: 0,
             chart_layout: ChartLayout::Single,
@@ -365,11 +521,12 @@ impl Default for WorkspaceConfig {
             custom_theme: CustomThemeConfig::default(),
             language: crate::i18n::Language::default(),
             alarm_sound: true,
+            alarm_display: Default::default(),
             show_toolbar: true,
             show_drawing_toolbar: true,
             show_status_bar: true,
             right_drawer: RightDrawerTab::Watchlist,
-            right_drawer_width: 250.0,
+            right_drawer_width: 340.0,
             wide_mode: false,
             wide_mode_hide_top: true,
             wide_mode_hide_left: true,
@@ -388,11 +545,32 @@ impl Default for WorkspaceConfig {
             always_on_top: false,
             window_opacity: default_window_opacity(),
             magnifier_diameter: default_magnifier_diameter(),
+            magnifier_ltf_by_tf: Default::default(),
+            favorite_tools: Vec::new(),
+            tool_defaults: Default::default(),
+            show_favorites_bar: false,
+            favorites_bar_vertical: false,
             copy_trader_activated: false,
             guardian_config: GuardianConfig::default(),
             guardian_accounts: HashMap::new(),
+            news_source: NewsSource::default(),
+            news_show_high: true,
+            news_show_medium: true,
+            news_show_low: true,
+            news_show_past: false,
+            news_show_on_chart: true,
+            news_sound_alert: true,
+            news_server_offset_sec: 0,
         }
     }
+}
+
+fn default_font_size() -> f32 {
+    12.5
+}
+
+fn default_tab_size() -> f32 {
+    120.0
 }
 
 fn default_window_opacity() -> f32 {
@@ -410,6 +588,25 @@ pub fn workspace_file_path() -> PathBuf {
         return dir.join("workspace.json");
     }
     std::env::temp_dir().join("advanced_meta_ui_workspace.json")
+}
+
+/// The saved magnifier choice for `chart_tf`, ignored unless it is actually lower.
+pub fn magnifier_override(
+    saved: &std::collections::BTreeMap<String, Timeframe>,
+    chart_tf: Timeframe,
+) -> Option<Timeframe> {
+    saved
+        .get(chart_tf.as_str())
+        .copied()
+        .filter(|ltf| ltf.seconds() < chart_tf.seconds())
+}
+
+/// Lower timeframe the magnifier shows on a `chart_tf` chart; `None` at the floor (M1).
+pub fn magnifier_ltf(
+    saved: &std::collections::BTreeMap<String, Timeframe>,
+    chart_tf: Timeframe,
+) -> Option<Timeframe> {
+    magnifier_override(saved, chart_tf).or_else(|| chart_tf.one_step_lower())
 }
 
 fn sanitize_pane_config(pane: &mut PaneConfig) {
@@ -431,10 +628,7 @@ fn sanitize_pane_config(pane: &mut PaneConfig) {
     }
 }
 
-fn sanitize_chart_tab(tab: &mut ChartTabConfig, fallback_idx: usize) {
-    if tab.name.trim().is_empty() {
-        tab.name = format!("Group {}", fallback_idx + 1);
-    }
+fn sanitize_chart_tab(tab: &mut ChartTabConfig) {
     if tab.panes.is_empty() {
         tab.panes.push(PaneConfig::default());
     }
@@ -473,10 +667,14 @@ fn sanitize_chart_tab(tab: &mut ChartTabConfig, fallback_idx: usize) {
         tab.layout_panes.truncate(9);
     }
     tab.active_pane = tab.active_pane.min(tab.panes.len() - 1);
+    if tab.name.trim().is_empty() {
+        tab.name = tab.panes[tab.active_pane].symbol.clone();
+    }
 }
 
 impl WorkspaceConfig {
     pub fn sanitize(&mut self) {
+        normalize_timeframes(&mut self.top_bar_timeframes);
         if self.panes.is_empty() {
             self.panes.push(PaneConfig::default());
         }
@@ -516,6 +714,14 @@ impl WorkspaceConfig {
         if self.layout_panes.len() > 9 {
             self.layout_panes.truncate(9);
         }
+        if !self.font_size.is_finite() {
+            self.font_size = default_font_size();
+        }
+        self.font_size = self.font_size.clamp(10.0, 18.0);
+        if !self.tab_size.is_finite() {
+            self.tab_size = default_tab_size();
+        }
+        self.tab_size = self.tab_size.clamp(60.0, 240.0);
         if !self.window_opacity.is_finite() {
             self.window_opacity = default_window_opacity();
         } else {
@@ -529,7 +735,7 @@ impl WorkspaceConfig {
         self.active_pane = self.active_pane.min(self.panes.len() - 1);
         if self.chart_tabs.is_empty() {
             self.chart_tabs.push(ChartTabConfig {
-                name: "Group 1".into(),
+                name: String::new(),
                 chart_layout: self.chart_layout,
                 chart_row_weights: self.chart_row_weights.clone(),
                 chart_col_weights: self.chart_col_weights.clone(),
@@ -542,8 +748,8 @@ impl WorkspaceConfig {
         if self.chart_tabs.len() > 24 {
             self.chart_tabs.truncate(24);
         }
-        for (idx, tab) in self.chart_tabs.iter_mut().enumerate() {
-            sanitize_chart_tab(tab, idx);
+        for tab in &mut self.chart_tabs {
+            sanitize_chart_tab(tab);
         }
         self.active_chart_tab = self.active_chart_tab.min(self.chart_tabs.len() - 1);
         if self.order_volume.trim().is_empty() {
@@ -552,8 +758,12 @@ impl WorkspaceConfig {
         if !self.renko_brick_size.is_finite() || self.renko_brick_size < 0.0 {
             self.renko_brick_size = 0.0;
         }
-        if !self.right_drawer_width.is_finite() {
-            self.right_drawer_width = 250.0;
+        // 250/295 were the old defaults; move untouched installs to the width that fits all 5 columns.
+        if !self.right_drawer_width.is_finite()
+            || self.right_drawer_width == 250.0
+            || self.right_drawer_width == 295.0
+        {
+            self.right_drawer_width = 340.0;
         }
         self.right_drawer_width = self.right_drawer_width.clamp(110.0, 900.0);
         if !self.chart_hover_deadzone_px.is_finite() {
@@ -602,6 +812,8 @@ impl WorkspaceConfig {
             Err(_) => WorkspaceConfig::default(),
         };
         cfg.sanitize();
+        // Every launch starts as a normal window; `window_opacity` is kept for the next toggle.
+        cfg.always_on_top = false;
         cfg
     }
 
@@ -638,6 +850,20 @@ mod tests {
     use crate::drawings::ChartPoint;
 
     #[test]
+    fn tab_size_defaults_and_roundtrips() {
+        let mut cfg: WorkspaceConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.tab_size, default_tab_size());
+        cfg.tab_size = 175.0;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: WorkspaceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.tab_size, 175.0);
+        cfg.tab_size = 9999.0;
+        cfg.sanitize();
+        assert_eq!(cfg.tab_size, 240.0);
+        assert_eq!(cfg.chart_tabs[0].name, "EURUSD");
+    }
+
+    #[test]
     fn workspace_config_roundtrip_preserves_charts_and_multi_account() {
         let mut drawings = HashMap::new();
         drawings.insert(
@@ -655,6 +881,7 @@ mod tests {
                     },
                 },
                 group: None,
+                ..Default::default()
             }],
         );
 
@@ -663,6 +890,9 @@ mod tests {
         multi_enabled.insert(r"C:\MT5_B\terminal64.exe".to_string(), false);
 
         let cfg = WorkspaceConfig {
+            font_preset: FontPreset::SegoeUi,
+            font_size: 15.5,
+            tab_size: 180.0,
             chart_tabs: Vec::new(),
             active_chart_tab: 0,
             chart_layout: ChartLayout::TwoColumns,
@@ -734,6 +964,13 @@ mod tests {
             custom_theme: CustomThemeConfig::default(),
             language: crate::i18n::Language::Turkish,
             alarm_sound: false,
+            alarm_display: crate::toolbox::AlarmDisplay {
+                show_line: true,
+                line_style: Some(crate::theme::LineStyle::Dotted),
+                line_color: Some([1, 2, 3, 255]),
+                line_width: 2.5,
+                hide_triggered: true,
+            },
             show_toolbar: false,
             show_drawing_toolbar: false,
             show_status_bar: true,
@@ -757,6 +994,11 @@ mod tests {
             always_on_top: false,
             window_opacity: default_window_opacity(),
             magnifier_diameter: default_magnifier_diameter(),
+            magnifier_ltf_by_tf: Default::default(),
+            favorite_tools: Vec::new(),
+            tool_defaults: Default::default(),
+            show_favorites_bar: false,
+            favorites_bar_vertical: false,
             copy_trader_activated: true,
             guardian_config: GuardianConfig {
                 enabled: true,
@@ -774,6 +1016,16 @@ mod tests {
                 monitor_multi_accounts: true,
             },
             guardian_accounts: HashMap::new(),
+            news_source: NewsSource::TradingView,
+            news_show_high: true,
+            news_show_medium: false,
+            news_show_low: false,
+            news_show_past: true,
+            news_show_on_chart: false,
+            news_sound_alert: false,
+            news_server_offset_sec: 7200,
+            top_bar_timeframes: vec![Timeframe::M15, Timeframe::H1],
+            timeframe_bar_mode: TimeframeBarMode::Small,
         };
 
         let tmp_dir = std::env::temp_dir().join("advanced_meta_ui_cfg_test");
@@ -785,6 +1037,10 @@ mod tests {
         let loaded = WorkspaceConfig::load_from_path(&tmp_file);
         let _ = fs::remove_file(&tmp_file);
 
+        assert_eq!(loaded.alarm_display, cfg.alarm_display);
+        // Configs saved before these options existed load with them off.
+        let old: WorkspaceConfig = serde_json::from_str("{\"chart_layout\":\"TwoColumns\"}").unwrap();
+        assert_eq!(old.alarm_display, Default::default());
         assert_eq!(loaded.chart_layout, ChartLayout::TwoColumns);
         assert_eq!(loaded.active_pane, 1);
         assert_eq!(loaded.panes.len(), 2);
@@ -820,6 +1076,8 @@ mod tests {
         assert_eq!(loaded.order_kind, OrderKind::Limit);
         assert_eq!(loaded.order_volume, "0.25");
         assert_eq!(loaded.theme, AppTheme::Light);
+        assert_eq!(loaded.font_preset, FontPreset::SegoeUi);
+        assert_eq!(loaded.font_size, 15.5);
         assert_eq!(loaded.language, crate::i18n::Language::Turkish);
         assert_eq!(loaded.right_drawer, RightDrawerTab::Accounts);
         assert!((loaded.right_drawer_width - 310.0).abs() < 1e-4);
@@ -853,6 +1111,54 @@ mod tests {
         assert_eq!(loaded.guardian_config.cooldown_minutes, 20);
         assert!(loaded.guardian_config.require_sl_enabled);
         assert!(loaded.guardian_config.protect_sl_enabled);
+    }
+
+    #[test]
+    fn news_show_on_chart_defaults_on_and_roundtrips() {
+        let old: WorkspaceConfig = serde_json::from_str("{}").unwrap();
+        assert!(old.news_show_on_chart);
+        for value in [true, false] {
+            let cfg = WorkspaceConfig { news_show_on_chart: value, ..Default::default() };
+            let json = serde_json::to_string(&cfg).unwrap();
+            let loaded: WorkspaceConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.news_show_on_chart, value);
+        }
+    }
+
+    #[test]
+    fn font_preset_roundtrips_and_defaults_when_missing() {
+        for preset in FontPreset::ALL {
+            let json = serde_json::to_string(&preset).unwrap();
+            assert_eq!(serde_json::from_str::<FontPreset>(&json).unwrap(), preset);
+        }
+        let old: WorkspaceConfig = serde_json::from_str(r#"{"show_grid":false}"#).unwrap();
+        assert_eq!(old.font_preset, FontPreset::Tahoma);
+        assert_eq!(old.font_size, 12.5);
+        assert!(!old.show_grid);
+        let new = WorkspaceConfig::default();
+        assert_eq!((new.font_preset, new.font_size), (FontPreset::Tahoma, 12.5));
+        for size in [10.5, 12.5, 13.0, 17.5] {
+            let mut cfg = WorkspaceConfig { font_size: size, ..Default::default() };
+            cfg.sanitize();
+            let json = serde_json::to_string(&cfg).unwrap();
+            let mut back: WorkspaceConfig = serde_json::from_str(&json).unwrap();
+            back.sanitize();
+            assert_eq!(back.font_size, size);
+        }
+        for (legacy, preset) in [
+            ("SharpClassic", FontPreset::Tahoma),
+            ("ModernUi", FontPreset::SegoeUi),
+            ("ArialClean", FontPreset::Arial),
+            ("PixelTerminal", FontPreset::LucidaConsole),
+        ] {
+            let json = format!("\"{legacy}\"");
+            assert_eq!(serde_json::from_str::<FontPreset>(&json).unwrap(), preset);
+        }
+        for (input, expected) in [(2.0, 10.0), (99.0, 18.0), (f32::NAN, 12.5)] {
+            let mut cfg = WorkspaceConfig { font_size: input, ..Default::default() };
+            cfg.sanitize();
+            assert_eq!(cfg.font_size, expected);
+        }
     }
 
     #[test]
@@ -910,5 +1216,204 @@ mod tests {
         assert_eq!(cfg.layout_panes.len(), 1);
         assert_eq!(cfg.layout_panes[0].0, ChartLayout::Single);
         assert_eq!(cfg.layout_panes[0].1[0].symbol, "BTCUSD");
+    }
+}
+
+/// The window overlay ("transparency") controls: pinned on top, alpha, click-through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlaySettings {
+    pub on: bool,
+    pub opacity: f32,
+    pub click_through: bool,
+}
+
+impl OverlaySettings {
+    /// The left-bar button: transparent and click-through together, or neither.
+    /// An opacity of 100% would look like nothing happened, so pick 70%.
+    pub fn toggled(mut self) -> Self {
+        self.on = !self.on;
+        self.click_through = self.on;
+        if self.on && self.opacity >= 0.999 {
+            self.opacity = 0.7;
+        }
+        self
+    }
+
+    /// The click-through shortcut and View menu item: turning it off leaves a normal window.
+    pub fn click_through_toggled(self) -> Self {
+        Self { on: self.click_through, ..self }.toggled()
+    }
+}
+
+/// Switches transparency off for good when the window regains focus.
+#[derive(Debug, Default)]
+pub struct OverlayFocus {
+    focused: bool,
+}
+
+impl OverlayFocus {
+    /// Turns `settings` off on focus return (opacity is kept) and returns what to
+    /// apply to the native window this frame.
+    pub fn update(&mut self, settings: &mut OverlaySettings, focused: bool) -> OverlaySettings {
+        // Only the transition: a change made while already focused stays on.
+        if focused && !self.focused {
+            settings.on = false;
+            settings.click_through = false;
+        }
+        self.focused = focused;
+        if settings.on {
+            *settings
+        } else {
+            OverlaySettings { opacity: 1.0, click_through: false, ..*settings }
+        }
+    }
+}
+
+#[cfg(test)]
+mod magnifier_tests {
+    use super::{magnifier_ltf, WorkspaceConfig};
+    use crate::protocol::{CustomTfUnit, Timeframe};
+
+    #[test]
+    fn saved_ltf_round_trips_and_survives_timeframe_switches() {
+        let custom = Timeframe::new(CustomTfUnit::Minutes, 7).unwrap();
+        let mut cfg = WorkspaceConfig::default();
+        cfg.magnifier_ltf_by_tf.insert("M45".into(), Timeframe::M5);
+        cfg.magnifier_ltf_by_tf.insert(custom.as_str().into(), Timeframe::M1);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let map = serde_json::from_str::<WorkspaceConfig>(&json).unwrap().magnifier_ltf_by_tf;
+
+        // M45 -> H1 -> back to M45.
+        assert_eq!(magnifier_ltf(&map, Timeframe::M45), Some(Timeframe::M5));
+        assert_eq!(magnifier_ltf(&map, Timeframe::H1), Timeframe::H1.one_step_lower());
+        assert_eq!(magnifier_ltf(&map, Timeframe::M45), Some(Timeframe::M5));
+        assert_eq!(magnifier_ltf(&map, custom), Some(Timeframe::M1));
+        assert_eq!(magnifier_ltf(&map, Timeframe::M1), None);
+    }
+
+    #[test]
+    fn missing_field_loads_empty_and_non_lower_entry_is_ignored() {
+        let mut json = serde_json::to_value(WorkspaceConfig::default()).unwrap();
+        json.as_object_mut().unwrap().remove("magnifier_ltf_by_tf");
+        let mut cfg: WorkspaceConfig = serde_json::from_value(json).unwrap();
+        assert!(cfg.magnifier_ltf_by_tf.is_empty());
+
+        cfg.magnifier_ltf_by_tf.insert("M15".into(), Timeframe::H4);
+        assert_eq!(magnifier_ltf(&cfg.magnifier_ltf_by_tf, Timeframe::M15), Some(Timeframe::M5));
+    }
+}
+
+#[cfg(test)]
+mod timeframe_bar_tests {
+    use super::*;
+    use Timeframe::*;
+
+    #[test]
+    fn default_top_bar_is_m1_to_mn1_with_m45() {
+        let cfg = WorkspaceConfig::default();
+        assert_eq!(cfg.top_bar_timeframes, [M1, M5, M15, M30, M45, H1, H4, D1, W1, MN1]);
+        assert_eq!(cfg.timeframe_bar_mode, TimeframeBarMode::Normal);
+    }
+
+    #[test]
+    fn toggling_keeps_order_uniqueness_and_one_entry() {
+        let mut list = vec![H1, M1];
+        toggle_timeframe(&mut list, M10);
+        assert_eq!(list, [M1, M10, H1]);
+        for tf in [M10, M1, H1, H1] {
+            toggle_timeframe(&mut list, tf);
+        }
+        assert_eq!(list, [H1]);
+    }
+
+    #[test]
+    fn normalize_sorts_dedupes_canonicalizes_and_refills() {
+        let five = Timeframe::Custom { unit: crate::protocol::CustomTfUnit::Minutes, count: 5 };
+        let mut list = vec![D1, five, M5, M1];
+        normalize_timeframes(&mut list);
+        assert_eq!(list, [M1, M5, D1]);
+        list.clear();
+        normalize_timeframes(&mut list);
+        assert_eq!(list, Timeframe::ALL);
+    }
+
+    #[test]
+    fn top_bar_settings_round_trip() {
+        let mut cfg = WorkspaceConfig { timeframe_bar_mode: TimeframeBarMode::Small, ..Default::default() };
+        let two_days = Timeframe::from_label("D2").unwrap();
+        toggle_timeframe(&mut cfg.top_bar_timeframes, two_days);
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: WorkspaceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.top_bar_timeframes, cfg.top_bar_timeframes);
+        assert!(back.top_bar_timeframes.contains(&two_days));
+        assert_eq!(back.timeframe_bar_mode, TimeframeBarMode::Small);
+        // Configs written before these fields existed get the defaults.
+        let old: WorkspaceConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.top_bar_timeframes, Timeframe::ALL);
+        assert_eq!(old.timeframe_bar_mode, TimeframeBarMode::Normal);
+    }
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    #[test]
+    fn startup_is_a_normal_window_but_keeps_saved_opacity() {
+        let path = std::env::temp_dir().join(format!("amui_overlay_{}.json", std::process::id()));
+        let saved = super::WorkspaceConfig { always_on_top: true, window_opacity: 0.4, ..Default::default() };
+        saved.save_to_path(&path).unwrap();
+        let cfg = super::WorkspaceConfig::load_from_path(&path);
+        let _ = std::fs::remove_file(&path);
+        // Click-through is never persisted; App::new starts it `false`.
+        assert!(!cfg.always_on_top);
+        assert_eq!(cfg.window_opacity, 0.4);
+    }
+
+    use super::{OverlayFocus, OverlaySettings};
+
+    const ON: OverlaySettings = OverlaySettings { on: true, opacity: 0.5, click_through: true };
+    const OFF: OverlaySettings = OverlaySettings { on: false, opacity: 0.5, click_through: false };
+    const WINDOW_NORMAL: OverlaySettings = OverlaySettings { on: false, opacity: 1.0, click_through: false };
+
+    /// One frame: (stored settings afterwards, what the window gets).
+    fn frame(f: &mut OverlayFocus, s: &mut OverlaySettings, focused: bool) -> (OverlaySettings, OverlaySettings) {
+        let applied = f.update(s, focused);
+        (*s, applied)
+    }
+
+    #[test]
+    fn focus_return_turns_transparency_off_and_keeps_opacity() {
+        let (mut f, mut s) = (OverlayFocus::default(), OFF);
+        frame(&mut f, &mut s, true);
+        s = ON;
+        assert_eq!(frame(&mut f, &mut s, false), (ON, ON));
+        assert_eq!(frame(&mut f, &mut s, true), (OFF, WINDOW_NORMAL));
+        assert_eq!(frame(&mut f, &mut s, false), (OFF, WINDOW_NORMAL));
+        // Pinned on top without click-through goes off too.
+        s = OverlaySettings { click_through: false, ..ON };
+        assert_eq!(frame(&mut f, &mut s, true), (OFF, WINDOW_NORMAL));
+    }
+
+    #[test]
+    fn changing_settings_while_focused_applies_and_stays() {
+        let (mut f, mut s) = (OverlayFocus::default(), OFF);
+        frame(&mut f, &mut s, true);
+        s = s.toggled();
+        assert_eq!(frame(&mut f, &mut s, true), (ON, ON));
+        assert_eq!(frame(&mut f, &mut s, true), (ON, ON));
+    }
+
+    #[test]
+    fn button_toggle_enables_and_disables_transparency_with_click_through() {
+        let off = OverlaySettings { on: false, opacity: 1.0, click_through: false };
+        assert_eq!(off.toggled(), OverlaySettings { on: true, opacity: 0.7, click_through: true });
+        assert_eq!(ON.toggled(), OverlaySettings { on: false, opacity: 0.5, click_through: false });
+    }
+
+    #[test]
+    fn shortcut_toggles_click_through_and_off_is_fully_normal() {
+        let transparent_only = OverlaySettings { click_through: false, ..ON };
+        assert_eq!(transparent_only.click_through_toggled(), ON);
+        assert_eq!(ON.click_through_toggled(), OverlaySettings { on: false, click_through: false, ..ON });
     }
 }

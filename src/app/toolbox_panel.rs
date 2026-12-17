@@ -145,57 +145,40 @@ impl AdvancedMetaApp {
             }
             ToolboxAction::AddAlert {
                 symbol,
-                condition,
                 value,
                 note,
             } => {
                 let id = self.next_id;
                 self.next_id += 1;
-                self.alerts.insert(
-                    0,
-                    PriceAlert {
-                        id,
-                        symbol: symbol.clone(),
-                        condition,
-                        value,
-                        note,
-                        enabled: true,
-                        hits: 0,
-                        last_triggered: String::new(),
-                    },
-                );
+                let mut alert = PriceAlert {
+                    id,
+                    symbol: symbol.clone(),
+                    condition: AlertCondition::Pending,
+                    value,
+                    note,
+                    enabled: true,
+                    hits: 0,
+                    last_triggered: String::new(),
+                };
+                alert.arm(self.ticks.get(&symbol).map(|t| t.bid));
+                self.alerts.insert(0, alert);
                 save_alerts(&self.alerts);
                 self.add_watchlist_symbol(symbol);
             }
             ToolboxAction::ToggleAlert(id) => {
                 if let Some(a) = self.alerts.iter_mut().find(|a| a.id == id) {
-                    a.enabled = !a.enabled;
+                    if a.enabled {
+                        a.enabled = false;
+                    } else {
+                        a.arm(self.ticks.get(&a.symbol).map(|t| t.bid));
+                    }
                 }
                 save_alerts(&self.alerts);
             }
             ToolboxAction::MoveAlert { id, value } => {
                 if let Some(a) = self.alerts.iter_mut().find(|a| a.id == id) {
                     a.value = value;
-                    if let Some(tk) = self.ticks.get(&a.symbol) {
-                        a.condition = match a.condition {
-                            AlertCondition::BidGte | AlertCondition::BidLte => {
-                                if value < tk.bid {
-                                    AlertCondition::BidLte
-                                } else {
-                                    AlertCondition::BidGte
-                                }
-                            }
-                            AlertCondition::AskGte | AlertCondition::AskLte => {
-                                if value < tk.ask {
-                                    AlertCondition::AskLte
-                                } else {
-                                    AlertCondition::AskGte
-                                }
-                            }
-                            AlertCondition::SpreadGte => AlertCondition::SpreadGte,
-                        };
-                        a.enabled = true;
-                    }
+                    a.arm(self.ticks.get(&a.symbol).map(|t| t.bid));
                 }
                 save_alerts(&self.alerts);
             }

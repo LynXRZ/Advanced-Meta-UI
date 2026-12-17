@@ -39,6 +39,9 @@ impl AdvancedMetaApp {
             .collect();
 
         let mut cfg = WorkspaceConfig {
+            top_bar_timeframes: self.top_bar_timeframes.clone(),
+            timeframe_bar_mode: self.timeframe_bar_mode,
+            tab_size: self.tab_size,
             chart_tabs,
             active_chart_tab: self.active_chart_tab,
             chart_layout: self.chart_layout,
@@ -69,9 +72,12 @@ impl AdvancedMetaApp {
             order_kind: self.order_kind,
             order_volume: self.order_volume.clone(),
             theme: self.theme,
+            font_preset: self.font_preset,
+            font_size: self.font_size,
             custom_theme: self.custom_theme.clone(),
             language: self.language,
             alarm_sound: self.alarm_sound,
+            alarm_display: self.alarm_display,
             show_toolbar: self.show_toolbar,
             show_drawing_toolbar: self.show_drawing_toolbar,
             show_status_bar: self.show_status_bar,
@@ -95,9 +101,22 @@ impl AdvancedMetaApp {
             always_on_top: self.always_on_top,
             window_opacity: self.window_opacity,
             magnifier_diameter: self.magnifier_diameter,
+            magnifier_ltf_by_tf: self.magnifier_ltf_by_tf.clone(),
+            favorite_tools: self.favorite_tools.clone(),
+            tool_defaults: self.tool_defaults.clone(),
+            show_favorites_bar: self.show_favorites_bar,
+            favorites_bar_vertical: self.favorites_bar_vertical,
             copy_trader_activated: self.copy_trader_activated,
             guardian_config: self.guardian_config,
             guardian_accounts: self.guardian_accounts.clone(),
+            news_source: self.news_state.source,
+            news_show_high: self.news_state.filter.high,
+            news_show_medium: self.news_state.filter.medium,
+            news_show_low: self.news_state.filter.low,
+            news_show_past: self.news_state.filter.show_past,
+            news_show_on_chart: self.news_state.show_on_chart,
+            news_sound_alert: self.news_state.sound_alert,
+            news_server_offset_sec: self.news_state.server_offset,
         };
         cfg.sanitize();
         cfg

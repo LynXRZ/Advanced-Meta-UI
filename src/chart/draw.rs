@@ -11,8 +11,8 @@ use crate::protocol::{
     candle_countdown_seconds, format_candle_countdown, is_market_closed, BarItem, HistoryDealItem,
     OrderItem, PositionItem, TickItem, Timeframe,
 };
-use crate::theme::{contrast_text, AppTheme, LineStyle, ThemePalette};
-use crate::toolbox::{AlertCondition, PriceAlert};
+use crate::theme::{contrast_text, rgba_to_c32, AppTheme, LineStyle, ThemePalette};
+use crate::toolbox::{AlarmDisplay, PriceAlert};
 
 use super::geometry::{
     bar_time_signed, bar_x_signed, draw_dashed_hline, draw_dashed_segment, draw_styled_hline,
@@ -454,12 +454,13 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     candle_shapes: &[(Rect, f32)],
     placed_right: &mut Vec<Rect>,
     placed_left: &mut Vec<Rect>,
+    display: AlarmDisplay,
 ) {
+    let line_col = display.line_color.map_or(pal.alarm_line, rgba_to_c32);
+    let line_style = display.line_style.unwrap_or(pal.alarm_line_style);
+    let width = display.line_width.clamp(0.5, 5.0);
     for a in alerts {
-        if !a.symbol.eq_ignore_ascii_case(symbol)
-            || a.condition == AlertCondition::SpreadGte
-            || a.value <= 0.0
-        {
+        if !a.visible_on_chart(symbol, display.hide_triggered) {
             continue;
         }
         let active_drag = alarm_drag.filter(|ad| ad.alert_id == a.id);
@@ -470,19 +471,35 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         }
         let y = price_to_y(display_price);
         let col = if a.enabled || active_drag.is_some() {
-            pal.alarm_line
+            line_col
         } else {
             pal.muted_fg
         };
-        let thick = if active_drag.is_some() || hovered { 1.8 } else { 1.1 };
-        draw_styled_hline(
-            plot_painter,
-            plot_rect.min.x,
-            plot_rect.max.x,
-            y,
-            Stroke::new(thick, col),
-            pal.alarm_line_style,
-        );
+        let thick = if active_drag.is_some() || hovered { width + 0.7 } else { width };
+        if display.show_line || active_drag.is_some() {
+            draw_styled_hline(
+                plot_painter,
+                plot_rect.min.x,
+                plot_rect.max.x,
+                y,
+                Stroke::new(thick, col),
+                line_style,
+            );
+        }
+
+        // Right-edge triangle pointing at the alarm price on the right axis.
+        let tri_len = if active_drag.is_some() || hovered { 12.0 } else { 10.0 };
+        let tri_half_h = if active_drag.is_some() || hovered { 6.5 } else { 5.5 };
+        let tri_pts = vec![
+            Pos2::new(plot_rect.max.x - 1.0, y),
+            Pos2::new(plot_rect.max.x - 1.0 - tri_len, y - tri_half_h),
+            Pos2::new(plot_rect.max.x - 1.0 - tri_len, y + tri_half_h),
+        ];
+        plot_painter.add(egui::Shape::convex_polygon(
+            tri_pts,
+            col,
+            Stroke::new(1.0, pal.chart_bg),
+        ));
 
         let badge_rect = Rect::from_min_max(
             Pos2::new(plot_rect.max.x + 2.0, y - 8.0),
@@ -495,27 +512,6 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
             fmt_price(display_price, digits),
             FontId::monospace(9.5),
             contrast_text(col),
-        );
-
-        let tag = if let Some(ad) = active_drag {
-            chart_alarm_drag_label(lang, &fmt_price(ad.preview_price, digits))
-        } else if a.enabled {
-            chart_alarm_armed_label(lang, a.condition.label(), &fmt_price(display_price, digits))
-        } else {
-            chart_alarm_paused_label(lang, &fmt_price(display_price, digits))
-        };
-        draw_side_pill(
-            plot_painter,
-            plot_rect,
-            y,
-            tag,
-            10.5,
-            col,
-            pal.hud_bg,
-            side_t,
-            candle_shapes,
-            placed_right,
-            placed_left,
         );
     }
 }
@@ -621,6 +617,7 @@ pub(crate) struct MagnifierLayer<'a> {
     pub orders: &'a [OrderItem],
     pub history_deals: &'a [HistoryDealItem],
     pub alerts: &'a [PriceAlert],
+    pub alarm_display: AlarmDisplay,
     pub latest_tick: Option<&'a TickItem>,
     pub trade_drag: Option<TradeDragState>,
     pub alarm_drag: Option<AlarmDragState>,
@@ -967,22 +964,61 @@ pub(crate) fn draw_magnifier(painter: &egui::Painter, layer: &MagnifierLayer<'_>
         }
     }
 
-    // 4. Price alarms on the LTF layer
+    // 4. Price alarms on the LTF layer (optional line, triangle + price on the right edge)
     for a in layer.alerts {
-        if !a.symbol.eq_ignore_ascii_case(layer.symbol)
-            || a.condition == AlertCondition::SpreadGte
-            || a.value <= 0.0
-        {
+        let display = layer.alarm_display;
+        if !a.visible_on_chart(layer.symbol, display.hide_triggered) {
             continue;
         }
         let active_drag = layer.alarm_drag.filter(|ad| ad.alert_id == a.id);
         let p = active_drag.map(|ad| ad.preview_price).unwrap_or(a.value);
+        let y = ltf_xf.price_to_y(p);
+        if y < plot_top || y > plot_bot {
+            continue;
+        }
+        let dy = (y - center.y).abs();
+        if dy >= inner_r {
+            continue;
+        }
+        let chord_w = (inner_r * inner_r - dy * dy).max(0.0).sqrt();
+        if chord_w < 12.0 {
+            continue;
+        }
         let col = if a.enabled || active_drag.is_some() {
-            pal.alarm_line
+            display.line_color.map_or(pal.alarm_line, rgba_to_c32)
         } else {
             pal.muted_fg
         };
-        draw_lens_hline(p, col, pal.alarm_line_style, 1.1, Some("ALM".into()));
+        let rx = center.x + chord_w - 2.0;
+        if display.show_line {
+            draw_styled_hline(
+                painter,
+                center.x - chord_w,
+                rx,
+                y,
+                Stroke::new(display.line_width.clamp(0.5, 5.0), col),
+                display.line_style.unwrap_or(pal.alarm_line_style),
+            );
+        }
+        let tri_pts = vec![
+            Pos2::new(rx, y),
+            Pos2::new(rx - 8.0, y - 4.5),
+            Pos2::new(rx - 8.0, y + 4.5),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            tri_pts,
+            col,
+            Stroke::new(0.8, pal.chart_bg),
+        ));
+        if chord_w >= 40.0 {
+            painter.text(
+                Pos2::new(rx - 10.0, y),
+                Align2::RIGHT_CENTER,
+                fmt_price(p, layer.digits),
+                FontId::monospace(8.5),
+                col,
+            );
+        }
     }
 
     // 5. Live Bid line on the LTF layer
@@ -994,9 +1030,9 @@ pub(crate) fn draw_magnifier(painter: &egui::Painter, layer: &MagnifierLayer<'_>
 
     if out_of_range && (bars.is_empty() || layer.loading) {
         let msg = if layer.loading {
-            chart_magnifier_loading(layer.lang, layer.lower_tf.as_str())
+            chart_magnifier_loading(layer.lang, &layer.lower_tf.short_label())
         } else {
-            chart_magnifier_no_data(layer.lang, layer.lower_tf.as_str())
+            chart_magnifier_no_data(layer.lang, &layer.lower_tf.short_label())
         };
         painter.text(
             Pos2::new(center.x, center.y - 14.0),
@@ -1018,7 +1054,7 @@ pub(crate) fn draw_magnifier(painter: &egui::Painter, layer: &MagnifierLayer<'_>
     painter.text(
         Pos2::new(center.x, center.y - inner_r + 5.0),
         Align2::CENTER_TOP,
-        layer.lower_tf.as_str(),
+        layer.lower_tf.short_label(),
         FontId::monospace(10.0),
         pal.accent,
     );
@@ -1125,6 +1161,227 @@ fn draw_trade_history_markers_in_circle(
         let fill = if is_buy { pal.entry_buy_line } else { pal.entry_sell_line };
         draw_triangle(p, is_buy, fill);
     }
+}
+
+/// Computes which radial sector (`0..count`) contains `pointer` around `center`,
+/// or `None` if `pointer` is inside the center deadzone (`< inner_r`).
+pub(crate) fn radial_sector_for_pos(
+    center: Pos2,
+    pointer: Option<Pos2>,
+    count: usize,
+    inner_r: f32,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let p = pointer?;
+    let d = p - center;
+    if d.length() < inner_r {
+        return None;
+    }
+    // Start sector 0 at top (-PI/2) and go clockwise.
+    let mut angle = d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2;
+    let tau = std::f32::consts::TAU;
+    if angle < 0.0 {
+        angle += tau;
+    }
+    let step = tau / count as f32;
+    let idx = (((angle + step * 0.5) / step).floor() as usize) % count;
+    Some(idx)
+}
+
+/// Draws a modern, separated-petal radial pie wheel on `ui` (must be called
+/// inside an `Order::Foreground` `Area` so icons and shapes share the same layer).
+pub(crate) fn draw_radial_favorites_wheel(
+    ui: &egui::Ui,
+    center: Pos2,
+    pointer: Option<Pos2>,
+    favorites: &[crate::drawings::DrawingTool],
+    active_tool: crate::drawings::DrawingTool,
+    open_t: f32,
+    pal: &ThemePalette,
+    lang: Language,
+) -> Option<usize> {
+    let scale = 0.72 + 0.28 * open_t.clamp(0.0, 1.0);
+    let r_out = 114.0 * scale;
+    let r_in = 40.0 * scale;
+    let r_mid = (r_out + r_in) * 0.5;
+    let painter = ui.painter();
+
+    let n = favorites.len();
+    let hovered_idx = radial_sector_for_pos(center, pointer, n, r_in);
+
+    // Soft ambient backdrop & outer halo
+    painter.circle_filled(
+        center + egui::Vec2::new(0.0, 3.0),
+        r_out + 8.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 75),
+    );
+    let backdrop = Color32::from_rgba_unmultiplied(
+        pal.extreme_bg.r(),
+        pal.extreme_bg.g(),
+        pal.extreme_bg.b(),
+        225,
+    );
+    painter.circle_filled(center, r_out + 3.0, backdrop);
+    painter.circle_stroke(center, r_out + 3.0, Stroke::new(1.0, pal.chart_border));
+
+    let draw_annular_petal =
+        |a0: f32, a1: f32, inner_r: f32, outer_r: f32, fill: Color32, accent_arc: Option<Color32>| {
+            const ARC_STEPS: usize = 14;
+            let mut pts = Vec::with_capacity((ARC_STEPS + 1) * 2);
+            for s in 0..=ARC_STEPS {
+                let a = a0 + (a1 - a0) * (s as f32 / ARC_STEPS as f32);
+                pts.push(Pos2::new(center.x + outer_r * a.cos(), center.y + outer_r * a.sin()));
+            }
+            for s in (0..=ARC_STEPS).rev() {
+                let a = a0 + (a1 - a0) * (s as f32 / ARC_STEPS as f32);
+                pts.push(Pos2::new(center.x + inner_r * a.cos(), center.y + inner_r * a.sin()));
+            }
+            let mut mesh = egui::Mesh::default();
+            for p in &pts {
+                mesh.colored_vertex(*p, fill);
+            }
+            let ring_len = ARC_STEPS + 1;
+            for s in 0..ARC_STEPS {
+                let o0 = s as u32;
+                let o1 = (s + 1) as u32;
+                let i1 = (2 * ring_len - 2 - s) as u32;
+                let i0 = (2 * ring_len - 1 - s) as u32;
+                mesh.add_triangle(o0, o1, i1);
+                mesh.add_triangle(o0, i1, i0);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+
+            if let Some(arc_col) = accent_arc {
+                let arc_pts: Vec<Pos2> = (0..=ARC_STEPS)
+                    .map(|s| {
+                        let a = a0 + (a1 - a0) * (s as f32 / ARC_STEPS as f32);
+                        Pos2::new(
+                            center.x + (outer_r - 1.5) * a.cos(),
+                            center.y + (outer_r - 1.5) * a.sin(),
+                        )
+                    })
+                    .collect();
+                painter.line(arc_pts, Stroke::new(2.6, arc_col));
+            }
+        };
+
+    if n > 0 {
+        let tau = std::f32::consts::TAU;
+        let step = tau / n as f32;
+        let half_gap = if n > 1 { 0.032_f32.min(step * 0.12) } else { 0.0 };
+
+        for (i, &tool) in favorites.iter().enumerate() {
+            let a_mid = -std::f32::consts::FRAC_PI_2 + (i as f32) * step;
+            let a0 = a_mid - step * 0.5 + half_gap;
+            let a1 = a_mid + step * 0.5 - half_gap;
+            let is_hov = hovered_idx == Some(i);
+            let is_act = tool == active_tool;
+
+            let petal_r_in = r_in + 3.0;
+            let petal_r_out = if is_hov { r_out + 5.0 } else { r_out - 2.0 };
+            let fill = if is_hov {
+                pal.rail_btn_active_bg
+            } else if is_act {
+                Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    42,
+                )
+            } else {
+                pal.window_fill
+            };
+
+            if n == 1 {
+                painter.circle_filled(center, petal_r_out, fill);
+                if is_hov {
+                    painter.circle_stroke(center, petal_r_out - 1.0, Stroke::new(2.5, pal.accent));
+                }
+            } else {
+                draw_annular_petal(
+                    a0,
+                    a1,
+                    petal_r_in,
+                    petal_r_out,
+                    fill,
+                    is_hov.then_some(pal.accent),
+                );
+            }
+
+            let icon_r = if is_hov { r_mid + 3.0 } else { r_mid };
+            let icon_sz = if is_hov { 26.0 } else { 22.0 } * scale;
+            let icon_center = Pos2::new(center.x + icon_r * a_mid.cos(), center.y + icon_r * a_mid.sin());
+            let icon_rect = Rect::from_center_size(icon_center, egui::Vec2::splat(icon_sz));
+            let fg = if is_hov || is_act {
+                pal.rail_btn_active_fg
+            } else {
+                pal.rail_btn_idle_fg
+            };
+            egui::Image::new(tool.icon()).tint(fg).paint_at(ui, icon_rect);
+        }
+    }
+
+    // Center hub + directional pointer indicator
+    painter.circle_filled(center, r_in, pal.window_fill);
+    painter.circle_stroke(
+        center,
+        r_in,
+        Stroke::new(
+            1.6,
+            if hovered_idx.is_some() {
+                pal.accent
+            } else {
+                pal.chart_border
+            },
+        ),
+    );
+    if let (Some(p), Some(_)) = (pointer, hovered_idx) {
+        let dir = (p - center).normalized();
+        let dot = center + dir * (r_in - 4.0);
+        painter.circle_filled(dot, 3.0, pal.accent);
+    }
+
+    if let Some(idx) = hovered_idx {
+        let tool = favorites[idx];
+        let preview_rect = Rect::from_center_size(
+            center + egui::Vec2::new(0.0, -9.0 * scale),
+            egui::Vec2::splat(18.0 * scale),
+        );
+        egui::Image::new(tool.icon())
+            .tint(pal.accent)
+            .paint_at(ui, preview_rect);
+        let lbl = crate::i18n::drawing_tool_label(lang, tool);
+        painter.text(
+            center + egui::Vec2::new(0.0, 13.0 * scale),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::proportional(9.5),
+            pal.accent,
+        );
+    } else {
+        let center_txt = if n == 0 {
+            match lang {
+                Language::English => "No Favorites",
+                Language::Turkish => "Favori Yok",
+            }
+        } else {
+            match lang {
+                Language::English => "Favorites",
+                Language::Turkish => "Favoriler",
+            }
+        };
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            center_txt,
+            FontId::proportional(11.0),
+            pal.muted_fg,
+        );
+    }
+
+    hovered_idx
 }
 
 #[allow(clippy::too_many_arguments)]

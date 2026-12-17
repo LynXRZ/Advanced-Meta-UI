@@ -1,4 +1,4 @@
-use crate::types::Language;
+use crate::copy_trader::types::Language;
 
 pub struct Strings {
     pub app_title: &'static str,
@@ -7,7 +7,6 @@ pub struct Strings {
     pub pause_new: &'static str,
     pub resume_new: &'static str,
     pub settings: &'static str,
-    pub exit: &'static str,
     pub master_account: &'static str,
     pub copier_account: &'static str,
     pub login_broker: &'static str,
@@ -65,10 +64,6 @@ pub struct Strings {
     pub error_prefix: &'static str,
     pub select_both_err: &'static str,
     pub diff_paths_err: &'static str,
-    pub connecting: &'static str,
-    pub stopped: &'static str,
-    pub tray_show: &'static str,
-    pub tray_exit: &'static str,
     pub bridge_type_lbl: &'static str,
 }
 
@@ -79,7 +74,6 @@ const EN: Strings = Strings {
     pause_new: "Pause New",
     resume_new: "Resume New",
     settings: "Settings",
-    exit: "Exit",
     master_account: "MASTER ACCOUNT",
     copier_account: "COPIER ACCOUNT",
     login_broker: "Login / Broker",
@@ -137,10 +131,6 @@ const EN: Strings = Strings {
     error_prefix: "Error:",
     select_both_err: "Select both Master and Copier terminal64.exe paths first.",
     diff_paths_err: "Master and Copier must point to two different terminal64.exe paths.",
-    connecting: "Connecting to MT5 terminals...",
-    stopped: "Stopped",
-    tray_show: "Show Window",
-    tray_exit: "Exit",
     bridge_type_lbl: "Bridge Type:",
 };
 
@@ -151,7 +141,6 @@ const TR: Strings = Strings {
     pause_new: "Yenileri Duraklat",
     resume_new: "Yenilere Devam Et",
     settings: "Ayarlar",
-    exit: "Çıkış",
     master_account: "ANA (MASTER) HESAP",
     copier_account: "KOPYA (COPIER) HESAP",
     login_broker: "Giriş / Aracı Kurum",
@@ -209,10 +198,6 @@ const TR: Strings = Strings {
     error_prefix: "Hata:",
     select_both_err: "Önce hem Ana hem de Kopya terminal64.exe yollarını seçin.",
     diff_paths_err: "Ana ve Kopya iki farklı terminal64.exe yolunu göstermelidir.",
-    connecting: "MT5 terminallerine bağlanılıyor...",
-    stopped: "Durduruldu",
-    tray_show: "Pencereyi Göster",
-    tray_exit: "Çıkış",
     bridge_type_lbl: "Köprü Türü:",
 };
 

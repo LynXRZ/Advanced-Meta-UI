@@ -1,11 +1,11 @@
 use eframe::egui::{self, Color32, Stroke};
 
 use crate::chart::{ChartLayout, ChartStyle};
-use crate::config::{ChartHoverStyle, RightDrawerTab};
+use crate::config::{ChartHoverStyle, FontPreset, RightDrawerTab};
 use crate::i18n::{status_balance_line, status_pane_summary, status_pl_line, Language};
 use crate::protocol::{candle_countdown_seconds, format_candle_countdown, BridgeMode};
 use crate::theme::{
-    apply_native_window_theme, apply_theme, save_theme, AppTheme, CustomThemeConfig, LineStyle,
+    apply_fonts, apply_native_window_theme, apply_theme, save_theme,AppTheme, CustomThemeConfig, LineStyle,
     ThemePalette,
 };
 
@@ -22,6 +22,20 @@ impl AdvancedMetaApp {
         }
     }
 
+    pub(super) fn overlay_settings(&self) -> crate::config::OverlaySettings {
+        crate::config::OverlaySettings {
+            on: self.always_on_top,
+            opacity: self.window_opacity,
+            click_through: self.click_through,
+        }
+    }
+
+    pub(super) fn set_overlay_settings(&mut self, o: crate::config::OverlaySettings) {
+        self.always_on_top = o.on;
+        self.window_opacity = o.opacity;
+        self.click_through = o.click_through;
+    }
+
     pub(super) fn sync_native_theme_and_viewport(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let expected_egui_theme = if self.theme.is_dark() {
             egui::Theme::Dark
@@ -32,7 +46,17 @@ impl AdvancedMetaApp {
             apply_theme(ctx, self.theme);
             self.native_theme_sync_frames = self.native_theme_sync_frames.max(2);
         }
-        if self.pending_maximize && ctx.cumulative_pass_nr() >= 1 {
+        // Applying mid-drag rescales the size slider under the pointer, so wait for release.
+        if (self.font_preset != self.last_applied_font_preset
+            || self.font_size != self.last_applied_font_size)
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            apply_fonts(ctx, self.font_preset, self.font_size);
+            self.last_applied_font_preset = self.font_preset;
+            self.last_applied_font_size = self.font_size;
+            ctx.request_repaint();
+        }
+        if self.pending_maximize &&ctx.cumulative_pass_nr() >= 1 {
             self.pending_maximize = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             self.native_theme_sync_frames = self.native_theme_sync_frames.max(3);
@@ -40,29 +64,18 @@ impl AdvancedMetaApp {
         }
         let hotkey_down = super::tray::is_click_through_hotkey_down();
         if hotkey_down && !self.prev_click_through_hotkey {
-            self.click_through = !self.click_through;
-            if self.click_through {
-                self.always_on_top = true;
-            }
+            self.set_overlay_settings(self.overlay_settings().click_through_toggled());
         }
         self.prev_click_through_hotkey = hotkey_down;
 
         let hwnd = self.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
-        if self.always_on_top != self.last_applied_always_on_top
-            || (self.window_opacity - self.last_applied_window_opacity).abs() > 0.002
-            || self.click_through != self.last_applied_click_through
-        {
-            super::tray::apply_window_overlay_style(
-                ctx,
-                hwnd,
-                self.always_on_top,
-                self.window_opacity,
-                self.click_through,
-            );
-            self.last_applied_always_on_top = self.always_on_top;
-            self.last_applied_window_opacity = self.window_opacity;
-            self.last_applied_click_through = self.click_through;
-        }
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        let mut settings = self.overlay_settings();
+        let apply = self.overlay_focus.update(&mut settings, focused);
+        self.set_overlay_settings(settings);
+        let changed = self.last_applied_overlay != Some(apply);
+        super::tray::apply_window_overlay_style(ctx, hwnd, apply.on, apply.opacity, apply.click_through, changed);
+        self.last_applied_overlay = Some(apply);
         if self.native_theme_sync_frames > 0 {
             self.native_theme_sync_frames -= 1;
             #[cfg(target_os = "windows")]
@@ -83,22 +96,22 @@ impl AdvancedMetaApp {
     /// other panel. Only while Wide Mode is hiding the top bar does it
     /// switch to taking zero permanent space, revealed instead as a
     /// floating overlay on hover near the top edge.
-    pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
+    pub(super) fn render_top_toolbar(&mut self, ui: &mut egui::Ui) {
         if !self.show_toolbar {
             return;
         }
         if self.wide_mode && self.wide_mode_hide_top {
-            self.render_top_toolbar_overlay(ui, all_symbols);
+            self.render_top_toolbar_overlay(ui);
         } else {
-            self.render_top_toolbar_docked(ui, all_symbols);
+            self.render_top_toolbar_docked(ui);
         }
     }
 
     /// Docked counterpart of `render_top_toolbar_overlay` below -- identical
-    /// row of content (menu, toolbar, window buttons), just inside a real
+    /// row of content (tabs, toolbar, window buttons), just inside a real
     /// `Panel::top` that takes permanent space instead of a floating
     /// non-resizing overlay.
-    fn render_top_toolbar_docked(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
+    fn render_top_toolbar_docked(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin {
             left: 6,
@@ -107,20 +120,25 @@ impl AdvancedMetaApp {
             bottom: 0,
         });
         egui::Panel::top("topbar")
-            .exact_size(28.0)
+            .exact_size(self.top_bar_height())
             .frame(frame)
             .show(ui, |ui| {
-                self.render_toolbar_row(ui, &ctx, all_symbols);
+                self.render_toolbar_row(ui, &ctx);
             });
     }
 
-    /// The combined menu/toolbar/window-controls row, shared by the docked
+    /// Grows with the tab "Size" setting so large tabs are not clipped.
+    fn top_bar_height(&self) -> f32 {
+        (super::chart_grid::tab_dims(self.tab_size).height + 4.0).max(28.0)
+    }
+
+    /// The combined tabs/toolbar/window-controls row, shared by the docked
     /// panel above and the floating overlay below.
     ///
     /// Reserves `TITLEBAR_CONTROLS_WIDTH` up front so the window buttons always
     /// stay flush against the right edge and never get pushed off-screen on
     /// narrow windows.
-    fn render_toolbar_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, all_symbols: &[String]) {
+    fn render_toolbar_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
         let mut chosen_tf = None;
         let mut chosen_layout = None;
@@ -131,7 +149,18 @@ impl AdvancedMetaApp {
                 egui::vec2(left_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    self.render_menu_items(ui, ctx, all_symbols);
+                    // Tabs leave room for the full toolbar; on narrow windows they
+                    // keep up to 30% while the timeframes collapse into a combo.
+                    const FULL_BODY_W: f32 = 720.0;
+                    const COMPACT_BODY_W: f32 = 420.0;
+                    let icon = self.titlebar_icon_texture(ctx);
+                    ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(15.0, 15.0)));
+                    let w = ui.available_width();
+                    let tabs_max = (w - FULL_BODY_W)
+                        .max((w * 0.3).min(w - COMPACT_BODY_W))
+                        .max(80.0);
+                    let pal = ThemePalette::for_theme(self.theme);
+                    self.render_chart_tab_bar(ui, &pal, tabs_max);
                     ui.separator();
                     self.render_toolbar_body(ui, &mut chosen_tf, &mut chosen_layout);
                 },
@@ -160,36 +189,20 @@ impl AdvancedMetaApp {
         chosen_tf: &mut Option<crate::protocol::Timeframe>,
         chosen_layout: &mut Option<ChartLayout>,
     ) {
-        let cur_tf = self.active_timeframe();
         let s = self.s();
         ui.horizontal_wrapped(|ui| {
-            // Collapse the full 9-button timeframe row into a single
-            // expandable/selectable combo once there isn't room left for
+            // Collapse the timeframe row into its single
+            // drop-down button once there isn't room left for
             // it *and* everything that still has to follow in this row
             // (Vol/Orders toggles, the chart-layout combo, the account
             // combo) -- otherwise that full row either wrapped onto a
             // second line or ran out past the row's edge, landing right
             // under/through the other labels and the window buttons.
-            const TF_FULL_ROW_W: f32 = 290.0;
-            const REST_OF_ROW_MIN_W: f32 = 160.0;
-            if ui.available_width() < TF_FULL_ROW_W + REST_OF_ROW_MIN_W {
-                egui::ComboBox::from_id_salt("tf_select_compact")
-                    .selected_text(cur_tf.as_str())
-                    .width(56.0)
-                    .show_ui(ui, |ui| {
-                        for tf in crate::protocol::Timeframe::ALL {
-                            if ui.selectable_label(cur_tf == tf, tf.as_str()).clicked() {
-                                *chosen_tf = Some(tf);
-                            }
-                        }
-                    });
-            } else {
-                for tf in crate::protocol::Timeframe::ALL {
-                    if ui.selectable_label(cur_tf == tf, tf.as_str()).clicked() {
-                        *chosen_tf = Some(tf);
-                    }
-                }
-            }
+            const TF_BUTTON_W: f32 = 36.0;
+            const REST_OF_ROW_MIN_W: f32 = 320.0;
+            let tf_row_w = self.top_bar_timeframes.len() as f32 * TF_BUTTON_W;
+            let narrow = ui.available_width() < tf_row_w + REST_OF_ROW_MIN_W;
+            self.render_timeframe_bar(ui, narrow, chosen_tf);
 
             ui.separator();
             ui.toggle_value(&mut self.show_volume, s.shell.toolbar_vol);
@@ -229,19 +242,16 @@ impl AdvancedMetaApp {
     /// Hover-expanded floating preview of the toolbar, used in place of the
     /// docked panel above while Wide Mode is hiding the top bar: hovering a
     /// band just below the menu bar reveals the same toolbar content as a
-    /// non-resizing overlay instead of it taking permanent space. Also includes
-    /// the File/View/Insert/... menu (`render_menu_items`), which otherwise
-    /// has no home now that it no longer lives in the always-visible
-    /// titlebar strip (`render_menu_bar` in `menu_commands.rs`).
-    fn render_top_toolbar_overlay(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) {
+    /// non-resizing overlay instead of it taking permanent space.
+    fn render_top_toolbar_overlay(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("top_toolbar_overlay_anim");
 
         let full_rect = ui.available_rect_before_wrap();
-        const OVERLAY_H: f32 = 28.0;
+        let overlay_h = self.top_bar_height();
         const EDGE_TRIGGER_PX: f32 = 3.0;
         let overlay_rect =
-            egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + OVERLAY_H));
+            egui::Rect::from_min_max(full_rect.min, egui::pos2(full_rect.max.x, full_rect.min.y + overlay_h));
         let trigger_rect = egui::Rect::from_min_max(
             full_rect.min,
             egui::pos2(full_rect.max.x, full_rect.min.y + EDGE_TRIGGER_PX),
@@ -256,7 +266,7 @@ impl AdvancedMetaApp {
         let hovering_now = pointer_pos.is_some_and(|p| active_rect.contains(p))
             || super::native_titlebar::is_hovering_any_button();
 
-        // A combo box's (chart layout, account, File/View/Insert submenus)
+        // A combo box's (chart layout, account, tab context menu)
         // open dropdown list can extend below this drawer's own thin rect,
         // so the pointer moving down into it reads as "left the drawer."
         // `self.top_overlay_locked` covers that: it mirrors
@@ -312,7 +322,7 @@ impl AdvancedMetaApp {
             SlideFrom::Top,
             &pal,
             |ui| {
-                self.render_toolbar_row(ui, &ctx, all_symbols);
+                self.render_toolbar_row(ui, &ctx);
             },
         );
         // Accurate now: the combo box above, if open, just registered
@@ -399,9 +409,12 @@ impl AdvancedMetaApp {
                         let title = match active_tab {
                             RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
                             RightDrawerTab::Drawings => s.shell.drawer_drawings_title,
+                            RightDrawerTab::Indicators => s.shell.drawer_indicators_title,
                             RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
                             RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
                             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
+                            RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
+                            RightDrawerTab::News => s.shell.drawer_news_title,
                             RightDrawerTab::None => "",
                         };
                         ui.strong(title);
@@ -416,11 +429,14 @@ impl AdvancedMetaApp {
                     match active_tab {
                         RightDrawerTab::Watchlist => self.render_right_watchlist(ui),
                         RightDrawerTab::Drawings => self.render_right_drawings(ui),
+                        RightDrawerTab::Indicators => self.render_right_indicators(ui),
                         RightDrawerTab::Alarms => {
                             alarm_actions = self.render_right_alarms(ui, all_symbols);
                         }
                         RightDrawerTab::Accounts => self.render_right_accounts(ui),
                         RightDrawerTab::Guardian => self.render_right_guardian(ui),
+                        RightDrawerTab::Agenda => self.render_right_agenda(ui),
+                        RightDrawerTab::News => self.render_right_news(ui),
                         RightDrawerTab::None => {}
                     }
                 });
@@ -457,7 +473,7 @@ impl AdvancedMetaApp {
                 }
                 ui.ctx().request_repaint();
             } else if split_resp.double_clicked() {
-                self.right_drawer_width = 250.0;
+                self.right_drawer_width = 340.0;
             }
             if collapse {
                 self.right_drawer = RightDrawerTab::None;
@@ -517,6 +533,25 @@ impl AdvancedMetaApp {
 
             ui.add_space(4.0);
 
+            let ind_active = self.right_drawer == RightDrawerTab::Indicators
+                || self.right_overlay_tab == Some(RightDrawerTab::Indicators);
+            let ind_resp = draw_right_rail_button(
+                ui,
+                ind_active,
+                pal,
+                egui::include_image!("../../assets/icons/indicators.svg"),
+                None,
+            )
+            .on_hover_text(s.shell.rail_indicators_hover);
+            if ind_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Indicators);
+            }
+            if ind_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::Indicators, docked);
+            }
+
+            ui.add_space(4.0);
+
             let al_active =
                 self.right_drawer == RightDrawerTab::Alarms || self.right_overlay_tab == Some(RightDrawerTab::Alarms);
             let al_resp = draw_right_rail_button(
@@ -570,6 +605,59 @@ impl AdvancedMetaApp {
             }
             if guardian_resp.clicked() {
                 self.handle_right_rail_click(RightDrawerTab::Guardian, docked);
+            }
+
+            ui.add_space(4.0);
+
+            let agenda_active =
+                self.right_drawer == RightDrawerTab::Agenda || self.right_overlay_tab == Some(RightDrawerTab::Agenda);
+            let agenda_resp = draw_right_rail_button(
+                ui,
+                agenda_active,
+                pal,
+                egui::include_image!("../../assets/icons/agenda.svg"),
+                None,
+            )
+            .on_hover_text(s.shell.rail_agenda_hover);
+            if agenda_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Agenda);
+            }
+            if agenda_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::Agenda, docked);
+            }
+
+            ui.add_space(4.0);
+
+            let news_active =
+                self.right_drawer == RightDrawerTab::News || self.right_overlay_tab == Some(RightDrawerTab::News);
+            let news_resp = draw_right_rail_button(
+                ui,
+                news_active,
+                pal,
+                egui::include_image!("../../assets/icons/news.svg"),
+                None,
+            )
+            .on_hover_text(s.shell.rail_news_hover);
+            if news_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::News);
+            }
+            if news_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::News, docked);
+            }
+        });
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            let settings_resp = draw_right_rail_button(
+                ui,
+                self.show_settings_modal,
+                pal,
+                egui::include_image!("../../assets/icons/settings.svg"),
+                None,
+            )
+            .on_hover_text(s.settings.window_title);
+            if settings_resp.clicked() {
+                self.show_settings_modal = !self.show_settings_modal;
             }
         });
         hovered_tab
@@ -734,9 +822,12 @@ impl AdvancedMetaApp {
         let title = match tab {
             RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
             RightDrawerTab::Drawings => s.shell.drawer_drawings_title,
+            RightDrawerTab::Indicators => s.shell.drawer_indicators_title,
             RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
             RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
+            RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
+            RightDrawerTab::News => s.shell.drawer_news_title,
             RightDrawerTab::None => "",
         };
         let locked = self.right_overlay_locked;
@@ -766,11 +857,14 @@ impl AdvancedMetaApp {
                 match tab {
                     RightDrawerTab::Watchlist => self.render_right_watchlist(ui),
                     RightDrawerTab::Drawings => self.render_right_drawings(ui),
+                    RightDrawerTab::Indicators => self.render_right_indicators(ui),
                     RightDrawerTab::Alarms => {
                         alarm_actions = self.render_right_alarms(ui, all_symbols);
                     }
                     RightDrawerTab::Accounts => self.render_right_accounts(ui),
                     RightDrawerTab::Guardian => self.render_right_guardian(ui),
+                    RightDrawerTab::Agenda => self.render_right_agenda(ui),
+                    RightDrawerTab::News => self.render_right_news(ui),
                     RightDrawerTab::None => {}
                 }
             },
@@ -827,7 +921,7 @@ impl AdvancedMetaApp {
                     egui::RichText::new(status_pane_summary(
                         lang,
                         &p.symbol,
-                        p.timeframe.as_str(),
+                        &p.timeframe.short_label(),
                         &cd_txt,
                         p.bars.len(),
                         self.panes.len(),
@@ -1001,6 +1095,37 @@ impl AdvancedMetaApp {
                             }
                         });
 
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let name = |preset: FontPreset| match preset {
+                                FontPreset::Tahoma => "Tahoma",
+                                FontPreset::SegoeUi => "Segoe UI",
+                                FontPreset::Arial => "Arial",
+                                FontPreset::Consolas => "Consolas",
+                                FontPreset::LucidaConsole => "Lucida Console",
+                                FontPreset::EguiDefault => s.settings.font_default,
+                            };
+                            ui.label(s.settings.font_label);
+                            egui::ComboBox::from_id_salt("font_preset")
+                                .width(200.0)
+                                .selected_text(name(self.font_preset))
+                                .show_ui(ui, |ui| {
+                                    for preset in FontPreset::ALL {
+                                        ui.selectable_value(&mut self.font_preset, preset, name(preset));
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(s.settings.font_size_label);
+                            ui.add(
+                                egui::Slider::new(&mut self.font_size, 10.0..=18.0)
+                                    .step_by(0.5)
+                                    // Else typing "12" applies the clamped "1" first.
+                                    .update_while_editing(false)
+                                    .suffix(" px"),
+                            );
+                        });
+
                         ui.add_space(8.0);
                         ui.separator();
                         ui.strong(s.settings.language_heading);
@@ -1034,9 +1159,9 @@ impl AdvancedMetaApp {
                             .checkbox(
                                 &mut self.click_through,
                                 if tr {
-                                    "Tıklama Geçişi (Ctrl+Alt+T)"
+                                    "Tıklama Geçişi (Ctrl+Shift+F12)"
                                 } else {
-                                    "Click-Through (Ctrl+Alt+T)"
+                                    "Click-Through (Ctrl+Shift+F12)"
                                 },
                             )
                             .changed()
@@ -1218,8 +1343,6 @@ impl AdvancedMetaApp {
                         }
                         ui.checkbox(&mut self.show_grid, s.settings.show_grid);
                         ui.checkbox(&mut self.show_volume, s.settings.show_volume);
-                        ui.checkbox(&mut self.show_ema20, s.settings.show_ema20);
-                        ui.checkbox(&mut self.show_ema50, s.settings.show_ema50);
                         ui.checkbox(&mut self.show_trade_lines, s.settings.show_trade_lines);
                         ui.checkbox(&mut self.show_chart_ohlc, s.settings.show_chart_ohlc);
                         ui.checkbox(&mut self.show_chart_bid_ask, s.settings.show_chart_bid_ask);
@@ -1270,6 +1393,17 @@ impl AdvancedMetaApp {
                         }
                     }
                     SettingsTab::Workspace => {
+                        ui.strong(s.settings.chart_tabs_heading);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(s.settings.tab_size_label);
+                            ui.add(
+                                egui::Slider::new(&mut self.tab_size, 60.0..=240.0)
+                                    .step_by(5.0)
+                                    .suffix(" px"),
+                            );
+                        });
+                        ui.add_space(8.0);
                         ui.strong(s.settings.workspace_panels_heading);
                         ui.add_space(4.0);
                         ui.checkbox(&mut self.show_toolbar, s.settings.top_toolbar);
@@ -1360,7 +1494,7 @@ fn draw_right_rail_button(
     resp
 }
 
-fn line_style_label(style: LineStyle, tr: bool) -> &'static str {
+pub(super) fn line_style_label(style: LineStyle, tr: bool) -> &'static str {
     match (style, tr) {
         (LineStyle::Solid, false) => "Solid",
         (LineStyle::Solid, true) => "Düz",

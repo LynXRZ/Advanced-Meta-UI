@@ -7,9 +7,8 @@ use crate::indicators::{
     find_suspicious_gap, infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars,
 };
 use crate::multi_account::MultiEvent;
-use crate::protocol::{DriverCommand, DriverEvent, TickItem};
+use crate::protocol::{daily_ref, DriverCommand, DriverEvent, TickItem};
 use crate::sound;
-use crate::toolbox::AlertCondition;
 
 use super::side_panels::save_alerts;
 use super::{clock_now, AdvancedMetaApp};
@@ -21,35 +20,32 @@ impl AdvancedMetaApp {
         }
         let lang = self.language;
         let mut triggered = Vec::new();
-        let spread = tick.ask - tick.bid;
+        let mut resolved = false;
         for alert in &mut self.alerts {
-            if !alert.enabled || !alert.symbol.eq_ignore_ascii_case(&tick.symbol) {
+            if !alert.symbol.eq_ignore_ascii_case(&tick.symbol) {
                 continue;
             }
-            let hit = match alert.condition {
-                AlertCondition::BidGte => tick.bid >= alert.value,
-                AlertCondition::BidLte => tick.bid <= alert.value,
-                AlertCondition::AskGte => tick.ask >= alert.value,
-                AlertCondition::AskLte => tick.ask <= alert.value,
-                AlertCondition::SpreadGte => spread >= alert.value,
-            };
-            if hit {
-                alert.enabled = false;
-                alert.hits += 1;
+            let before = alert.condition;
+            let fired = alert.on_quote(tick.bid, tick.ask);
+            resolved |= alert.condition != before;
+            if fired {
                 alert.last_triggered = clock_now();
                 triggered.push((
                     alert.symbol.clone(),
-                    alert.condition.label(),
+                    alert.condition.label(lang),
                     alert.value,
                     alert.note.clone(),
                 ));
             }
         }
+        // Also keeps a just-decided direction across restarts.
+        if resolved || !triggered.is_empty() {
+            save_alerts(&self.alerts);
+        }
         if !triggered.is_empty() {
             if self.alarm_sound {
                 sound::play_alarm_sound();
             }
-            save_alerts(&self.alerts);
             let tag = self.s().tags.alert;
             let from = self.s().events.price_alert_mail_from;
             for (sym, cond, val, note) in triggered {
@@ -166,6 +162,11 @@ impl AdvancedMetaApp {
                     bars,
                     ..
                 } => {
+                    if timeframe == "D1" && start_pos == 0 {
+                        if let Some(ref_price) = daily_ref(&bars) {
+                            self.daily_ref_prices.insert(symbol.clone(), ref_price);
+                        }
+                    }
                     const MAX_GAP_RETRIES: u32 = 2;
                     const GAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
                     for pane in &mut self.panes {
@@ -240,6 +241,9 @@ impl AdvancedMetaApp {
                     let count_changed = items.len() != self.last_positions_count;
                     self.last_positions_count = items.len();
                     self.positions = items;
+                    if count_changed {
+                        self.agenda.invalidate();
+                    }
                     if count_changed && self.history_fetched_once {
                         let req_id = self.next_req_id("chart-hist");
                         self.worker.send(&DriverCommand::GetHistory {
@@ -262,7 +266,9 @@ impl AdvancedMetaApp {
                     if self.terminal_switching {
                         continue;
                     }
-                    if request_id.starts_with("guardian-") {
+                    if request_id.starts_with("agenda-") {
+                        self.agenda.on_history(&request_id, deals);
+                    } else if request_id.starts_with("guardian-") {
                         if self.guardian_state.pending_guardian_req_id.as_deref()
                             == Some(request_id.as_str())
                         {
@@ -342,6 +348,7 @@ impl AdvancedMetaApp {
                             pane.pending_bars_req = None;
                         }
                     }
+                    self.agenda.on_error(&request_id);
                     if request_id.is_empty() || request_id.starts_with("hist") {
                         self.history_loading = false;
                     }
@@ -376,6 +383,9 @@ impl AdvancedMetaApp {
                             volume_step,
                         },
                     );
+                }
+                DriverEvent::DailyRef { symbol, ref_price } => {
+                    self.daily_ref_prices.insert(symbol, ref_price);
                 }
                 DriverEvent::Pong { .. } => {}
             }

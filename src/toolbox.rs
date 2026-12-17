@@ -15,7 +15,7 @@ use crate::protocol::{
     estimate_price_pnl, format_pnl_badge, AccountPayload, CalendarItem, CodebaseItem,
     ExposureItem, HistoryDealItem, HistoryOrderItem, NewsItem, OrderItem, PositionItem,
 };
-use crate::theme::{AppTheme, ThemePalette};
+use crate::theme::{AppTheme, LineStyle, ThemePalette};
 
 fn parse_inline_stop_input(raw: &str) -> Option<f64> {
     let trimmed = raw.trim();
@@ -87,31 +87,69 @@ impl ToolboxTab {
     }
 }
 
+/// Price alarms fire when either Ask or Bid meets the target. Aliases load configs saved
+/// with the old Bid-only / Ask-only options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AlertCondition {
-    BidGte,
-    BidLte,
-    AskGte,
-    AskLte,
-    SpreadGte,
+    #[serde(alias = "BidGte", alias = "AskGte")]
+    AskOrBidGte,
+    #[serde(alias = "BidLte", alias = "AskLte")]
+    AskOrBidLte,
+    /// Removed spread trigger: its value is not a price, so it never fires and is never drawn.
+    #[serde(alias = "SpreadGte")]
+    SpreadRetired,
+    /// No quote yet to take a direction from; decided by the first one that arrives.
+    Pending,
 }
 
 impl AlertCondition {
-    pub const ALL: [AlertCondition; 5] = [
-        AlertCondition::BidGte,
-        AlertCondition::BidLte,
-        AlertCondition::AskGte,
-        AlertCondition::AskLte,
-        AlertCondition::SpreadGte,
-    ];
+    /// Direction from where the target sits relative to the current Bid (the charted price).
+    pub fn for_price(price: f64, bid: Option<f64>) -> Self {
+        match bid.filter(|b| b.is_finite() && *b > 0.0) {
+            Some(bid) if price < bid => AlertCondition::AskOrBidLte,
+            Some(_) => AlertCondition::AskOrBidGte,
+            None => AlertCondition::Pending,
+        }
+    }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Language) -> &'static str {
+        let tr = lang == Language::Turkish;
         match self {
-            AlertCondition::BidGte => "Bid >=",
-            AlertCondition::BidLte => "Bid <=",
-            AlertCondition::AskGte => "Ask >=",
-            AlertCondition::AskLte => "Ask <=",
-            AlertCondition::SpreadGte => "Spread >=",
+            AlertCondition::AskOrBidGte => if tr { "Yükselince" } else { "Rises to" },
+            AlertCondition::AskOrBidLte => if tr { "Düşünce" } else { "Falls to" },
+            AlertCondition::SpreadRetired => if tr { "Spread (kaldırıldı)" } else { "Spread (removed)" },
+            AlertCondition::Pending => if tr { "Fiyat bekliyor:" } else { "Awaiting quote:" },
+        }
+    }
+
+    pub fn is_hit(self, bid: f64, ask: f64, value: f64) -> bool {
+        match self {
+            AlertCondition::AskOrBidGte => bid >= value || ask >= value,
+            AlertCondition::AskOrBidLte => bid <= value || ask <= value,
+            AlertCondition::SpreadRetired | AlertCondition::Pending => false,
+        }
+    }
+}
+
+/// How alarms look on the chart. `None` style/color follows the theme.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlarmDisplay {
+    pub show_line: bool,
+    pub line_style: Option<LineStyle>,
+    pub line_color: Option<[u8; 4]>,
+    pub line_width: f32,
+    pub hide_triggered: bool,
+}
+
+impl Default for AlarmDisplay {
+    fn default() -> Self {
+        Self {
+            show_line: false,
+            line_style: None,
+            line_color: None,
+            line_width: 1.1,
+            hide_triggered: false,
         }
     }
 }
@@ -126,6 +164,41 @@ pub struct PriceAlert {
     pub enabled: bool,
     pub hits: u32,
     pub last_triggered: String,
+}
+
+impl PriceAlert {
+    /// (Re-)arms the alarm, taking its direction from the current Bid.
+    pub fn arm(&mut self, bid: Option<f64>) {
+        self.enabled = true;
+        if self.condition != AlertCondition::SpreadRetired {
+            self.condition = AlertCondition::for_price(self.value, bid);
+        }
+    }
+
+    /// Feeds a live quote to the alarm; true when it fires (which disarms it).
+    pub fn on_quote(&mut self, bid: f64, ask: f64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.condition == AlertCondition::Pending {
+            self.condition = AlertCondition::for_price(self.value, Some(bid));
+        }
+        let hit = self.condition.is_hit(bid, ask, self.value);
+        if hit {
+            self.enabled = false;
+            self.hits += 1;
+        }
+        hit
+    }
+
+    pub fn visible_on_chart(&self, symbol: &str, hide_triggered: bool) -> bool {
+        // Re-arming sets `enabled`, which brings a hidden alarm back.
+        let triggered = !self.enabled && self.hits > 0;
+        self.symbol.eq_ignore_ascii_case(symbol)
+            && self.condition != AlertCondition::SpreadRetired
+            && self.value > 0.0
+            && !(hide_triggered && triggered)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,7 +233,6 @@ pub enum ToolboxAction {
     RefreshLogs,
     AddAlert {
         symbol: String,
-        condition: AlertCondition,
         value: f64,
         note: String,
     },
@@ -182,7 +254,6 @@ pub struct ToolboxUiState {
     pub calendar_impact: String,
     pub calendar_currency: String,
     pub alert_symbol: String,
-    pub alert_condition: AlertCondition,
     pub alert_value: String,
     pub alert_note: String,
     pub article_filter: String,
@@ -205,7 +276,6 @@ impl Default for ToolboxUiState {
             calendar_impact: "ALL".into(),
             calendar_currency: "ALL".into(),
             alert_symbol: "EURUSD".into(),
-            alert_condition: AlertCondition::BidGte,
             alert_value: String::new(),
             alert_note: String::new(),
             article_filter: String::new(),
@@ -1426,14 +1496,6 @@ fn render_alerts(
                     ui.selectable_value(&mut state.alert_symbol, s.clone(), s);
                 }
             });
-        egui::ComboBox::from_id_salt("alert_cond")
-            .selected_text(state.alert_condition.label())
-            .width(90.0)
-            .show_ui(ui, |ui| {
-                for c in AlertCondition::ALL {
-                    ui.selectable_value(&mut state.alert_condition, c, c.label());
-                }
-            });
         ui.add(egui::TextEdit::singleline(&mut state.alert_value).hint_text(a_s.price_value_hint).desired_width(90.0));
         ui.add(egui::TextEdit::singleline(&mut state.alert_note).hint_text(a_s.note_hint).desired_width(150.0));
         if ui.button(t.create_alert_btn).clicked() {
@@ -1441,7 +1503,6 @@ fn render_alerts(
                 if val > 0.0 {
                     actions.push(ToolboxAction::AddAlert {
                         symbol: state.alert_symbol.clone(),
-                        condition: state.alert_condition,
                         value: val,
                         note: state.alert_note.trim().to_string(),
                     });
@@ -1456,7 +1517,7 @@ fn render_alerts(
     let cols: [TableCol<'_>; 8] = [
         TableCol { title: t.col_state, default_w: 74.0, min_w: 50.0 },
         TableCol { title: t.col_symbol, default_w: 84.0, min_w: 48.0 },
-        TableCol { title: t.col_condition, default_w: 86.0, min_w: 50.0 },
+        TableCol { title: t.col_condition, default_w: 110.0, min_w: 50.0 },
         TableCol { title: t.col_target, default_w: 84.0, min_w: 50.0 },
         TableCol { title: t.col_hits, default_w: 52.0, min_w: 36.0 },
         TableCol { title: t.col_last_triggered, default_w: 110.0, min_w: 60.0 },
@@ -1483,7 +1544,7 @@ fn render_alerts(
                     ui.strong(&a.symbol);
                 }
                 2 => {
-                    ui.monospace(a.condition.label());
+                    ui.monospace(a.condition.label(lang));
                 }
                 3 => {
                     ui.monospace(format!("{}", a.value));
