@@ -7,13 +7,13 @@ use crate::chart::{
     compute_split_sizes, drag_split_pair, normalize_split_weights, render_chart, ChartParams,
     ChartStyle, SharedCrosshair,
 };
-use crate::config::ChartHoverStyle;
+use crate::config::{magnifier_override, ChartHoverStyle};
 use crate::drawings::{
     render_left_drawing_toolbar_expanded, ChartDrawing, DrawingTool, LeftToolbarAction, PlannedOrder,
 };
 use crate::protocol::{HistoryDealItem, OrderItem, PositionItem, TickItem, Timeframe};
 use crate::theme::{AppTheme, ThemePalette};
-use crate::toolbox::{AlertCondition, PriceAlert};
+use crate::toolbox::PriceAlert;
 
 use super::overlay::{floating_slide_panel, HoverBar, SlideFrom};
 use super::pane::ChartPane;
@@ -26,6 +26,7 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) orders: &'a [OrderItem],
     pub(super) history_deals: &'a [HistoryDealItem],
     pub(super) alerts: &'a [PriceAlert],
+    pub(super) alarm_display: crate::toolbox::AlarmDisplay,
     pub(super) synced_crosshair: Option<&'a SharedCrosshair>,
     pub(super) ticks: &'a HashMap<String, TickItem>,
     pub(super) server_now_sec: i64,
@@ -46,6 +47,8 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) pal: &'a ThemePalette,
     pub(super) lang: crate::i18n::Language,
     pub(super) magnifier_diameter: f32,
+    pub(super) favorite_tools: &'a [DrawingTool],
+    pub(super) news: Option<crate::chart::NewsOverlay<'a>>,
 }
 
 #[derive(Default)]
@@ -56,17 +59,21 @@ pub(super) struct PaneFrameActions {
     pub(super) close_pane: Option<usize>,
     pub(super) mod_positions: Vec<(u64, f64, f64)>,
     pub(super) mod_orders: Vec<(u64, f64, f64, f64)>,
-    pub(super) add_alerts: Vec<(String, AlertCondition, f64)>,
+    pub(super) add_alerts: Vec<(String, f64)>,
     pub(super) move_alerts: Vec<(u64, f64)>,
     pub(super) toggle_alerts: Vec<u64>,
     pub(super) delete_alerts: Vec<u64>,
     pub(super) frame_crosshair: Option<SharedCrosshair>,
     pub(super) need_more_panes: Vec<usize>,
     pub(super) magnifier_older_reqs: Vec<(usize, i64)>,
+    pub(super) magnifier_on_panes: Vec<usize>,
     pub(super) open_settings_pane: Option<usize>,
     pub(super) open_order_pane: Option<usize>,
     pub(super) refresh_pane: Option<usize>,
     pub(super) place_setup_orders: Vec<PlannedOrder>,
+    /// `(symbol, side, lots)` market orders from panes' Quick Order widgets.
+    pub(super) quick_orders: Vec<(String, &'static str, f64)>,
+    pub(super) picked_fav_tool: Option<DrawingTool>,
 }
 
 impl AdvancedMetaApp {
@@ -86,6 +93,29 @@ impl AdvancedMetaApp {
         } else {
             self.render_drawing_toolbar_docked(ui, pal);
         }
+        if self.show_favorites_bar {
+            let favs = self.favorite_tools.clone();
+            let mut vertical = self.favorites_bar_vertical;
+            let theme = self.theme;
+            let lang = self.language;
+            let picked = {
+                let pane = self.active_pane_mut();
+                crate::drawings::render_favorites_floating_bar(
+                    ui.ctx(),
+                    &mut pane.chart_state.drawings,
+                    &favs,
+                    &mut vertical,
+                    theme,
+                    lang,
+                )
+            };
+            self.favorites_bar_vertical = vertical;
+            if let Some(tool) = picked {
+                for pane in &mut self.panes {
+                    pane.chart_state.drawings.select_tool(tool);
+                }
+            }
+        }
     }
 
     /// Docked counterpart of `render_drawing_toolbar_overlay` below -- same
@@ -100,7 +130,7 @@ impl AdvancedMetaApp {
         let mut magnifier_turned_on = false;
         egui::Panel::left("left_drawing_toolbar")
             .resizable(false)
-            .exact_size(44.0)
+            .exact_size(48.0)
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(pal.rail_fill)
@@ -108,6 +138,10 @@ impl AdvancedMetaApp {
             )
             .show(ui, |ui| {
                 let mut mag_diameter = self.magnifier_diameter;
+                let mut fav_tools = std::mem::take(&mut self.favorite_tools);
+                let mut show_favs = self.show_favorites_bar;
+                let cur_ltf = magnifier_override(&self.magnifier_ltf_by_tf, self.active_timeframe());
+                let mut ltf_choice = None;
                 let pane = self.active_pane_mut();
                 let prev_tool = pane.chart_state.drawings.active_tool;
                 let prev_magnifier = pane.chart_state.magnifier_enabled;
@@ -119,8 +153,10 @@ impl AdvancedMetaApp {
                     pane.timeframe,
                     theme,
                     &mut pane.chart_state.magnifier_enabled,
-                    pane.magnifier_custom_tf,
+                    cur_ltf,
                     &mut mag_diameter,
+                    &mut fav_tools,
+                    &mut show_favs,
                     lang,
                 ) {
                     match act {
@@ -131,7 +167,7 @@ impl AdvancedMetaApp {
                             let _ = updated;
                         }
                         LeftToolbarAction::SetMagnifierTimeframe(opt_tf) => {
-                            pane.magnifier_custom_tf = opt_tf;
+                            ltf_choice = Some((pane.timeframe, opt_tf));
                             magnifier_turned_on = true;
                         }
                     }
@@ -145,6 +181,11 @@ impl AdvancedMetaApp {
                 let next_magnet = (pane.chart_state.drawings.magnet_mode != prev_magnet)
                     .then_some(pane.chart_state.drawings.magnet_mode);
                 self.magnifier_diameter = mag_diameter;
+                self.favorite_tools = fav_tools;
+                self.show_favorites_bar = show_favs;
+                if let Some((chart_tf, ltf)) = ltf_choice {
+                    self.set_magnifier_override(chart_tf, ltf);
+                }
                 if let Some(mag) = next_magnet {
                     for p in &mut self.panes {
                         p.chart_state.drawings.magnet_mode = mag;
@@ -174,14 +215,23 @@ impl AdvancedMetaApp {
         }
         if magnifier_turned_on {
             self.request_magnifier_bars(self.active_pane);
+            self.refresh_stale_magnifiers();
         }
+    }
+
+    /// `None` is Auto. Saved by the next config snapshot.
+    fn set_magnifier_override(&mut self, chart_tf: Timeframe, ltf: Option<Timeframe>) {
+        match ltf {
+            Some(ltf) => self.magnifier_ltf_by_tf.insert(chart_tf.as_str().into(), ltf),
+            None => self.magnifier_ltf_by_tf.remove(chart_tf.as_str()),
+        };
     }
 
     fn render_drawing_toolbar_overlay(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("left_drawing_overlay_anim");
 
-        const OVERLAY_W: f32 = 44.0;
+        const OVERLAY_W: f32 = 48.0;
         const EDGE_TRIGGER_PX: f32 = 3.0;
         let full_rect = ui.available_rect_before_wrap();
         let overlay_rect = egui::Rect::from_min_max(
@@ -199,7 +249,9 @@ impl AdvancedMetaApp {
         } else {
             trigger_rect
         };
-        let hovering_overlay = pointer_pos.is_some_and(|p| active_rect.contains(p));
+        // A tool flyout hangs outside the rail; keep the rail up while one is open.
+        let hovering_overlay = pointer_pos.is_some_and(|p| active_rect.contains(p))
+            || (self.active_hover_bar == Some(HoverBar::Left) && egui::Popup::is_any_open(&ctx));
         let can_open = matches!(self.active_hover_bar, None | Some(HoverBar::Left));
         let target_open = can_open && hovering_overlay;
         let t = ctx.animate_bool_with_time(anim_id, target_open, 0.15);
@@ -232,6 +284,10 @@ impl AdvancedMetaApp {
             |ui| {
                 ui.style_mut().interaction.tooltip_delay = 1.5;
                 let mut mag_diameter = self.magnifier_diameter;
+                let mut fav_tools = std::mem::take(&mut self.favorite_tools);
+                let mut show_favs = self.show_favorites_bar;
+                let cur_ltf = magnifier_override(&self.magnifier_ltf_by_tf, self.active_timeframe());
+                let mut ltf_choice = None;
                 let pane = self.active_pane_mut();
                 let prev_tool = pane.chart_state.drawings.active_tool;
                 let prev_magnifier = pane.chart_state.magnifier_enabled;
@@ -243,8 +299,10 @@ impl AdvancedMetaApp {
                     pane.timeframe,
                     theme,
                     &mut pane.chart_state.magnifier_enabled,
-                    pane.magnifier_custom_tf,
+                    cur_ltf,
                     &mut mag_diameter,
+                    &mut fav_tools,
+                    &mut show_favs,
                     lang,
                 ) {
                     match act {
@@ -253,7 +311,7 @@ impl AdvancedMetaApp {
                             cleared = true;
                         }
                         LeftToolbarAction::SetMagnifierTimeframe(opt_tf) => {
-                            pane.magnifier_custom_tf = opt_tf;
+                            ltf_choice = Some((pane.timeframe, opt_tf));
                             magnifier_turned_on = true;
                         }
                     }
@@ -267,6 +325,11 @@ impl AdvancedMetaApp {
                 let next_magnet = (pane.chart_state.drawings.magnet_mode != prev_magnet)
                     .then_some(pane.chart_state.drawings.magnet_mode);
                 self.magnifier_diameter = mag_diameter;
+                self.favorite_tools = fav_tools;
+                self.show_favorites_bar = show_favs;
+                if let Some((chart_tf, ltf)) = ltf_choice {
+                    self.set_magnifier_override(chart_tf, ltf);
+                }
                 if let Some(mag) = next_magnet {
                     for p in &mut self.panes {
                         p.chart_state.drawings.magnet_mode = mag;
@@ -298,28 +361,43 @@ impl AdvancedMetaApp {
         }
         if magnifier_turned_on {
             self.request_magnifier_bars(self.active_pane);
+            self.refresh_stale_magnifiers();
         }
     }
 
-    fn render_chart_tab_bar(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
+    /// Lives in the top bar; takes only what its tabs need, up to `max_w`.
+    pub(super) fn render_chart_tab_bar(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, max_w: f32) {
         if self.chart_tabs.is_empty() {
             return;
         }
-        let tab_bar_h = 24.0;
-        let avail_w = ui.available_width();
-        if avail_w < 40.0 {
+        let dims = tab_dims(self.tab_size);
+        let tab_bar_h = dims.height + 4.0;
+        // All tabs at full width, then "+" and the 4 px margin on each side.
+        let tabs_w: f32 = self
+            .chart_tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let editing = self.renaming_chart_tab.as_ref().is_some_and(|(ri, _)| *ri == idx);
+                TAB_GAP
+                    + if editing {
+                        96.0 * dims.scale
+                    } else {
+                        let font = egui::FontId::proportional(dims.font);
+                        let text_w = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(tab.name.clone(), font, egui::Color32::WHITE).size().x
+                        });
+                        tab_width(text_w, &dims)
+                    }
+            })
+            .sum();
+        let wanted_w = tabs_w + dims.height + 4.0 + 8.0;
+        let bar_w = wanted_w.min(max_w).ceil();
+        if bar_w < 40.0 {
             return;
         }
         let (bar_rect, _) =
-            ui.allocate_exact_size(egui::vec2(avail_w, tab_bar_h), egui::Sense::hover());
-        ui.painter().rect_filled(bar_rect, 0.0, pal.rail_fill);
-        ui.painter().line_segment(
-            [
-                egui::pos2(bar_rect.left(), bar_rect.bottom()),
-                egui::pos2(bar_rect.right(), bar_rect.bottom()),
-            ],
-            Stroke::new(1.0, pal.chart_border),
-        );
+            ui.allocate_exact_size(egui::vec2(bar_w, tab_bar_h), egui::Sense::hover());
 
         let mut switch_to: Option<usize> = None;
         let mut close_idx: Option<usize> = None;
@@ -337,7 +415,19 @@ impl AdvancedMetaApp {
                 .max_rect(bar_rect.shrink2(egui::vec2(4.0, 2.0)))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
-        row_ui.spacing_mut().item_spacing.x = 3.0;
+        row_ui.set_clip_rect(bar_rect.intersect(row_ui.clip_rect()));
+        row_ui.spacing_mut().item_spacing.x = TAB_GAP;
+        row_ui.spacing_mut().interact_size.y = dims.height;
+        // Tabs shrink once they no longer fit, so none (nor "+") is pushed off the bar.
+        let fit_w = if wanted_w > max_w {
+            ((row_ui.available_width() - dims.height - 4.0) / tab_count as f32 - TAB_GAP).max(12.0)
+        } else {
+            f32::INFINITY
+        };
+
+        let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(tab_count);
+        // (dragged tab, released this frame)
+        let mut drag: Option<(usize, bool)> = None;
 
         for (idx, tab) in self.chart_tabs.iter().enumerate() {
             let is_active = idx == active_idx;
@@ -348,12 +438,14 @@ impl AdvancedMetaApp {
 
             if editing_this {
                 if let Some((_, ref mut draft)) = self.renaming_chart_tab {
-                    let ed = row_ui.add(
+                    let ed = row_ui.add_sized(
+                        [96.0 * dims.scale, dims.height],
                         egui::TextEdit::singleline(draft)
-                            .desired_width(96.0)
-                            .font(egui::FontId::proportional(11.5)),
+                            .vertical_align(egui::Align::Center)
+                            .font(egui::FontId::proportional(dims.font)),
                     );
                     ed.request_focus();
+                    tab_rects.push(ed.rect);
                     if row_ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel_rename = true;
                     } else if ed.lost_focus() || row_ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -363,43 +455,24 @@ impl AdvancedMetaApp {
                 continue;
             }
 
-            let show_close = tab_count > 1;
-            let text_w = row_ui
-                .fonts_mut(|f| {
-                    f.layout_no_wrap(
-                        tab.name.clone(),
-                        egui::FontId::proportional(11.5),
-                        egui::Color32::WHITE,
-                    )
-                    .size()
-                    .x
-                })
-                .clamp(36.0, 140.0);
-            let tab_w = text_w + if show_close { 28.0 } else { 16.0 };
-            let (tab_rect, _) =
-                row_ui.allocate_exact_size(egui::vec2(tab_w, 20.0), egui::Sense::hover());
-
-            let close_rect = if show_close {
-                egui::Rect::from_min_size(
-                    egui::pos2(tab_rect.right() - 16.0, tab_rect.top() + 3.0),
-                    egui::vec2(13.0, 14.0),
+            let text_w = row_ui.fonts_mut(|f| {
+                f.layout_no_wrap(
+                    tab.name.clone(),
+                    egui::FontId::proportional(dims.font),
+                    egui::Color32::WHITE,
                 )
-            } else {
-                egui::Rect::NOTHING
-            };
-            let main_rect = if show_close {
-                egui::Rect::from_min_max(
-                    tab_rect.min,
-                    egui::pos2(close_rect.left() - 1.0, tab_rect.bottom()),
-                )
-            } else {
-                tab_rect
-            };
+                .size()
+                .x
+            });
+            let tab_w = tab_width(text_w, &dims).min(fit_w);
+            let (tab_rect, _) = row_ui
+                .allocate_exact_size(egui::vec2(tab_w, dims.height), egui::Sense::hover());
+            tab_rects.push(tab_rect);
 
             let tab_resp = row_ui.interact(
-                main_rect,
+                tab_rect,
                 row_ui.scope_id().with(("chart_tab", idx)),
-                egui::Sense::click(),
+                egui::Sense::click_and_drag(),
             );
             let hovered = row_ui.rect_contains_pointer(tab_rect);
             let bg = if is_active {
@@ -431,35 +504,17 @@ impl AdvancedMetaApp {
             } else {
                 pal.muted_fg
             };
-            let text_clip = main_rect.shrink2(egui::vec2(6.0, 0.0));
+            let text_clip = tab_rect.shrink2(egui::vec2(TAB_PAD_X * dims.scale, 0.0));
             let galley = row_ui.fonts_mut(|f| {
-                f.layout_no_wrap(tab.name.clone(), egui::FontId::proportional(11.5), text_col)
+                f.layout_no_wrap(tab.name.clone(), egui::FontId::proportional(dims.font), text_col)
             });
-            let pos = egui::pos2(text_clip.left(), text_clip.center().y - 0.5 * galley.size().y);
+            // Centered; a name too long for a shrunk tab keeps its start visible.
+            let mut pos = tab_rect.center() - 0.5 * galley.size();
+            pos.x = pos.x.max(text_clip.left());
             row_ui
                 .painter()
                 .with_clip_rect(text_clip)
                 .galley(pos, galley, text_col);
-
-            if show_close {
-                let close_resp = row_ui.interact(
-                    close_rect,
-                    row_ui.scope_id().with(("chart_tab_close", idx)),
-                    egui::Sense::click(),
-                );
-                let close_hov = close_resp.hovered();
-                let x_col = if close_hov { pal.err_fg } else { pal.muted_fg };
-                let xr = close_rect.shrink(3.5);
-                row_ui
-                    .painter()
-                    .line_segment([xr.left_top(), xr.right_bottom()], Stroke::new(1.2, x_col));
-                row_ui
-                    .painter()
-                    .line_segment([xr.right_top(), xr.left_bottom()], Stroke::new(1.2, x_col));
-                if close_resp.clicked() {
-                    close_idx = Some(idx);
-                }
-            }
 
             let tip = {
                 let syms: Vec<&str> = if is_active {
@@ -485,7 +540,7 @@ impl AdvancedMetaApp {
                     start_rename = Some((idx, tab.name.clone()));
                     ui.close();
                 }
-                if show_close {
+                if tab_count > 1 {
                     let close_lbl = match lang {
                         crate::i18n::Language::English => "Close Tab",
                         crate::i18n::Language::Turkish => "Sekmeyi Kapat",
@@ -496,10 +551,39 @@ impl AdvancedMetaApp {
                     }
                 }
             });
-            if tab_resp.double_clicked() {
+            let released = tab_resp.drag_stopped_by(egui::PointerButton::Primary);
+            if released || tab_resp.dragged_by(egui::PointerButton::Primary) {
+                drag = Some((idx, released));
+            }
+            if tab_resp.middle_clicked() {
+                close_idx = Some(idx); // close_chart_tab keeps the last tab
+            } else if tab_resp.double_clicked() {
                 start_rename = Some((idx, tab.name.clone()));
-            } else if tab_resp.clicked() && close_idx != Some(idx) {
+            } else if tab_resp.clicked() {
                 switch_to = Some(idx);
+            }
+        }
+
+        // Insertion marker while dragging; the move happens on release.
+        let mut move_to: Option<(usize, usize)> = None;
+        if let Some((from, released)) = drag {
+            let pointer = row_ui.input(|i| i.pointer.latest_pos());
+            if let Some(pos) = pointer.filter(|p| bar_rect.expand(12.0).contains(*p)) {
+                let slot = tab_rects.iter().filter(|r| r.center().x < pos.x).count();
+                if released {
+                    move_to = Some((from, slot));
+                } else {
+                    let x = match tab_rects.get(slot) {
+                        Some(r) => r.left() - 0.5 * TAB_GAP,
+                        None => tab_rects
+                            .last()
+                            .map_or(bar_rect.left(), |r| r.right() + 0.5 * TAB_GAP),
+                    };
+                    row_ui
+                        .painter()
+                        .vline(x, bar_rect.y_range(), Stroke::new(2.0, pal.tab_accent));
+                    row_ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
             }
         }
 
@@ -507,7 +591,13 @@ impl AdvancedMetaApp {
             crate::i18n::Language::English => "New chart tab",
             crate::i18n::Language::Turkish => "Yeni grafik sekmesi",
         };
-        if row_ui.small_button("+").on_hover_text(add_tip).clicked() {
+        row_ui.spacing_mut().button_padding = egui::Vec2::ZERO;
+        let add_btn = egui::Button::new(egui::RichText::new("+").size(dims.font));
+        if row_ui
+            .add_sized([dims.height, dims.height], add_btn)
+            .on_hover_text(add_tip)
+            .clicked()
+        {
             add_new = true;
         }
 
@@ -520,7 +610,9 @@ impl AdvancedMetaApp {
             self.renaming_chart_tab = Some((idx, draft));
         }
 
-        if let Some(idx) = close_idx {
+        if let Some((from, slot)) = move_to {
+            self.move_chart_tab(from, slot);
+        } else if let Some(idx) = close_idx {
             self.close_chart_tab(idx);
         } else if let Some(idx) = switch_to {
             self.switch_chart_tab(idx);
@@ -535,7 +627,6 @@ impl AdvancedMetaApp {
         all_symbols: &[String],
         pal: &ThemePalette,
     ) {
-        self.render_chart_tab_bar(ui, pal);
         let total_rect = ui.available_rect_before_wrap();
         if total_rect.width() < 20.0 || total_rect.height() < 20.0 || self.panes.is_empty() {
             return;
@@ -811,6 +902,7 @@ impl AdvancedMetaApp {
             orders: &self.orders,
             history_deals: &self.history_deals,
             alerts: &self.alerts,
+            alarm_display: self.alarm_display,
             synced_crosshair: self.shared_crosshair.as_ref(),
             ticks: &self.ticks,
             server_now_sec,
@@ -831,6 +923,13 @@ impl AdvancedMetaApp {
             pal,
             lang: self.language,
             magnifier_diameter: self.magnifier_diameter,
+            favorite_tools: &self.favorite_tools,
+            news: self.news_state.show_on_chart.then(|| crate::chart::NewsOverlay {
+                items: &self.news_state.items,
+                filter: self.news_state.filter,
+                now: chrono::Utc::now().timestamp(),
+                server_offset: self.news_state.server_offset,
+            }),
         };
         for pane in &mut self.panes {
             pane.chart_state.magnifier_diameter = self.magnifier_diameter;
@@ -888,6 +987,11 @@ impl AdvancedMetaApp {
                 .drawings
                 .drawings_for(&self.panes[pane_idx].symbol)
                 .to_vec();
+            self.panes[pane_idx]
+                .chart_state
+                .drawings
+                .tool_defaults
+                .clone_from(&self.tool_defaults);
             render_chart_pane_cell(
                 ui,
                 cell_rect,
@@ -898,6 +1002,8 @@ impl AdvancedMetaApp {
                 &mut self.panes[pane_idx],
                 &mut acts,
             );
+            self.tool_defaults
+                .clone_from(&self.panes[pane_idx].chart_state.drawings.tool_defaults);
             if self.panes[pane_idx].chart_state.drawings.active_tool != prev_tool {
                 tool_sync = Some(self.panes[pane_idx].chart_state.drawings.active_tool);
             }
@@ -941,6 +1047,11 @@ impl AdvancedMetaApp {
                 .drawings_for(&self.panes[pop_idx].symbol)
                 .to_vec();
             let panes_ref = &mut self.panes[pop_idx];
+            panes_ref
+                .chart_state
+                .drawings
+                .tool_defaults
+                .clone_from(&self.tool_defaults);
             egui::Area::new(popup_area_id)
                 .order(egui::Order::Middle)
                 .fixed_pos(pop_rect.min)
@@ -983,6 +1094,8 @@ impl AdvancedMetaApp {
                     );
                     ui.expand_to_include_rect(pop_rect);
                 });
+            self.tool_defaults
+                .clone_from(&self.panes[pop_idx].chart_state.drawings.tool_defaults);
             if self.panes[pop_idx].chart_state.drawings.active_tool != prev_pop_tool {
                 tool_sync = Some(self.panes[pop_idx].chart_state.drawings.active_tool);
             }
@@ -1051,6 +1164,7 @@ impl AdvancedMetaApp {
         let need_more_panes = acts.need_more_panes;
         let magnifier_older_reqs = acts.magnifier_older_reqs;
         let place_setup_orders = acts.place_setup_orders;
+        let picked_fav_tool = acts.picked_fav_tool;
         let sym_change = acts.sym_change;
         let tf_change = acts.tf_change;
         let close_pane = acts.close_pane;
@@ -1112,10 +1226,9 @@ impl AdvancedMetaApp {
                 tp,
             });
         }
-        for (symbol, condition, value) in add_alerts {
+        for (symbol, value) in add_alerts {
             self.handle_toolbox_action(crate::toolbox::ToolboxAction::AddAlert {
                 symbol,
-                condition,
                 value,
                 note: String::new(),
             });
@@ -1128,6 +1241,10 @@ impl AdvancedMetaApp {
         }
         for id in delete_alerts {
             self.handle_toolbox_action(crate::toolbox::ToolboxAction::DeleteAlert(id));
+        }
+        for (symbol, side, lots) in acts.quick_orders {
+            let kind = crate::config::OrderKind::Market;
+            self.route_order(symbol, side, kind, lots, 0.0, 0.0, 0.0);
         }
         if !place_setup_orders.is_empty() {
             if let Some(reason) = self.guardian_block_reason() {
@@ -1163,6 +1280,14 @@ impl AdvancedMetaApp {
                     self.request_pane_bars(idx, start_pos);
                 }
             }
+        }
+        if let Some(tool) = picked_fav_tool {
+            for pane in &mut self.panes {
+                pane.chart_state.drawings.select_tool(tool);
+            }
+        }
+        for idx in acts.magnifier_on_panes {
+            self.request_magnifier_bars(idx);
         }
         for (idx, ts) in magnifier_older_reqs {
             self.request_older_magnifier_bars(idx, ts);
@@ -1456,12 +1581,12 @@ fn render_chart_pane_cell(
                         }
 
                         let tf_combo = egui::ComboBox::from_id_salt(("pane_tf", pane_id))
-                            .selected_text(pane.timeframe.as_str())
+                            .selected_text(pane.timeframe.short_label())
                             .width(50.0)
                             .show_ui(ui, |ui| {
                                 for tf in Timeframe::ALL {
                                     if ui
-                                        .selectable_label(pane.timeframe == tf, tf.as_str())
+                                        .selectable_label(pane.timeframe == tf, tf.short_label())
                                         .clicked()
                                     {
                                         acts.tf_change = Some((pane_idx, tf));
@@ -1470,6 +1595,11 @@ fn render_chart_pane_cell(
                                 }
                             });
                         if tf_combo.response.clicked() {
+                            acts.clicked_pane = Some(pane_idx);
+                        }
+
+                        let quick = &mut pane.chart_state.quick_order;
+                        if crate::chart::quick_order_toggle(ui, quick, shared.lang).clicked() {
                             acts.clicked_pane = Some(pane_idx);
                         }
 
@@ -1561,7 +1691,7 @@ fn render_chart_pane_cell(
                 timeout_msg = crate::i18n::chart_timed_out_loading(
                     shared.lang,
                     &pane.symbol,
-                    pane.timeframe.as_str(),
+                    &pane.timeframe.short_label(),
                 );
                 Some(timeout_msg.as_str())
             } else {
@@ -1596,6 +1726,7 @@ fn render_chart_pane_cell(
                                 orders: shared.orders,
                                 history_deals: shared.history_deals,
                                 alerts: shared.alerts,
+                                alarm_display: shared.alarm_display,
                                 synced_crosshair: shared.synced_crosshair,
                                 chart_style: shared.chart_style,
                                 renko_brick_size: shared.renko_brick_size,
@@ -1613,6 +1744,7 @@ fn render_chart_pane_cell(
                                 magnifier_timeframe: pane.magnifier_timeframe,
                                 magnifier_loading: pane.magnifier_loading,
                                 magnifier_diameter: shared.magnifier_diameter,
+                                favorite_tools: shared.favorite_tools,
                                 account_equity: shared.account_equity,
                                 setup_tick_value: setup_spec.tick_value,
                                 setup_tick_size: setup_spec.tick_size,
@@ -1620,6 +1752,7 @@ fn render_chart_pane_cell(
                                 setup_volume_max: setup_spec.volume_max,
                                 setup_volume_step: setup_spec.volume_step,
                                 lang: shared.lang,
+                                news: shared.news,
                             },
                         )
                     },
@@ -1635,8 +1768,8 @@ fn render_chart_pane_cell(
             if let Some(ch) = chart_out.hovered_crosshair {
                 acts.frame_crosshair = Some(ch);
             }
-            if let Some((price, condition)) = chart_out.add_alert {
-                acts.add_alerts.push((pane.symbol.clone(), condition, price));
+            if let Some(price) = chart_out.add_alert {
+                acts.add_alerts.push((pane.symbol.clone(), price));
             }
             if let Some((id, value)) = chart_out.move_alert {
                 acts.move_alerts.push((id, value));
@@ -1653,17 +1786,26 @@ fn render_chart_pane_cell(
             if chart_out.open_order_ticket {
                 acts.open_order_pane = Some(pane_idx);
             }
+            if let Some((side, lots)) = chart_out.quick_order {
+                acts.quick_orders.push((pane.symbol.clone(), side, lots));
+            }
             if chart_out.refresh_chart {
                 acts.refresh_pane = Some(pane_idx);
             }
             if chart_out.need_more {
                 acts.need_more_panes.push(pane_idx);
             }
+            if chart_out.magnifier_turned_on {
+                acts.magnifier_on_panes.push(pane_idx);
+            }
             if let Some(ts) = chart_out.magnifier_need_older_ts {
                 acts.magnifier_older_reqs.push((pane_idx, ts));
             }
             if !chart_out.place_setup_orders.is_empty() {
                 acts.place_setup_orders.extend(chart_out.place_setup_orders);
+            }
+            if let Some(tool) = chart_out.selected_favorite_tool {
+                acts.picked_fav_tool = Some(tool);
             }
         },
     );
@@ -1758,6 +1900,53 @@ fn step_hover_popup(
     (None, false)
 }
 
+const TAB_GAP: f32 = 1.0;
+/// Horizontal text padding per side at scale 1.0.
+const TAB_PAD_X: f32 = 6.0;
+
+pub(super) struct TabDims {
+    pub(super) height: f32,
+    font: f32,
+    /// Relative to the default 20 pt tab; scales horizontal padding and caps.
+    scale: f32,
+}
+
+/// Chart tab metrics for the "Size" setting.
+/// Height grows slower than width so the smallest size stays readable.
+pub(super) fn tab_dims(tab_size: f32) -> TabDims {
+    let height = (12.0 + tab_size / 15.0).round();
+    TabDims {
+        height,
+        font: (height * 1.15).round() / 2.0,
+        scale: height / 20.0,
+    }
+}
+
+/// Hugs the name, capped so one long name cannot take over the bar.
+fn tab_width(text_w: f32, dims: &TabDims) -> f32 {
+    text_w.min(220.0 * dims.scale) + 2.0 * TAB_PAD_X * dims.scale
+}
+
+#[cfg(test)]
+mod tab_dims_tests {
+    use super::{tab_dims, tab_width};
+
+    #[test]
+    fn width_hugs_text_and_caps_long_names() {
+        let m = tab_dims(120.0);
+        assert_eq!(tab_width(40.0, &m), 52.0);
+        assert_eq!(tab_width(999.0, &m), 232.0);
+    }
+
+    #[test]
+    fn height_and_font_scale_with_tab_size() {
+        let [s, m, l] = [60.0, 120.0, 240.0].map(tab_dims);
+        assert_eq!((s.height, m.height, l.height), (16.0, 20.0, 28.0));
+        assert_eq!((s.font, m.font, l.font), (9.0, 11.5, 16.0));
+        assert_eq!(m.scale, 1.0);
+    }
+}
+
 #[cfg(test)]
 mod hover_tests {
     use super::*;
@@ -1777,12 +1966,11 @@ mod hover_tests {
         let id = pane_a.chart_state.drawings.alloc_id();
         pane_a.chart_state.drawings.add_drawing(
             "EURUSD",
-            ChartDrawing {
+            ChartDrawing::new(
                 id,
-                color: DrawingTool::HorizontalLine.color(),
-                geometry: DrawingGeometry::HorizontalLine { price: 1.2345 },
-                group: None,
-            },
+                DrawingTool::HorizontalLine.color(),
+                DrawingGeometry::HorizontalLine { price: 1.2345 },
+            ),
         );
         let cur = pane_a.chart_state.drawings.drawings_for(&pane_a.symbol);
         assert_ne!(cur, prev.as_slice(), "drawing list must change after add_drawing");

@@ -383,6 +383,19 @@ fn encode_u64_arg_body(cmd: u32, value: u64) -> Vec<u8> {
 pub fn timeframe_to_mt5_code(tf_str: &str) -> u32 {
     match tf_str {
         "M1" => 1,
+        "M2" => 2,
+        "M3" => 3,
+        "M10" => 10,
+        "M4" => 4,
+        "M6" => 6,
+        "M12" => 12,
+        "M20" => 20,
+        "H3" => 16387,
+        "H2" => 16386,
+        "H6" => 16390,
+        "H8" => 16392,
+        "H12" => 16396,
+        "MN1" => 49153,
         "M5" => 5,
         "M15" => 15,
         "M30" => 30,
@@ -1209,6 +1222,16 @@ impl DirectMt5Client {
         from_ts: i64,
         to_ts: i64,
     ) -> Result<Vec<HistoryDealItem>, String> {
+        self.fetch_history_deals_limited(from_ts, to_ts, 500)
+    }
+
+    /// Newest first, at most `limit` deals.
+    pub fn fetch_history_deals_limited(
+        &mut self,
+        from_ts: i64,
+        to_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryDealItem>, String> {
         let body = encode_time_range_body(CMD_HISTORY_DEALS_RANGE, from_ts, to_ts);
         let (rc, st, pl) = self.exchange(&body)?;
         if rc != CMD_HISTORY_DEALS_RANGE {
@@ -1226,7 +1249,7 @@ impl DirectMt5Client {
         let mut out = Vec::with_capacity(n);
         for i in (0..n).rev() {
             out.push(decode_history_deal(&records[i * DEAL_SIZE..(i + 1) * DEAL_SIZE])?);
-            if out.len() >= 500 {
+            if out.len() >= limit {
                 break;
             }
         }

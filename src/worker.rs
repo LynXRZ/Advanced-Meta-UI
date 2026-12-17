@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -12,6 +12,7 @@ use std::os::windows::process::CommandExt;
 
 use eframe::egui;
 
+use crate::indicators::bar_bucket_time;
 use crate::mt5_pipe::{
     pipe_exists_in_namespace, resolve_mt5_pipe_name, resolve_symbol_for_account, round_to_digits,
     timeframe_to_mt5_code, DirectMt5Client, MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT,
@@ -19,7 +20,7 @@ use crate::mt5_pipe::{
 };
 use crate::protocol::{
     AccountPayload, ActiveBridge, BarItem, BridgeMode, DriverCommand, DriverEvent, HelloPayload,
-    OrderItem, PositionItem, TerminalLogLine,
+    OrderItem, PositionItem, TerminalLogLine, Timeframe, daily_ref,
 };
 
 const EMBEDDED_WORKER_PY: &str = include_str!("../python/mt5_worker.py");
@@ -263,79 +264,91 @@ fn try_connect_rust_primary(
     })
 }
 
-fn aggregate_m15_to_m45(
-    rates: &[BarItem],
-    digits: i32,
-    drop_oldest_incomplete: bool,
-) -> (Vec<BarItem>, u32) {
-    let mut buckets: Vec<BarItem> = Vec::new();
-    let mut bucket_counts: Vec<u32> = Vec::new();
+/// Bucket a source bar belongs to. MT5 stamps W1 bars on Sunday, so weekly targets
+/// look one day ahead to land on the Monday that week actually starts.
+fn agg_bucket(time: i64, tf: Timeframe) -> i64 {
+    let shift = if tf.is_weekly() { 86_400 } else { 0 };
+    bar_bucket_time(time + shift, tf)
+}
 
-    for r in rates {
-        let b_time = (r.time / 2700) * 2700;
+/// Combines ascending source bars into `target_tf` candles. Returns them with the number of
+/// source bars discarded along with a possibly incomplete oldest candle.
+fn aggregate_bars_to_timeframe(
+    src: &[BarItem],
+    target_tf: Timeframe,
+    digits: i32,
+    drop_incomplete_oldest: bool,
+) -> (Vec<BarItem>, usize) {
+    let mut buckets: Vec<BarItem> = Vec::new();
+    let mut first_bucket_len = 0;
+
+    for r in src {
+        let b_time = agg_bucket(r.time, target_tf);
         let o = round_to_digits(r.open, digits);
         let h = round_to_digits(r.high, digits);
         let l = round_to_digits(r.low, digits);
         let c = round_to_digits(r.close, digits);
 
-        if let Some(last) = buckets.last_mut().filter(|b| b.time == b_time) {
-            if h > last.high {
-                last.high = h;
+        match buckets.last_mut() {
+            Some(cur) if cur.time == b_time => {
+                cur.high = cur.high.max(h);
+                cur.low = cur.low.min(l);
+                cur.close = c;
+                cur.volume += r.volume;
             }
-            if l < last.low {
-                last.low = l;
-            }
-            last.close = c;
-            last.volume = last.volume.saturating_add(r.volume);
-            if let Some(cnt) = bucket_counts.last_mut() {
-                *cnt += 1;
-            }
-        } else {
-            buckets.push(BarItem {
+            _ => buckets.push(BarItem {
                 time: b_time,
                 open: o,
                 high: h,
                 low: l,
                 close: c,
                 volume: r.volume,
-            });
-            bucket_counts.push(1);
+            }),
+        }
+        if buckets.len() == 1 {
+            first_bucket_len += 1;
         }
     }
 
-    let mut dropped_m15 = 0u32;
-    if drop_oldest_incomplete && buckets.len() > 1 {
-        dropped_m15 = bucket_counts[0];
+    let mut dropped = 0;
+    if drop_incomplete_oldest && buckets.len() > 1 {
+        dropped = first_bucket_len;
         buckets.remove(0);
     }
-    (buckets, dropped_m15)
+
+    (buckets, dropped)
 }
 
-fn trim_m45_overlap(
+fn trim_agg_overlap(
     bars: &mut Vec<BarItem>,
     rates: &[BarItem],
-    m15_start: u32,
+    tf: Timeframe,
+    src_start: u32,
     prev_cursor: Option<u32>,
 ) {
     let Some(prev_c) = prev_cursor else {
         return;
     };
-    let overlap = (prev_c as usize).saturating_sub(m15_start as usize);
+    let overlap = (prev_c as usize).saturating_sub(src_start as usize);
     if overlap == 0 {
         return;
     }
     // `rates` is oldest-to-newest, while MT5 positions count backwards from
-    // the newest bar (`rates[len - 1]` is at `m15_start`), so the overlap sits
+    // the newest bar (`rates[len - 1]` is at `src_start`), so the overlap sits
     // at `rates.len() - overlap` from the end, not `overlap` from index 0.
     let Some(boundary_idx) = rates.len().checked_sub(overlap) else {
         bars.clear();
         return;
     };
     if let Some(boundary_bar) = rates.get(boundary_idx) {
-        let boundary_bucket = boundary_bar.time - (boundary_bar.time % 2700);
+        let boundary_bucket = agg_bucket(boundary_bar.time, tf);
         bars.retain(|b| b.time < boundary_bucket);
     }
 }
+
+/// Per `(symbol, tf_label)`: number of aggregated bars a pane holds -> source position
+/// where its history ends. Keyed by count so a latest-bar refresh doesn't rewind scroll-back.
+type AggCursors = HashMap<(String, String), BTreeMap<u32, u32>>;
 
 fn is_pipe_transport_error(err: &str) -> bool {
     err.contains("NamedPipe")
@@ -359,7 +372,7 @@ struct PendingRustBarTask {
 fn fetch_bars_via_rust(
     client: &mut DirectMt5Client,
     rust_symbols: &mut Vec<String>,
-    m45_cursors: &mut HashMap<String, u32>,
+    agg_cursors: &mut AggCursors,
     request_id: &str,
     req_symbol: &str,
     tf_str: &str,
@@ -381,46 +394,45 @@ fn fetch_bars_via_rust(
     let digits = si.digits.clamp(0, 8);
     let count = count_in.clamp(10, 5000);
 
-    if start_pos == 0 && tf_str == "M45" {
-        m45_cursors.remove(&resolved);
-    }
-
-    if tf_str == "M45" {
-        let m15_start = if start_pos == 0 {
-            0
+    let aggregated = Timeframe::from_label(tf_str)
+        .and_then(|tf| Some((tf, tf.base_aggregation_source()?)));
+    if let Some((tf, (source, factor))) = aggregated {
+        let cursors = agg_cursors.entry((resolved.clone(), tf_str.to_string())).or_default();
+        // Live candles added since a page was served shift positions by about `factor` each.
+        let prev_cursor = cursors
+            .range(..=start_pos)
+            .next_back()
+            .filter(|_| start_pos > 0)
+            .map(|(&held, &pos)| pos.saturating_add((start_pos - held).saturating_mul(factor)));
+        let overlap = factor.saturating_mul(10).clamp(30, 1000);
+        let (src_start, extra) = if start_pos == 0 {
+            (0, factor.saturating_mul(2))
         } else {
-            m45_cursors
-                .get(&resolved)
-                .copied()
-                .unwrap_or(start_pos.saturating_mul(3))
-                .saturating_sub(30)
+            let pos = prev_cursor.unwrap_or(start_pos.saturating_mul(factor));
+            (pos.saturating_sub(overlap), overlap + factor)
         };
-        let extra = if start_pos == 0 { 6 } else { 36 };
-        let m15_count = (count.saturating_mul(3) + extra).min(15000);
-        let rates = client.copy_rates_from_pos(&resolved, 15, m15_start, m15_count)?;
+        // shortcut: one 15000-bar request per page, so very large factors (e.g. M9999 from M1)
+        // return few candles per page; loop over several requests if that matters.
+        let src_count = count.saturating_mul(factor).saturating_add(extra).min(15000);
+        let code = timeframe_to_mt5_code(source.as_str());
+        let rates = client.copy_rates_from_pos(&resolved, code, src_start, src_count)?;
         if rates.is_empty() {
             return Ok((Vec::new(), digits, false));
         }
-        let reached_end = (rates.len() as u32) < m15_count;
-        let (mut bars, dropped_m15) = aggregate_m15_to_m45(&rates, digits, !reached_end);
-        let prev_cursor = m45_cursors.get(&resolved).copied();
+        let reached_end = (rates.len() as u32) < src_count;
+        let (mut bars, dropped) = aggregate_bars_to_timeframe(&rates, tf, digits, !reached_end);
         if start_pos == 0 && bars.len() > count as usize {
-            let keep_from = bars.len() - count as usize;
-            let trimmed = bars.split_off(keep_from);
-            let oldest_kept_time = trimmed[0].time;
-            let consumed_m15 = rates.iter().filter(|r| r.time >= oldest_kept_time).count() as u32;
-            m45_cursors.insert(resolved, consumed_m15);
-            bars = trimmed;
+            bars.drain(..bars.len() - count as usize);
+            let oldest = bars[0].time;
+            let consumed = rates.iter().filter(|r| agg_bucket(r.time, tf) >= oldest).count();
+            cursors.insert(bars.len() as u32, consumed as u32);
         } else {
-            // Trim any overlapping newest M45 bars that were already covered by
-            // the previous page (because m15_start backs up by ~30 M15 bars).
+            // Drop candles the previous page already covered (we re-request `overlap` bars).
             if start_pos > 0 {
-                trim_m45_overlap(&mut bars, &rates, m15_start, prev_cursor);
+                trim_agg_overlap(&mut bars, &rates, tf, src_start, prev_cursor);
             }
-            m45_cursors.insert(
-                resolved,
-                m15_start + (rates.len() as u32).saturating_sub(dropped_m15),
-            );
+            let end = src_start + (rates.len() as u32).saturating_sub(dropped as u32);
+            cursors.insert(start_pos + bars.len() as u32, end);
         }
         let _ = request_id;
         return Ok((bars, digits, !reached_end));
@@ -824,9 +836,12 @@ impl WorkerBridge {
             let mut rust_positions = Vec::new();
             let mut rust_orders = Vec::new();
             let mut rust_sym_specs: HashMap<String, (f64, f64)> = HashMap::new();
-            let mut rust_m45_cursors: HashMap<String, u32> = HashMap::new();
+            let mut rust_agg_cursors = AggCursors::new();
             let mut pending_rust_bars: Vec<PendingRustBarTask> = Vec::new();
             let mut last_ticks: HashMap<String, (f64, f64, i64)> = HashMap::new();
+            // Daily-ref cache: symbol -> next retry (None = done for this UTC day).
+            let mut daily_ref_due: HashMap<String, Option<Instant>> = HashMap::new();
+            let mut daily_ref_key = (0u64, String::new());
             let mut last_rust_probe = Instant::now() - Duration::from_secs(30);
             let mut last_rust_state_sync = Instant::now() - Duration::from_secs(10);
             let mut fast_sync_until = Instant::now();
@@ -895,7 +910,7 @@ impl WorkerBridge {
                                    rust_pos: &mut Vec<crate::mt5_pipe::PipePosition>,
                                    rust_ord: &mut Vec<crate::mt5_pipe::PipeOrder>,
                                    rust_specs: &mut HashMap<String, (f64, f64)>,
-                                   m45_cur: &mut HashMap<String, u32>,
+                                   agg_cur: &mut AggCursors,
                                    pending_bars: &mut Vec<PendingRustBarTask>,
                                    ticks_cache: &mut HashMap<String, (f64, f64, i64)>,
                                    fb_reported: &mut bool|
@@ -903,7 +918,7 @@ impl WorkerBridge {
                 *rust_c = None;
                 data_path_out.clear();
                 rust_specs.clear();
-                m45_cur.clear();
+                agg_cur.clear();
                 pending_bars.clear();
                 ticks_cache.clear();
                 match mode_now {
@@ -1040,7 +1055,7 @@ impl WorkerBridge {
                 &mut rust_positions,
                 &mut rust_orders,
                 &mut rust_sym_specs,
-                &mut rust_m45_cursors,
+                &mut rust_agg_cursors,
                 &mut pending_rust_bars,
                 &mut last_ticks,
                 &mut fallback_reported,
@@ -1067,7 +1082,7 @@ impl WorkerBridge {
                         &mut rust_positions,
                         &mut rust_orders,
                         &mut rust_sym_specs,
-                        &mut rust_m45_cursors,
+                        &mut rust_agg_cursors,
                         &mut pending_rust_bars,
                         &mut last_ticks,
                         &mut fallback_reported,
@@ -1145,7 +1160,7 @@ impl WorkerBridge {
                             &mut rust_positions,
                             &mut rust_orders,
                             &mut rust_sym_specs,
-                            &mut rust_m45_cursors,
+                            &mut rust_agg_cursors,
                             &mut pending_rust_bars,
                             &mut last_ticks,
                             &mut fallback_reported,
@@ -1174,7 +1189,7 @@ impl WorkerBridge {
                                     &mut rust_positions,
                                     &mut rust_orders,
                                     &mut rust_sym_specs,
-                                    &mut rust_m45_cursors,
+                                    &mut rust_agg_cursors,
                                     &mut pending_rust_bars,
                                     &mut last_ticks,
                                     &mut fallback_reported,
@@ -1204,7 +1219,7 @@ impl WorkerBridge {
                                 &mut rust_positions,
                                 &mut rust_orders,
                                 &mut rust_sym_specs,
-                                &mut rust_m45_cursors,
+                                &mut rust_agg_cursors,
                                 &mut pending_rust_bars,
                                 &mut last_ticks,
                                 &mut fallback_reported,
@@ -1253,7 +1268,7 @@ impl WorkerBridge {
                             match fetch_bars_via_rust(
                                 c,
                                 &mut rust_symbols,
-                                &mut rust_m45_cursors,
+                                &mut rust_agg_cursors,
                                 &request_id,
                                 &symbol,
                                 &timeframe,
@@ -1312,6 +1327,32 @@ impl WorkerBridge {
                                         let _ = event_tx.send(DriverEvent::Error {
                                             request_id,
                                             message: err,
+                                        });
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                        DriverCommand::GetDeals { request_id, from_ts, to_ts }
+                            if rust_client.is_some() =>
+                        {
+                            let c = rust_client.as_mut().unwrap();
+                            match c.fetch_history_deals_limited(from_ts, to_ts, usize::MAX) {
+                                Ok(deals) => {
+                                    let _ = event_tx.send(DriverEvent::History {
+                                        request_id,
+                                        deals,
+                                        orders: Vec::new(),
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                Err(e) => {
+                                    if is_pipe_transport_error(&e) {
+                                        trigger_pipe_err = Some(e);
+                                    } else {
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id,
+                                            message: format!("GetDeals failed: {e}"),
                                         });
                                         ctx.request_repaint();
                                     }
@@ -1690,7 +1731,7 @@ impl WorkerBridge {
                         match fetch_bars_via_rust(
                             c,
                             &mut rust_symbols,
-                            &mut rust_m45_cursors,
+                            &mut rust_agg_cursors,
                             &task.request_id,
                             &task.symbol,
                             &task.timeframe,
@@ -1789,6 +1830,57 @@ impl WorkerBridge {
                         }
                     }
 
+                    let utc_day = std::time::SystemTime::now()
+                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() / 86_400);
+                    if daily_ref_key.0 != utc_day || daily_ref_key.1 != rust_data_path {
+                        daily_ref_key = (utc_day, rust_data_path.clone());
+                        daily_ref_due.clear();
+                    }
+                    // At most one symbol per loop pass, so ticks are not held up.
+                    let next = subscribed_symbols.iter().find(|s| {
+                        daily_ref_due
+                            .get(*s)
+                            .is_none_or(|due| due.is_some_and(|at| Instant::now() >= at))
+                    });
+                    if let Some(req_sym) = next.filter(|_| trigger_pipe_err.is_none()) {
+                        let resolved = resolve_symbol_for_account(req_sym, &rust_symbols);
+                        let _ = c.symbol_select(&resolved, true);
+                        let retry = Some(Instant::now() + Duration::from_secs(30));
+                        let d1 = timeframe_to_mt5_code("D1");
+                        let due = match c.copy_rates_from_pos(&resolved, d1, 0, 2) {
+                            Ok(rates) => {
+                                let bars: Vec<BarItem> = rates
+                                    .iter()
+                                    .map(|b| BarItem {
+                                        time: b.time,
+                                        open: b.open,
+                                        high: b.high,
+                                        low: b.low,
+                                        close: b.close,
+                                        volume: b.volume,
+                                    })
+                                    .collect();
+                                if let Some(ref_price) = daily_ref(&bars) {
+                                    let _ = event_tx.send(DriverEvent::DailyRef {
+                                        symbol: req_sym.clone(),
+                                        ref_price,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                // Fewer than 2 bars: history may still be syncing.
+                                if bars.len() >= 2 { None } else { retry }
+                            }
+                            Err(e) => {
+                                if is_pipe_transport_error(&e) {
+                                    trigger_pipe_err = Some(e);
+                                }
+                                retry
+                            }
+                        };
+                        daily_ref_due.insert(req_sym.clone(), due);
+                    }
+
                     if trigger_pipe_err.is_none() {
                         let state_every = if Instant::now() < fast_sync_until {
                             Duration::from_millis(80)
@@ -1827,7 +1919,7 @@ impl WorkerBridge {
                                 &mut rust_positions,
                                 &mut rust_orders,
                                 &mut rust_sym_specs,
-                                &mut rust_m45_cursors,
+                                &mut rust_agg_cursors,
                                 &mut pending_rust_bars,
                                 &mut last_ticks,
                                 &mut fallback_reported,
@@ -1888,7 +1980,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aggregate_m15_to_m45_combines_ohlcv_buckets() {
+    fn aggregate_bars_to_timeframe_handles_custom_buckets() {
+        let bar = |time: i64, price: f64| BarItem {
+            time,
+            open: price,
+            high: price + 1.0,
+            low: price - 1.0,
+            close: price + 0.5,
+            volume: 10,
+        };
+        let check = |label: &str, times: &[i64], want_time: i64| {
+            let tf = Timeframe::from_label(label).unwrap();
+            let src: Vec<BarItem> =
+                times.iter().enumerate().map(|(i, &t)| bar(t, 100.0 + i as f64)).collect();
+            let (bars, _) = aggregate_bars_to_timeframe(&src, tf, 5, false);
+            assert_eq!(bars.len(), 2, "{label}");
+            let b = bars[0];
+            let n = (times.len() - 1) as f64; // last source bar opens the next bucket
+            assert_eq!(b.time, want_time, "{label}");
+            assert_eq!((b.open, b.high), (100.0, 100.0 + n), "{label}");
+            assert_eq!((b.low, b.close), (99.0, 99.5 + n), "{label}");
+            assert_eq!(b.volume, 10 * n as u64, "{label}");
+        };
+        let m7: Vec<i64> = (0..8).map(|i| i * 60).collect();
+        check("M7", &m7, 0);
+        let h5: Vec<i64> = (0..6).map(|i| i * 3600).collect();
+        check("H5", &h5, 0);
+        check("D2", &[0, 86_400, 172_800], 0);
+        // Jan, Feb, Mar, Apr 2024 -> Q1 + start of Q2.
+        check("MN3", &[1_704_067_200, 1_706_745_600, 1_709_251_200, 1_711_929_600], 1_704_067_200);
+        // Sunday-stamped W1 bars bucket to the following Monday.
+        let tf = Timeframe::from_label("W2").unwrap();
+        let sunday = 1_704_585_600; // 2024-01-07
+        let weeks: Vec<BarItem> = (0..4).map(|i| bar(sunday + i * 604_800, 1.0)).collect();
+        let (bars, _) = aggregate_bars_to_timeframe(&weeks, tf, 5, false);
+        assert!(bars.iter().all(|b| bar_bucket_time(b.time, tf) == b.time));
+        assert_eq!(bars.iter().map(|b| b.volume).sum::<u64>(), 40);
+    }
+
+    #[test]
+    fn aggregate_m45_combines_ohlcv_buckets() {
         let base = 1796640300i64 - (1796640300i64 % 2700);
         let m15 = vec![
             BarItem { time: base - 900, open: 1.0, high: 1.1, low: 0.9, close: 1.05, volume: 10 },
@@ -1896,7 +2027,7 @@ mod tests {
             BarItem { time: base + 900, open: 1.15, high: 1.25, low: 1.1, close: 1.12, volume: 30 },
             BarItem { time: base + 1800, open: 1.12, high: 1.18, low: 1.08, close: 1.16, volume: 40 },
         ];
-        let (bars, dropped) = aggregate_m15_to_m45(&m15, 5, true);
+        let (bars, dropped) = aggregate_bars_to_timeframe(&m15, Timeframe::M45, 5, true);
         assert_eq!(dropped, 1);
         assert_eq!(bars.len(), 1);
         assert_eq!(bars[0].time, base);
@@ -1908,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    fn trim_m45_overlap_drops_only_newest_overlap_and_keeps_older_bars() {
+    fn trim_agg_overlap_drops_only_newest_overlap_and_keeps_older_bars() {
         let base = 1796640300i64 - (1796640300i64 % 2700);
         // 60 M15 bars = 20 M45 bars, oldest-to-newest.
         let rates: Vec<BarItem> = (0..60)
@@ -1921,11 +2052,11 @@ mod tests {
                 volume: 1,
             })
             .collect();
-        let (mut bars, _) = aggregate_m15_to_m45(&rates, 5, false);
+        let (mut bars, _) = aggregate_bars_to_timeframe(&rates, Timeframe::M45, 5, false);
         assert_eq!(bars.len(), 20);
         // Previous page ended at cursor 90, and this page backed up by 30 (m15_start = 60).
         // The newest 30 M15 bars (10 M45 bars) overlap and must be trimmed, leaving the 10 older ones.
-        trim_m45_overlap(&mut bars, &rates, 60, Some(90));
+        trim_agg_overlap(&mut bars, &rates, Timeframe::M45, 60, Some(90));
         assert_eq!(bars.len(), 10);
         assert_eq!(bars[0].time, base);
         assert_eq!(bars[9].time, base + 9 * 2700);

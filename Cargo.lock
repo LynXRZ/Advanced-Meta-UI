@@ -19,10 +19,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "advanced-meta-ui"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
- "copy_trader",
  "eframe",
  "egui_extras",
  "raw-window-handle",
@@ -320,18 +319,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
-]
-
-[[package]]
-name = "copy_trader"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "raw-window-handle",
- "serde",
- "serde_json",
- "tray-icon",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

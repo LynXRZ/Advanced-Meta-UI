@@ -1,23 +1,19 @@
 use eframe::egui;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use crate::engine::CopierEngine;
-use crate::i18n::{tr, translate_row_status, translate_side, translate_status};
-use crate::icon::render_green_c_rgba;
-use crate::mt5_pipe::connect_pair_with_fallback;
-use crate::types::{
+use crate::copy_trader::engine::CopierEngine;
+use crate::copy_trader::i18n::{tr, translate_row_status, translate_side, translate_status};
+use crate::copy_trader::mt5_pipe::connect_pair_with_fallback;
+use crate::copy_trader::types::{
     ActiveBridge, BridgeMode, CopierConfig, CopierSnapshotView, DiscoveredTerminal, Language,
     LotMode,
 };
-use crate::worker::discover_terminals;
+use crate::copy_trader::worker::discover_terminals;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconImage, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 enum RunnerCmd {
     Stop,
@@ -112,14 +108,6 @@ fn status_path(state_dir: &str, channel_name: &str) -> PathBuf {
     Path::new(state_dir).join(format!("copier_status_{}.json", safe_channel_name(channel_name)))
 }
 
-fn stop_request_path(state_dir: &str) -> PathBuf {
-    Path::new(state_dir).join("copier_stop_request.json")
-}
-
-fn show_request_path(state_dir: &str) -> PathBuf {
-    Path::new(state_dir).join("copier_show_request.json")
-}
-
 /// Small JSON status snapshot polled by Advanced Meta UI's own UI — decoupled from
 /// `CopierSnapshotView` so the two processes only need to agree on JSON shape, not types.
 #[derive(serde::Serialize)]
@@ -196,13 +184,6 @@ fn parse_symbol_map(raw: &str) -> HashMap<String, String> {
     map
 }
 
-struct ExternalSentinels {
-    hwnd: Arc<AtomicIsize>,
-    hidden_to_tray: Arc<AtomicBool>,
-    stop_sentinel: PathBuf,
-    show_sentinel: PathBuf,
-}
-
 pub struct CopyTraderPanel {
     cfg: CopierConfig,
     cfg_path: PathBuf,
@@ -215,205 +196,6 @@ pub struct CopyTraderPanel {
     worker_thread: Option<JoinHandle<()>>,
     paused_new_entries: bool,
     save_banner: Option<String>,
-}
-
-struct CopyTraderApp {
-    panel: CopyTraderPanel,
-    tray_icon: Option<TrayIcon>,
-    tray_show_item: MenuItem,
-    tray_exit_item: MenuItem,
-    allow_exit: Arc<AtomicBool>,
-    hidden_to_tray: Arc<AtomicBool>,
-    hwnd: Arc<AtomicIsize>,
-    menu_on_left_click: bool,
-    /// On some Windows/winit combinations, `ViewportBuilder::with_visible(false)` at
-    /// creation isn't enough on its own and the window still flashes visible for the
-    /// first frame or two. Re-send `Visible(false)` for the first several frames after
-    /// a `--start-minimized` launch as a belt-and-braces fix.
-    startup_hide_frames: u8,
-}
-
-fn install_windows_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-
-    if let Ok(segoe) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoe_ui".to_owned(), Arc::new(egui::FontData::from_owned(segoe)));
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            list.insert(0, "segoe_ui".to_owned());
-        }
-    }
-
-    if let Ok(consola) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts
-            .font_data
-            .insert("consolas".to_owned(), Arc::new(egui::FontData::from_owned(consola)));
-        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            list.insert(0, "consolas".to_owned());
-        }
-    }
-
-    ctx.set_fonts(fonts);
-}
-
-fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
-    #[cfg(windows)]
-    {
-        if let Ok(handle) = cc.window_handle() {
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                return win32.hwnd.get();
-            }
-        }
-    }
-    let _ = cc;
-    0
-}
-
-fn is_window_minimized(hwnd: isize, hidden_to_tray: &AtomicBool) -> bool {
-    if hidden_to_tray.load(Ordering::SeqCst) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if hwnd != 0 {
-            unsafe {
-                if windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(hwnd as _) != 0 {
-                    return true;
-                }
-            }
-        }
-    }
-    let _ = hwnd;
-    false
-}
-
-fn restore_window(ctx: &egui::Context, hwnd: isize, hidden_to_tray: &AtomicBool) {
-    hidden_to_tray.store(false, Ordering::SeqCst);
-
-    #[cfg(windows)]
-    {
-        if hwnd != 0 {
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
-                };
-                if IsIconic(hwnd as _) != 0 {
-                    ShowWindow(hwnd as _, SW_RESTORE);
-                } else {
-                    ShowWindow(hwnd as _, SW_SHOW);
-                }
-                SetForegroundWindow(hwnd as _);
-            }
-        }
-    }
-    let _ = hwnd;
-
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    ctx.request_repaint();
-}
-
-impl CopyTraderApp {
-    fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        install_windows_fonts(&cc.egui_ctx);
-
-        let panel = CopyTraderPanel::new(!start_minimized);
-        let lang = panel.language();
-
-        let allow_exit = Arc::new(AtomicBool::new(false));
-        let hidden_to_tray = Arc::new(AtomicBool::new(start_minimized));
-        let hwnd_val = extract_hwnd(cc);
-        let hwnd = Arc::new(AtomicIsize::new(hwnd_val));
-        let mut tray_guard = None;
-
-        let s = tr(lang);
-        let tray_menu = Menu::new();
-        let show_item = MenuItem::new(s.tray_show, true, None);
-        let exit_item = MenuItem::new(s.tray_exit, true, None);
-        let show_id = show_item.id().clone();
-        let exit_id = exit_item.id().clone();
-        let _ = tray_menu.append(&show_item);
-        let _ = tray_menu.append(&PredefinedMenuItem::separator());
-        let _ = tray_menu.append(&exit_item);
-
-        let (rgba, w, h) = render_green_c_rgba(32);
-        if let Ok(tray_img) = TrayIconImage::from_rgba(rgba, w, h) {
-            if let Ok(built) = TrayIconBuilder::new()
-                .with_menu(Box::new(tray_menu))
-                .with_menu_on_left_click(true)
-                .with_tooltip("Advanced Meta UI - Copy Trader")
-                .with_icon(tray_img)
-                .build()
-            {
-                tray_guard = Some(built);
-            }
-        }
-
-        let ctx_tray = cc.egui_ctx.clone();
-        let hidden_tray = Arc::clone(&hidden_to_tray);
-        let hwnd_tray = Arc::clone(&hwnd);
-        TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            match event {
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-                | TrayIconEvent::DoubleClick {
-                    button: MouseButton::Left,
-                    ..
-                } => {
-                    let h = hwnd_tray.load(Ordering::SeqCst);
-                    if is_window_minimized(h, &hidden_tray) {
-                        restore_window(&ctx_tray, h, &hidden_tray);
-                    }
-                }
-                _ => {}
-            }
-        }));
-
-        let ctx_menu = cc.egui_ctx.clone();
-        let allow_exit_menu = Arc::clone(&allow_exit);
-        let hidden_menu = Arc::clone(&hidden_to_tray);
-        let hwnd_menu = Arc::clone(&hwnd);
-        MenuEvent::set_event_handler(Some(move |event: tray_icon::menu::MenuEvent| {
-            if event.id == show_id {
-                let h = hwnd_menu.load(Ordering::SeqCst);
-                restore_window(&ctx_menu, h, &hidden_menu);
-            } else if event.id == exit_id {
-                allow_exit_menu.store(true, Ordering::SeqCst);
-                let h = hwnd_menu.load(Ordering::SeqCst);
-                restore_window(&ctx_menu, h, &hidden_menu);
-                ctx_menu.send_viewport_cmd(egui::ViewportCommand::Close);
-                ctx_menu.request_repaint();
-            }
-        }));
-
-        let mut app = Self {
-            panel,
-            tray_icon: tray_guard,
-            tray_show_item: show_item,
-            tray_exit_item: exit_item,
-            allow_exit,
-            hidden_to_tray,
-            hwnd,
-            menu_on_left_click: true,
-            startup_hide_frames: if start_minimized { 15 } else { 0 },
-        };
-        // Auto-launched (e.g. standalone minimized) -> start copying immediately.
-        if start_minimized {
-            let sentinels = ExternalSentinels {
-                hwnd: Arc::clone(&app.hwnd),
-                hidden_to_tray: Arc::clone(&app.hidden_to_tray),
-                stop_sentinel: stop_request_path(&app.panel.cfg.state_dir),
-                show_sentinel: show_request_path(&app.panel.cfg.state_dir),
-            };
-            app.panel.start_with_sentinels(&cc.egui_ctx, Some(sentinels));
-        }
-        app
-    }
 }
 
 impl CopyTraderPanel {
@@ -497,14 +279,6 @@ impl CopyTraderPanel {
     }
 
     pub fn start(&mut self, ctx: &egui::Context) {
-        self.start_with_sentinels(ctx, None);
-    }
-
-    fn start_with_sentinels(
-        &mut self,
-        ctx: &egui::Context,
-        sentinels: Option<ExternalSentinels>,
-    ) {
         if self.is_running() {
             return;
         }
@@ -556,7 +330,7 @@ impl CopyTraderPanel {
             }) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    crate::notify::send_toast(
+                    crate::copy_trader::notify::send_toast(
                         "Copy Trader — Account Closed",
                         "Copy trader account is closed — paused until program opened.",
                     );
@@ -616,35 +390,10 @@ impl CopyTraderPanel {
                     }
                 }
 
-                // Standalone mode only: external process sentinel requests.
-                if let Some(ref sent) = sentinels {
-                    if sent.stop_sentinel.exists() {
-                        let _ = std::fs::remove_file(&sent.stop_sentinel);
-                        if let Ok(mut st) = shared.lock() {
-                            st.view.running = false;
-                            st.view.bridge_type = ActiveBridge::None;
-                            st.view.status_text = "Stopped".to_string();
-                            st.logs.push("[UI] Stop requested externally; exiting.".to_string());
-                        }
-                        write_disconnected_status(&status_file, "Stopped");
-                        repaint_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        repaint_ctx.request_repaint();
-                        return;
-                    }
-                    if sent.show_sentinel.exists() {
-                        let _ = std::fs::remove_file(&sent.show_sentinel);
-                        restore_window(
-                            &repaint_ctx,
-                            sent.hwnd.load(Ordering::SeqCst),
-                            &sent.hidden_to_tray,
-                        );
-                    }
-                }
-
                 engine.step();
                 let new_logs = engine.drain_logs();
                 for (title, body) in engine.drain_notifications() {
-                    crate::notify::send_toast(&title, &body);
+                    crate::copy_trader::notify::send_toast(&title, &body);
                 }
                 let mut view = engine.last_view.clone();
                 view.bridge_type = active_bridge;
@@ -719,65 +468,13 @@ impl Drop for CopyTraderPanel {
     }
 }
 
-impl eframe::App for CopyTraderApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        // Belt-and-braces: keep forcing the window hidden for the first several frames
-        // after a --start-minimized launch, in case with_visible(false) at creation
-        // didn't fully suppress the initial show on this platform.
-        if self.startup_hide_frames > 0 {
-            if self.hidden_to_tray.load(Ordering::SeqCst) {
-                self.startup_hide_frames -= 1;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                ctx.request_repaint();
-            } else {
-                self.startup_hide_frames = 0;
-            }
-        }
-
-        // Minimize to system tray when pressing the window 'X' button
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.allow_exit.load(Ordering::SeqCst)
-        {
-            self.hidden_to_tray.store(true, Ordering::SeqCst);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        }
-
-        // When minimized or hidden to tray, left-click enters the app directly (disable left-click menu).
-        // When open/visible, keep the existing left-click menu behavior.
-        let h = self.hwnd.load(Ordering::SeqCst);
-        let minimized_now = is_window_minimized(h, &self.hidden_to_tray)
-            || ctx.input(|i| i.viewport().minimized == Some(true));
-        let want_menu_on_left = !minimized_now;
-        if want_menu_on_left != self.menu_on_left_click {
-            if let Some(ref tray) = self.tray_icon {
-                tray.set_show_menu_on_left_click(want_menu_on_left);
-            }
-            self.menu_on_left_click = want_menu_on_left;
-        }
-
-        self.panel.poll_worker_finished();
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            let lang_changed = self.panel.render_ui(ui, &ctx, Some(&self.allow_exit));
-            if lang_changed {
-                let new_s = tr(self.panel.language());
-                self.tray_show_item.set_text(new_s.tray_show);
-                self.tray_exit_item.set_text(new_s.tray_exit);
-            }
-        });
-    }
-}
-
 impl CopyTraderPanel {
-    /// Renders the Copy Trader UI inside any `egui::Ui` (embedded window or standalone panel).
+    /// Renders the Copy Trader UI inside any `egui::Ui`.
     /// Returns `true` if the user changed the Copy Trader language setting.
     pub fn render_ui(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
-        allow_exit: Option<&Arc<AtomicBool>>,
     ) -> bool {
         self.poll_worker_finished();
         let mut lang_changed = false;
@@ -822,12 +519,6 @@ impl CopyTraderPanel {
             ui.colored_label(bridge_color, view.bridge_type.label_lang(lang));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(flag) = allow_exit {
-                    if ui.button(s.exit).clicked() {
-                        flag.store(true, Ordering::SeqCst);
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                }
                 if ui
                     .selectable_label(self.show_settings, s.settings)
                     .clicked()
@@ -1193,113 +884,5 @@ impl CopyTraderPanel {
             });
         }
         lang_changed
-    }
-}
-
-pub fn run_gui(start_minimized: bool) -> eframe::Result<()> {
-
-    #[cfg(windows)]
-    let _instance_guard = match acquire_single_instance_lock() {
-        Some(guard) => guard,
-        None => {
-            if !start_minimized {
-                notify_existing_instance();
-            }
-            return Ok(());
-        }
-    };
-
-    let (rgba, width, height) = render_green_c_rgba(64);
-    let app_icon = Arc::new(egui::IconData {
-        rgba,
-        width,
-        height,
-    });
-
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([960.0, 720.0])
-        .with_min_inner_size([780.0, 560.0])
-        .with_icon(app_icon);
-    if start_minimized {
-        // Never show the window at all (vs. create-then-hide, which can flash).
-        viewport = viewport.with_visible(false);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "Advanced Meta UI - Copy Trader",
-        options,
-        Box::new(move |cc| Ok(Box::new(CopyTraderApp::new(cc, start_minimized)))),
-    )
-}
-
-#[cfg(windows)]
-struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[cfg(windows)]
-fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-
-    let name = to_wide_null("Local\\AdvancedMetaUI_CopyTrader_SingleInstance");
-    unsafe {
-        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if handle.is_null() {
-            return Some(SingleInstanceGuard(std::ptr::null_mut()));
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            windows_sys::Win32::Foundation::CloseHandle(handle);
-            return None;
-        }
-        Some(SingleInstanceGuard(handle))
-    }
-}
-
-#[cfg(windows)]
-fn notify_existing_instance() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, IsWindowVisible, MessageBoxW, SetForegroundWindow, ShowWindow,
-        MB_ICONINFORMATION, MB_OK, SW_RESTORE,
-    };
-
-    let title = to_wide_null("Advanced Meta UI - Copy Trader");
-    let msg = to_wide_null(
-        "Advanced Meta UI Copy Trader is already running.\nCheck your taskbar or system tray.",
-    );
-
-    unsafe {
-        let existing = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !existing.is_null() && IsWindowVisible(existing) != 0 {
-            if IsIconic(existing) != 0 {
-                ShowWindow(existing, SW_RESTORE);
-            }
-            SetForegroundWindow(existing);
-        }
-        MessageBoxW(
-            std::ptr::null_mut(),
-            msg.as_ptr(),
-            title.as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
     }
 }

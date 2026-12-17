@@ -10,7 +10,7 @@ use crate::i18n::{
 };
 use crate::indicators::infer_digits;
 use crate::theme::ThemePalette;
-use crate::toolbox::{AlertCondition, PriceAlert, ToolboxAction};
+use crate::toolbox::{PriceAlert, ToolboxAction};
 
 use super::AdvancedMetaApp;
 
@@ -64,6 +64,118 @@ fn save_watchlist(watchlist: &[String]) {
     }
 }
 
+fn input_frame(pal: &ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.extreme_bg)
+        .stroke(Stroke::new(1.0, pal.chart_border))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+}
+
+/// Moves `src` next to `dst` (below it if `after`). Returns whether the order changed.
+fn reorder_watchlist(list: &mut Vec<String>, src: &str, dst: &str, after: bool) -> bool {
+    let pos = |l: &[String], sym: &str| l.iter().position(|s| s == sym);
+    let (Some(from), Some(_)) = (pos(list, src), pos(list, dst)) else {
+        return false;
+    };
+    if src == dst {
+        return false;
+    }
+    let item = list.remove(from);
+    let to = pos(list, dst).map_or(from, |i| i + usize::from(after));
+    list.insert(to, item);
+    to != from
+}
+
+/// Right-aligned watchlist columns. Spread, then change %, then Ask drop out as rows narrow.
+struct Columns {
+    name_right: f32,
+    bid_right: f32,
+    ask_right: Option<f32>,
+    spread_right: Option<f32>,
+    change: Option<egui::Rect>,
+}
+
+impl Columns {
+    fn new(row: egui::Rect) -> Self {
+        let mut right = row.right() - 18.0; // delete-button gutter
+        let change = (row.width() >= 275.0).then(|| {
+            let cell = egui::Rect::from_min_max(
+                egui::Pos2::new(right - 52.0, row.top()),
+                egui::Pos2::new(right, row.bottom()),
+            );
+            right = cell.left() - 8.0;
+            cell
+        });
+        let spread_right = (row.width() >= 320.0).then(|| {
+            let x = right;
+            right -= 40.0;
+            x
+        });
+        // shortcut: below 275px a 9-char price crosses the divider; size from the text if it matters.
+        let price_w = if change.is_some() { 70.0 } else { 62.0 };
+        let ask_right = (row.width() >= 190.0).then(|| {
+            let x = right;
+            right -= price_w;
+            x
+        });
+        Self {
+            name_right: right - price_w,
+            bid_right: right,
+            ask_right,
+            spread_right,
+            change,
+        }
+    }
+
+    /// X of each vertical divider between the visible columns.
+    fn dividers(&self) -> impl Iterator<Item = f32> {
+        let after_ask = self.spread_right.is_some() || self.change.is_some();
+        let after_bid = self.ask_right.is_some() || after_ask;
+        let before_change = self.spread_right.and(self.change).map(|c| c.left() - 3.0);
+        [
+            Some(self.name_right),
+            after_bid.then_some(self.bid_right + 3.0),
+            self.ask_right.filter(|_| after_ask).map(|x| x + 3.0),
+            before_change,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Column dividers plus the bottom separator of a header or row.
+    fn paint_grid(&self, painter: &egui::Painter, row: egui::Rect, color: Color32) {
+        let stroke = Stroke::new(1.0, color);
+        for x in self.dividers() {
+            painter.vline(x, row.y_range(), stroke);
+        }
+        painter.hline(row.x_range(), row.bottom() - 0.5, stroke);
+    }
+}
+
+fn spread_points(bid: f64, ask: f64, digits: usize) -> Option<i64> {
+    (bid > 0.0 && ask >= bid).then(|| ((ask - bid) * 10f64.powi(digits as i32)).round() as i64)
+}
+
+fn daily_change_pct(price: f64, ref_price: f64) -> Option<f64> {
+    (price > 0.0 && ref_price > 0.0).then(|| (price - ref_price) / ref_price * 100.0)
+}
+
+/// Label plus sign (-1, 0, 1), both taken from the value rounded to 2 decimals.
+fn format_change(pct: Option<f64>) -> (String, i8) {
+    let Some(pct) = pct else {
+        return ("—".into(), 0);
+    };
+    let r = (pct * 100.0).round() / 100.0;
+    if r > 0.0 {
+        (format!("+{r:.2}%"), 1)
+    } else if r < 0.0 {
+        (format!("{r:.2}%"), -1)
+    } else {
+        ("0.00%".into(), 0)
+    }
+}
+
 impl AdvancedMetaApp {
     pub(super) fn add_watchlist_symbol(&mut self, sym: String) {
         if !sym.is_empty() && !self.watchlist.contains(&sym) {
@@ -91,46 +203,120 @@ impl AdvancedMetaApp {
     pub(super) fn render_right_watchlist(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
         let s = self.s();
-        let filter_resp = ui.add(
-            egui::TextEdit::singleline(&mut self.watchlist_filter)
-                .hint_text(s.watchlist.filter_hint)
-                .desired_width(f32::INFINITY),
-        );
-        if self.focus_watchlist_filter {
-            filter_resp.request_focus();
-            self.focus_watchlist_filter = false;
-        }
-        ui.horizontal(|ui| {
-            let w = (ui.available_width() - 28.0).max(20.0);
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.custom_symbol_input)
-                    .hint_text(s.watchlist.add_hint)
-                    .desired_width(w),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("+").clicked() || enter {
-                let sym = self.custom_symbol_input.trim().to_uppercase();
-                if !sym.is_empty() {
-                    self.add_watchlist_symbol(sym.clone());
-                    self.custom_symbol_input.clear();
-                    let tf = self.active_timeframe();
-                    self.switch_symbol_or_tf(sym, tf);
-                }
-            }
-        });
-        ui.separator();
-
         let pal = ThemePalette::for_theme(self.theme);
+        // Floating scrollbar keeps the rows aligned with the column header above them.
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
+
+        input_frame(&pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(24.0);
+                let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                let lens = icon.center() - Vec2::splat(1.5);
+                let stroke = Stroke::new(1.5, pal.muted_fg);
+                ui.painter().circle_stroke(lens, 4.5, stroke);
+                ui.painter()
+                    .line_segment([lens + Vec2::splat(3.2), lens + Vec2::splat(7.0)], stroke);
+                let clear_w = if self.watchlist_filter.is_empty() { 0.0 } else { 26.0 };
+                let filter_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.watchlist_filter)
+                        .hint_text(s.watchlist.filter_hint)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(ui.available_width() - clear_w),
+                );
+                if self.focus_watchlist_filter {
+                    filter_resp.request_focus();
+                    self.focus_watchlist_filter = false;
+                }
+                if clear_w > 0.0 {
+                    let clear = egui::Button::new(RichText::new("×").size(16.0)).frame(false);
+                    if ui.add_sized([18.0, 18.0], clear).clicked() {
+                        self.watchlist_filter.clear();
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        input_frame(&pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(24.0);
+                let w = (ui.available_width() - 30.0).max(20.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_symbol_input)
+                        .hint_text(s.watchlist.add_hint)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(w),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let plus = egui::Button::new(RichText::new("+").size(16.0).color(pal.accent))
+                    .frame(false);
+                if ui.add_sized([22.0, 22.0], plus).clicked() || enter {
+                    let sym = self.custom_symbol_input.trim().to_uppercase();
+                    if !sym.is_empty() {
+                        self.add_watchlist_symbol(sym.clone());
+                        self.custom_symbol_input.clear();
+                        let tf = self.active_timeframe();
+                        self.switch_symbol_or_tf(sym, tf);
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        // Column header. No vertical spacing, so the column dividers run unbroken.
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (head, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width().max(1.0), 18.0),
+            egui::Sense::hover(),
+        );
+        let cols = Columns::new(head);
+        ui.painter().rect_filled(head, 4.0, pal.rail_fill);
+        let head_text = |x: f32, align: egui::Align2, text: &str| {
+            ui.painter().text(
+                egui::Pos2::new(x, head.center().y),
+                align,
+                text,
+                egui::FontId::proportional(11.0),
+                pal.muted_fg,
+            );
+        };
+        head_text(head.left() + 8.0, egui::Align2::LEFT_CENTER, s.watchlist.col_symbol);
+        head_text(cols.bid_right, egui::Align2::RIGHT_CENTER, s.watchlist.col_bid);
+        if let Some(x) = cols.ask_right {
+            head_text(x, egui::Align2::RIGHT_CENTER, s.watchlist.col_ask);
+        }
+        if let Some(x) = cols.spread_right {
+            head_text(x, egui::Align2::RIGHT_CENTER, s.watchlist.col_spread);
+        }
+        if let Some(r) = cols.change {
+            head_text(r.center().x, egui::Align2::CENTER_CENTER, s.watchlist.col_change);
+        }
+        cols.paint_grid(ui.painter(), head, pal.chart_border);
+
+        // Real digits for the spread column; only for symbols MT5 is already quoting.
+        let quoted: Vec<String> = self
+            .watchlist
+            .iter()
+            .filter(|s| self.ticks.contains_key(*s))
+            .cloned()
+            .collect();
+        for sym in &quoted {
+            self.symbol_spec_or_fetch(sym);
+        }
+
         let q = self.watchlist_filter.trim().to_lowercase();
         let mut select_sym: Option<String> = None;
         let mut remove_sym: Option<String> = None;
         let mut add_and_select: Option<String> = None;
+        let mut reorder: Option<(String, String, bool)> = None;
+        let dragging = egui::DragAndDrop::payload::<String>(ui.ctx());
+        let released = ui.input(|i| i.pointer.any_released());
 
         egui::ScrollArea::vertical()
             .id_salt("right_watchlist_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.spacing_mut().item_spacing.y = 0.0;
                 if self.watchlist.is_empty() {
                     ui.weak(s.watchlist.empty_hint);
                 }
@@ -138,7 +324,7 @@ impl AdvancedMetaApp {
                     if !q.is_empty() && !sym.to_lowercase().contains(&q) {
                         continue;
                     }
-                    let d = infer_digits(sym, None);
+                    let d = infer_digits(sym, self.symbol_specs.get(sym).map(|s| s.digits));
                     let tk = self.ticks.get(sym);
                     let bid = tk
                         .map(|t| format!("{:.d$}", t.bid))
@@ -146,96 +332,143 @@ impl AdvancedMetaApp {
                     let ask = tk
                         .map(|t| format!("{:.d$}", t.ask))
                         .unwrap_or_else(|| "—".into());
+                    let spread = tk.and_then(|t| spread_points(t.bid, t.ask, d));
+                    let spread_txt = spread.map_or_else(|| "—".into(), |p| p.to_string());
+                    let change = tk.and_then(|t| {
+                        daily_change_pct(t.bid, *self.daily_ref_prices.get(sym)?)
+                    });
+                    let (change_txt, change_sign) = format_change(change);
                     let is_active = *sym == self.active_symbol();
 
                     let row_w = ui.available_width().max(1.0);
                     let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(row_w, 22.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::hover());
+                    let cols = Columns::new(rect);
                     let row_hovered = ui.rect_contains_pointer(rect);
-                    let show_del = row_hovered && row_w > 54.0;
+                    let drop_after = dragging
+                        .as_deref()
+                        .filter(|src| *src != sym && ui.rect_contains_pointer(rect))
+                        .and_then(|_| ui.ctx().pointer_latest_pos())
+                        .map(|p| p.y >= rect.center().y);
+                    // The delete button lives in its own gutter, right of every column.
                     let del_rect = egui::Rect::from_center_size(
-                        egui::Pos2::new(rect.right() - 12.0, rect.center().y),
+                        egui::Pos2::new(rect.right() - 9.0, rect.center().y),
                         Vec2::splat(16.0),
                     );
-                    let main_rect = if show_del {
-                        egui::Rect::from_min_max(
-                            rect.min,
-                            egui::Pos2::new(del_rect.left() - 2.0, rect.max.y),
-                        )
-                    } else {
-                        rect
-                    };
+                    let main_rect = egui::Rect::from_min_max(
+                        rect.min,
+                        egui::Pos2::new(del_rect.left() - 1.0, rect.max.y),
+                    );
                     let row_resp = ui.interact(
                         main_rect,
                         ui.scope_id().with(("wl_row", sym.as_str())),
-                        egui::Sense::click(),
+                        egui::Sense::click_and_drag(),
                     );
+                    if row_resp.drag_started_by(egui::PointerButton::Primary) {
+                        egui::DragAndDrop::set_payload(ui.ctx(), sym.clone());
+                    }
+                    row_resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::Button, true, is_active, sym)
+                    });
 
+                    let radius = egui::CornerRadius::same(6);
                     if is_active {
+                        ui.painter().rect_filled(rect, radius, pal.selection_bg);
+                        let bar = egui::Rect::from_min_size(
+                            rect.min + Vec2::new(2.0, 7.0),
+                            Vec2::new(3.0, rect.height() - 14.0),
+                        );
                         ui.painter()
-                            .rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
+                            .rect_filled(bar, egui::CornerRadius::same(2), pal.accent);
                     } else if row_hovered {
-                        ui.painter()
-                            .rect_filled(rect, 3.0, ui.visuals().widgets.hovered.bg_fill);
+                        ui.painter().rect_filled(rect, radius, pal.widget_hovered_bg);
                     }
 
-                    let inner = if show_del {
-                        egui::Rect::from_min_max(
-                            egui::Pos2::new(rect.left() + 6.0, rect.top()),
-                            egui::Pos2::new((del_rect.left() - 4.0).max(rect.left() + 6.0), rect.bottom()),
-                        )
-                    } else {
-                        rect.shrink2(Vec2::new(6.0, 0.0))
-                    };
-                    if inner.width() > 2.0 {
-                        let sym_font = egui::FontId::monospace(11.5);
-                        let quote_font = egui::FontId::monospace(11.0);
-                        let sym_col = if is_active {
-                            ui.visuals().strong_text_color()
-                        } else {
-                            ui.visuals().text_color()
+                    if dragging.as_deref() == Some(sym) {
+                        ui.painter().rect_stroke(
+                            rect,
+                            radius,
+                            Stroke::new(1.0, pal.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let fg = ui.visuals().strong_text_color();
+                    let cy = rect.center().y;
+                    let mono = egui::FontId::monospace(12.0);
+                    let name_clip = egui::Rect::from_min_max(
+                        egui::Pos2::new(rect.left() + 8.0, rect.top()),
+                        egui::Pos2::new(cols.name_right - 4.0, rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(name_clip).text(
+                        egui::Pos2::new(name_clip.left(), cy),
+                        egui::Align2::LEFT_CENTER,
+                        sym,
+                        egui::FontId::proportional(13.0),
+                        fg,
+                    );
+                    ui.painter().text(
+                        egui::Pos2::new(cols.bid_right, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        &bid,
+                        mono.clone(),
+                        fg,
+                    );
+                    if let Some(x) = cols.ask_right {
+                        ui.painter().text(
+                            egui::Pos2::new(x, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            &ask,
+                            mono.clone(),
+                            fg,
+                        );
+                    }
+                    if let Some(x) = cols.spread_right {
+                        ui.painter().text(
+                            egui::Pos2::new(x, cy),
+                            egui::Align2::RIGHT_CENTER,
+                            &spread_txt,
+                            mono,
+                            pal.muted_fg,
+                        );
+                    }
+                    if let Some(cell) = cols.change {
+                        let col = match change_sign {
+                            1 => pal.ok_fg,
+                            -1 => pal.err_fg,
+                            _ => pal.muted_fg,
                         };
-                        let quote_col = if is_active {
-                            ui.visuals().strong_text_color()
-                        } else {
-                            ui.visuals().weak_text_color()
-                        };
-                        let quote_str = format!("{bid} / {ask}");
+                        let pill = egui::Rect::from_center_size(
+                            cell.center(),
+                            Vec2::new(cell.width(), 18.0),
+                        );
+                        ui.painter().rect_filled(
+                            pill,
+                            egui::CornerRadius::same(9),
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 30),
+                        );
+                        ui.painter().text(
+                            pill.center(),
+                            egui::Align2::CENTER_CENTER,
+                            &change_txt,
+                            egui::FontId::monospace(11.0),
+                            col,
+                        );
+                    }
 
-                        let (sym_galley, quote_galley) = ui.fonts_mut(|f| {
-                            (
-                                f.layout_no_wrap(sym.clone(), sym_font, sym_col),
-                                f.layout_no_wrap(quote_str, quote_font, quote_col),
-                            )
-                        });
-                        let sym_w = sym_galley.size().x;
-                        let quote_w = quote_galley.size().x;
-                        let cy = inner.center().y;
+                    cols.paint_grid(ui.painter(), rect, pal.chart_border);
 
-                        let sym_pos = egui::Pos2::new(inner.left(), cy - 0.5 * sym_galley.size().y);
-                        ui.painter()
-                            .with_clip_rect(inner)
-                            .galley(sym_pos, sym_galley, sym_col);
-
-                        let quote_min_x = inner.left() + sym_w + 8.0;
-                        if quote_min_x < inner.right() {
-                            let quote_clip = egui::Rect::from_min_max(
-                                egui::Pos2::new(quote_min_x, inner.top()),
-                                inner.right_bottom(),
-                            );
-                            let qx = if quote_min_x + quote_w <= inner.right() {
-                                inner.right() - quote_w
-                            } else {
-                                quote_min_x
-                            };
-                            let q_pos = egui::Pos2::new(qx, cy - 0.5 * quote_galley.size().y);
-                            ui.painter()
-                                .with_clip_rect(quote_clip)
-                                .galley(q_pos, quote_galley, quote_col);
+                    if let Some(after) = drop_after {
+                        let y = if after { rect.bottom() } else { rect.top() };
+                        ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, pal.accent));
+                        if released {
+                            if let Some(src) = egui::DragAndDrop::take_payload::<String>(ui.ctx()) {
+                                reorder = Some(((*src).clone(), sym.clone(), after));
+                            }
                         }
                     }
 
-                    if show_del {
+                    if row_hovered && dragging.is_none() {
                         let del_resp = ui.interact(
                             del_rect,
                             ui.scope_id().with(("wl_del", sym.as_str())),
@@ -267,10 +500,16 @@ impl AdvancedMetaApp {
                             ui.close();
                         }
                     });
-                    if row_resp
-                        .on_hover_text(watchlist_row_hover(lang, sym, &bid, &ask))
-                        .clicked()
-                    {
+                    // Spread and change stay reachable here when narrow columns are hidden.
+                    let hover = format!(
+                        "{}\n{}: {}\n{}: {}",
+                        watchlist_row_hover(lang, sym, &bid, &ask),
+                        s.watchlist.col_spread,
+                        spread.map_or_else(|| "—".into(), |p| format!("{p} pt")),
+                        s.watchlist.col_change,
+                        change_txt,
+                    );
+                    if row_resp.on_hover_text(hover).clicked() {
                         select_sym = Some(sym.clone());
                     }
                 }
@@ -297,6 +536,15 @@ impl AdvancedMetaApp {
                 }
             });
 
+        if dragging.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if let Some((src, dst, after)) = reorder {
+            if reorder_watchlist(&mut self.watchlist, &src, &dst, after) {
+                save_watchlist(&self.watchlist);
+            }
+        }
+
         if let Some(sym) = remove_sym {
             self.remove_watchlist_symbol(&sym);
         } else if let Some(sym) = add_and_select {
@@ -320,25 +568,14 @@ impl AdvancedMetaApp {
         }
 
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let half_w = ((ui.available_width() - 8.0) * 0.5).max(36.0);
-                egui::ComboBox::from_id_salt("right_alert_sym")
-                    .selected_text(&self.toolbox_state.alert_symbol)
-                    .width(half_w)
-                    .show_ui(ui, |ui| {
-                        for s in all_symbols {
-                            ui.selectable_value(&mut self.toolbox_state.alert_symbol, s.clone(), s);
-                        }
-                    });
-                egui::ComboBox::from_id_salt("right_alert_cond")
-                    .selected_text(self.toolbox_state.alert_condition.label())
-                    .width(half_w)
-                    .show_ui(ui, |ui| {
-                        for c in AlertCondition::ALL {
-                            ui.selectable_value(&mut self.toolbox_state.alert_condition, c, c.label());
-                        }
-                    });
-            });
+            egui::ComboBox::from_id_salt("right_alert_sym")
+                .selected_text(&self.toolbox_state.alert_symbol)
+                .width(ui.available_width())
+                .show_ui(ui, |ui| {
+                    for s in all_symbols {
+                        ui.selectable_value(&mut self.toolbox_state.alert_symbol, s.clone(), s);
+                    }
+                });
 
             ui.horizontal(|ui| {
                 let input_w = (ui.available_width() - 48.0).max(20.0);
@@ -354,12 +591,7 @@ impl AdvancedMetaApp {
                 {
                     if let Some(tk) = self.ticks.get(&self.toolbox_state.alert_symbol) {
                         let d = infer_digits(&self.toolbox_state.alert_symbol, None);
-                        let val = match self.toolbox_state.alert_condition {
-                            AlertCondition::AskGte | AlertCondition::AskLte => tk.ask,
-                            AlertCondition::SpreadGte => (tk.ask - tk.bid).max(0.0),
-                            _ => tk.bid,
-                        };
-                        self.toolbox_state.alert_value = format!("{val:.d$}");
+                        self.toolbox_state.alert_value = format!("{:.d$}", tk.bid);
                     }
                 }
             });
@@ -378,7 +610,6 @@ impl AdvancedMetaApp {
                     if val > 0.0 {
                         actions.push(ToolboxAction::AddAlert {
                             symbol: self.toolbox_state.alert_symbol.clone(),
-                            condition: self.toolbox_state.alert_condition,
                             value: val,
                             note: self.toolbox_state.alert_note.trim().to_string(),
                         });
@@ -408,6 +639,41 @@ impl AdvancedMetaApp {
             });
         });
 
+        ui.add_space(4.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let d = &mut self.alarm_display;
+            let tr = lang == crate::i18n::Language::Turkish;
+            ui.checkbox(&mut d.hide_triggered, s.alarms.hide_triggered);
+            ui.checkbox(&mut d.show_line, s.alarms.show_line);
+            ui.horizontal(|ui| {
+                ui.label(s.alarms.line_style);
+                let style_name = |st: Option<crate::theme::LineStyle>| {
+                    st.map_or(s.alarms.theme_default, |st| super::shell::line_style_label(st, tr))
+                };
+                egui::ComboBox::from_id_salt("alarm_line_style")
+                    .selected_text(style_name(d.line_style))
+                    .show_ui(ui, |ui| {
+                        let styles = crate::theme::LineStyle::ALL.map(Some);
+                        for st in std::iter::once(None).chain(styles) {
+                            ui.selectable_value(&mut d.line_style, st, style_name(st));
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label(s.alarms.line_width);
+                ui.add(egui::Slider::new(&mut d.line_width, 0.5..=5.0));
+            });
+            ui.horizontal(|ui| {
+                let mut custom = d.line_color.is_some();
+                if ui.checkbox(&mut custom, s.alarms.line_color).changed() {
+                    d.line_color = custom.then(|| pal.alarm_line.to_array());
+                }
+                if let Some(c) = &mut d.line_color {
+                    ui.color_edit_button_srgba_unmultiplied(c);
+                }
+            });
+        });
+
         ui.add_space(6.0);
         if self.alerts.is_empty() {
             ui.weak(s.alarms.no_alarms_hint);
@@ -422,7 +688,7 @@ impl AdvancedMetaApp {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(&a.symbol);
-                            ui.monospace(format!("{} {}", a.condition.label(), a.value));
+                            ui.monospace(format!("{} {}", a.condition.label(lang), a.value));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("×").on_hover_text(s.alarms.delete_alarm_hover).clicked() {
                                     actions.push(ToolboxAction::DeleteAlert(a.id));
@@ -461,6 +727,13 @@ impl AdvancedMetaApp {
             });
 
         actions
+    }
+
+    pub(super) fn render_right_indicators(&self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(24.0);
+            ui.label(self.s().shell.indicators_under_construction);
+        });
     }
 
     pub(super) fn render_right_drawings(&mut self, ui: &mut egui::Ui) {
@@ -1013,6 +1286,17 @@ fn geometry_tool(geom: &DrawingGeometry) -> DrawingTool {
         DrawingGeometry::Brush { .. } => DrawingTool::Brush,
         DrawingGeometry::TradeSetup { is_long: true, .. } => DrawingTool::LongSetup,
         DrawingGeometry::TradeSetup { is_long: false, .. } => DrawingTool::ShortSetup,
+        DrawingGeometry::ExtendedLine { .. } => DrawingTool::ExtendedLine,
+        DrawingGeometry::HorizontalRay { .. } => DrawingTool::HorizontalRay,
+        DrawingGeometry::CrossLine { .. } => DrawingTool::CrossLine,
+        DrawingGeometry::FibExtension { .. } => DrawingTool::FibExtension,
+        DrawingGeometry::PriceRange { .. } => DrawingTool::PriceRange,
+        DrawingGeometry::Ellipse { .. } => DrawingTool::Ellipse,
+        DrawingGeometry::Triangle { .. } => DrawingTool::Triangle,
+        DrawingGeometry::ArrowLine { .. } => DrawingTool::ArrowLine,
+        DrawingGeometry::TextNote { .. } => DrawingTool::TextNote,
+        DrawingGeometry::Highlighter { .. } => DrawingTool::Highlighter,
+        DrawingGeometry::Callout { .. } => DrawingTool::Callout,
     }
 }
 
@@ -1022,8 +1306,20 @@ fn format_drawing_summary(geom: &DrawingGeometry, digits: usize) -> String {
         DrawingGeometry::TrendLine { p1, p2 }
         | DrawingGeometry::Ray { p1, p2 }
         | DrawingGeometry::FibRetracement { p1, p2 }
-        | DrawingGeometry::Rectangle { p1, p2 } => {
+        | DrawingGeometry::Rectangle { p1, p2 }
+        | DrawingGeometry::ExtendedLine { p1, p2 }
+        | DrawingGeometry::FibExtension { p1, p2, .. }
+        | DrawingGeometry::PriceRange { p1, p2 }
+        | DrawingGeometry::Ellipse { p1, p2 }
+        | DrawingGeometry::Triangle { p1, p2, .. }
+        | DrawingGeometry::ArrowLine { p1, p2 } => {
             format!("{:.d$} -> {:.d$}", p1.price, p2.price)
+        }
+        DrawingGeometry::HorizontalRay { p } | DrawingGeometry::CrossLine { p } => {
+            format!("{:.d$}", p.price)
+        }
+        DrawingGeometry::TextNote { text, .. } | DrawingGeometry::Callout { text, .. } => {
+            text.clone()
         }
         DrawingGeometry::HorizontalLine { price } => format!("{price:.d$}"),
         DrawingGeometry::VerticalLine { time } => {
@@ -1032,12 +1328,78 @@ fn format_drawing_summary(geom: &DrawingGeometry, digits: usize) -> String {
                 .unwrap_or_else(|| time.to_string())
         }
         DrawingGeometry::Channel { p1, p2, .. } => format!("{:.d$} -> {:.d$}", p1.price, p2.price),
-        DrawingGeometry::Brush { points } => format!("{} pts", points.len()),
+        DrawingGeometry::Brush { points } | DrawingGeometry::Highlighter { points } => {
+            format!("{} pts", points.len())
+        }
         DrawingGeometry::TradeSetup {
             entry_price,
             sl_price,
             tp_price,
             ..
         } => format!("E {entry_price:.d$} | SL {sl_price:.d$} | TP {tp_price:.d$}"),
+    }
+}
+
+#[cfg(test)]
+mod watchlist_tests {
+    use super::*;
+    use crate::protocol::{daily_ref, BarItem};
+
+    #[test]
+    fn five_columns_at_default_width_and_compact_when_narrow() {
+        let cols = |w| Columns::new(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, 32.0)));
+        // 340px drawer minus the panel's side margins.
+        let full = cols(324.0);
+        assert!(full.ask_right.is_some() && full.spread_right.is_some() && full.change.is_some());
+        assert!(full.name_right >= 60.0);
+        let x: Vec<f32> = full.dividers().collect();
+        assert_eq!(x.len(), 4);
+        assert!(x.windows(2).all(|p| p[0] < p[1]));
+
+        let visible = |c: Columns| (c.ask_right.is_some(), c.spread_right.is_some(), c.change.is_some());
+        assert_eq!(visible(cols(279.0)), (true, false, true));
+        assert_eq!(visible(cols(230.0)), (true, false, false));
+        assert_eq!(visible(cols(150.0)), (false, false, false));
+        assert_eq!(cols(150.0).dividers().count(), 1);
+    }
+
+    #[test]
+    fn watchlist_reorder() {
+        let mut l: Vec<String> = ["A", "B", "C"].map(String::from).to_vec();
+        assert!(reorder_watchlist(&mut l, "A", "C", true));
+        assert_eq!(l, ["B", "C", "A"]);
+        assert!(reorder_watchlist(&mut l, "A", "B", false));
+        assert_eq!(l, ["A", "B", "C"]);
+        assert!(!reorder_watchlist(&mut l, "A", "B", false));
+        assert!(!reorder_watchlist(&mut l, "A", "A", true));
+        assert!(!reorder_watchlist(&mut l, "Z", "A", true));
+        assert!(!reorder_watchlist(&mut l, "A", "Z", true));
+        assert_eq!(l, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn spread_in_points() {
+        assert_eq!(spread_points(1.08500, 1.08512, 5), Some(12));
+        assert_eq!(spread_points(150.100, 150.115, 3), Some(15));
+        assert_eq!(spread_points(2000.0, 2000.0, 2), Some(0));
+        assert_eq!(spread_points(0.0, 1.0, 5), None);
+        assert_eq!(spread_points(1.2, 1.1, 5), None);
+    }
+
+    #[test]
+    fn daily_change_and_format() {
+        let f = |p, r| format_change(daily_change_pct(p, r));
+        assert_eq!(f(100.42, 100.0), ("+0.42%".into(), 1));
+        assert_eq!(f(99.82, 100.0), ("-0.18%".into(), -1));
+        assert_eq!(f(99.999, 100.0), ("0.00%".into(), 0));
+        assert_eq!(f(100.0, 0.0), ("—".into(), 0));
+    }
+
+    #[test]
+    fn daily_ref_uses_previous_close_else_today_open() {
+        let bar = |open, close| BarItem { time: 0, open, high: 0.0, low: 0.0, close, volume: 0 };
+        assert_eq!(daily_ref(&[]), None);
+        assert_eq!(daily_ref(&[bar(5.0, 6.0)]), Some(5.0));
+        assert_eq!(daily_ref(&[bar(1.0, 2.0), bar(3.0, 4.0)]), Some(2.0));
     }
 }

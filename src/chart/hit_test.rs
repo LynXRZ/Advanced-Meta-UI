@@ -1,7 +1,7 @@
 use eframe::egui::{Pos2, Rect};
 
 use crate::protocol::{OrderItem, PositionItem};
-use crate::toolbox::{AlertCondition, PriceAlert};
+use crate::toolbox::PriceAlert;
 
 use super::geometry::round_price;
 use super::{AlarmDragState, TradeDragKind, TradeDragState};
@@ -13,8 +13,13 @@ pub(crate) fn find_hovered_alarm_line(
     max_p: f64,
     alerts: &[PriceAlert],
     symbol: &str,
+    hide_triggered: bool,
 ) -> Option<AlarmDragState> {
     if !plot_rect.contains(pos) || max_p <= min_p {
+        return None;
+    }
+    // Only the right-edge triangle marker is grabbable, even when the alarm line is shown.
+    if pos.x < plot_rect.max.x - 20.0 {
         return None;
     }
     let span = (max_p - min_p).max(1e-9);
@@ -23,13 +28,10 @@ pub(crate) fn find_hovered_alarm_line(
         plot_rect.max.y - ratio * plot_rect.height()
     };
 
-    const HIT_RADIUS_PX: f32 = 6.5;
+    const HIT_RADIUS_PX: f32 = 7.5;
     let mut best: Option<(f32, AlarmDragState)> = None;
     for a in alerts {
-        if !a.symbol.eq_ignore_ascii_case(symbol)
-            || a.condition == AlertCondition::SpreadGte
-            || a.value <= 0.0
-        {
+        if !a.visible_on_chart(symbol, hide_triggered) {
             continue;
         }
         let dist = (pos.y - price_to_y(a.value)).abs();

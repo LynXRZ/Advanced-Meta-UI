@@ -1,16 +1,22 @@
 mod accounts;
+mod agenda;
 mod chart_grid;
 mod copy_trader;
 mod events;
 mod guardian;
 mod menu_commands;
 mod native_titlebar;
+mod news;
+pub(crate) use news::impact_color;
 mod order_ticket;
 mod overlay;
 mod pane;
 mod persistence;
 mod shell;
 mod side_panels;
+mod symbol_search;
+mod timeframe_bar;
+mod timeframe_search;
 mod toolbox_panel;
 mod tray;
 
@@ -110,6 +116,7 @@ pub struct AdvancedMetaApp {
     watchlist_filter: String,
     custom_symbol_input: String,
 
+    tab_size: f32,
     chart_tabs: Vec<ChartTabState>,
     active_chart_tab: usize,
     renaming_chart_tab: Option<(usize, String)>,
@@ -129,6 +136,7 @@ pub struct AdvancedMetaApp {
     /// reset the user's chosen tickers.
     layout_pane_cache: Vec<(ChartLayout, Vec<PaneConfig>)>,
     ticks: HashMap<String, TickItem>,
+    daily_ref_prices: HashMap<String, f64>,
     /// Lazily-fetched tick_value/tick_size/volume spec per symbol, for risk-based lot
     /// sizing where there's no open position/order to read it from already.
     symbol_specs: HashMap<String, SymbolSpecCached>,
@@ -188,6 +196,7 @@ pub struct AdvancedMetaApp {
     custom_theme: CustomThemeConfig,
     language: Language,
     alarm_sound: bool,
+    alarm_display: crate::toolbox::AlarmDisplay,
     show_order_window: bool,
     show_toolbox: bool,
     toolbox_minimized: bool,
@@ -197,6 +206,12 @@ pub struct AdvancedMetaApp {
     show_settings_modal: bool,
     settings_tab: SettingsTab,
     focus_watchlist_filter: bool,
+    symbol_search: Option<symbol_search::SymbolSearch>,
+    timeframe_search: Option<timeframe_search::TimeframeSearch>,
+    top_bar_timeframes: Vec<crate::protocol::Timeframe>,
+    timeframe_bar_mode: crate::config::TimeframeBarMode,
+    /// Text in the top-bar menu's "add timeframe" field.
+    tf_add_input: String,
 
     order_kind: OrderKind,
     order_volume: String,
@@ -217,10 +232,21 @@ pub struct AdvancedMetaApp {
     always_on_top: bool,
     window_opacity: f32,
     magnifier_diameter: f32,
+    magnifier_ltf_by_tf: std::collections::BTreeMap<String, crate::protocol::Timeframe>,
+    favorite_tools: Vec<crate::drawings::DrawingTool>,
+    tool_defaults: std::collections::BTreeMap<
+        crate::drawings::DrawingTool,
+        crate::drawings::ToolDrawingDefaults,
+    >,
+    show_favorites_bar: bool,
+    favorites_bar_vertical: bool,
     click_through: bool,
-    last_applied_always_on_top: bool,
-    last_applied_window_opacity: f32,
-    last_applied_click_through: bool,
+    overlay_focus: crate::config::OverlayFocus,
+    last_applied_overlay: Option<crate::config::OverlaySettings>,
+    font_preset: crate::config::FontPreset,
+    last_applied_font_preset: crate::config::FontPreset,
+    font_size: f32,
+    last_applied_font_size: f32,
     prev_click_through_hotkey: bool,
     native_theme_sync_frames: u8,
     last_saved_config_json: String,
@@ -233,13 +259,15 @@ pub struct AdvancedMetaApp {
     copy_trader_activated: bool,
     copy_trader_status: Option<copy_trader::CopyTraderStatusView>,
     last_copy_trader_poll_at: Instant,
-    copy_trader_panel: ::copy_trader::gui::CopyTraderPanel,
+    copy_trader_panel: crate::copy_trader::gui::CopyTraderPanel,
     show_copy_trader_window: bool,
     pending_copy_trader_start: bool,
 
     guardian_config: GuardianConfig,
     guardian_accounts: HashMap<String, bool>,
     guardian_state: GuardianRuntimeState,
+    agenda: agenda::AgendaState,
+    news_state: news::NewsState,
 
     /// Lazily-created egui texture for the custom titlebar's app icon (there's no
     /// native OS titlebar anymore, so the icon is drawn as part of the menu bar).
@@ -292,6 +320,7 @@ impl AdvancedMetaApp {
         let cfg = WorkspaceConfig::load();
         let theme = cfg.theme;
         apply_theme(&cc.egui_ctx, theme);
+        crate::theme::apply_fonts(&cc.egui_ctx, cfg.font_preset, cfg.font_size);
         #[cfg(target_os = "windows")]
         {
             use raw_window_handle::HasWindowHandle as _;
@@ -358,6 +387,8 @@ impl AdvancedMetaApp {
         let alerts = load_alerts();
         let next_id = next_id.max(alerts.iter().map(|a| a.id).max().unwrap_or(0) + 1);
         let initial_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
+        // Built before `cfg`'s fields are moved into the app.
+        let news = news::NewsState::new(&cfg);
 
         let mut app = Self {
             worker,
@@ -378,6 +409,7 @@ impl AdvancedMetaApp {
             watchlist,
             watchlist_filter: String::new(),
             custom_symbol_input: String::new(),
+            tab_size: cfg.tab_size,
             chart_tabs,
             active_chart_tab,
             renaming_chart_tab: None,
@@ -394,6 +426,7 @@ impl AdvancedMetaApp {
             active_pane,
             layout_pane_cache,
             ticks: HashMap::new(),
+            daily_ref_prices: HashMap::new(),
             symbol_specs: HashMap::new(),
             symbol_spec_pending: HashMap::new(),
             positions: Vec::new(),
@@ -430,7 +463,8 @@ impl AdvancedMetaApp {
             chart_hover_style: cfg.chart_hover_style,
             chart_hover_deadzone_px: cfg.chart_hover_deadzone_px,
             hide_sensitive_info: cfg.hide_sensitive_info,
-            show_toolbar: cfg.show_toolbar,
+            // Always on: it holds the chart tabs and nothing can re-show it.
+            show_toolbar: true,
             show_drawing_toolbar: cfg.show_drawing_toolbar,
             show_status_bar: cfg.show_status_bar,
             right_drawer: cfg.right_drawer,
@@ -443,12 +477,18 @@ impl AdvancedMetaApp {
             custom_theme: cfg.custom_theme,
             language: cfg.language,
             alarm_sound: cfg.alarm_sound,
+            alarm_display: cfg.alarm_display,
             show_order_window: false,
             show_toolbox: cfg.show_toolbox,
             toolbox_minimized: cfg.toolbox_minimized,
             toolbox_height: cfg.toolbox_height,
             fullscreen: false,
             show_about_modal: false,
+            symbol_search: None,
+            timeframe_search: None,
+            top_bar_timeframes: cfg.top_bar_timeframes,
+            timeframe_bar_mode: cfg.timeframe_bar_mode,
+            tf_add_input: String::new(),
             show_settings_modal: false,
             settings_tab: SettingsTab::General,
             focus_watchlist_filter: false,
@@ -469,10 +509,18 @@ impl AdvancedMetaApp {
             always_on_top: cfg.always_on_top,
             window_opacity: cfg.window_opacity,
             magnifier_diameter: cfg.magnifier_diameter,
+            magnifier_ltf_by_tf: cfg.magnifier_ltf_by_tf,
+            favorite_tools: cfg.favorite_tools,
+            tool_defaults: cfg.tool_defaults,
+            show_favorites_bar: cfg.show_favorites_bar,
+            favorites_bar_vertical: cfg.favorites_bar_vertical,
             click_through: false,
-            last_applied_always_on_top: !cfg.always_on_top,
-            last_applied_window_opacity: -1.0,
-            last_applied_click_through: false,
+            overlay_focus: crate::config::OverlayFocus::default(),
+            last_applied_overlay: None,
+            font_preset: cfg.font_preset,
+            last_applied_font_preset: cfg.font_preset,
+            font_size: cfg.font_size,
+            last_applied_font_size: cfg.font_size,
             prev_click_through_hotkey: false,
             native_theme_sync_frames: 4,
             last_saved_config_json: initial_json,
@@ -484,12 +532,14 @@ impl AdvancedMetaApp {
             copy_trader_activated: cfg.copy_trader_activated,
             copy_trader_status: None,
             last_copy_trader_poll_at: Instant::now() - Duration::from_secs(5),
-            copy_trader_panel: ::copy_trader::gui::CopyTraderPanel::new(false),
+            copy_trader_panel: crate::copy_trader::gui::CopyTraderPanel::new(false),
             show_copy_trader_window: false,
             pending_copy_trader_start: cfg.copy_trader_activated,
             guardian_config: cfg.guardian_config,
             guardian_accounts: cfg.guardian_accounts,
             guardian_state: GuardianRuntimeState::default(),
+            agenda: Default::default(),
+            news_state: news,
             titlebar_icon: None,
             tray_icon: None,
             tray_show_item: None,
@@ -623,6 +673,7 @@ impl eframe::App for AdvancedMetaApp {
         self.sync_multi_config_if_changed();
         self.poll_copy_trader_status();
         self.poll_guardian();
+        self.poll_news(&ctx);
         self.handle_shortcuts(&ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
 
@@ -643,7 +694,7 @@ impl eframe::App for AdvancedMetaApp {
 
         let pal = self.palette();
 
-        self.render_top_toolbar(ui, &all_symbols);
+        self.render_top_toolbar(ui);
         self.render_right_rail_and_drawer(ui, &pal, &all_symbols);
         self.render_drawing_toolbar_panel(ui, &pal);
         self.render_status_bar(ui, &pal);
@@ -681,6 +732,15 @@ impl eframe::App for AdvancedMetaApp {
         self.render_about_modal(&ctx);
         self.render_settings_window(&ctx);
         self.render_copy_trader_window(&ctx);
+        self.render_symbol_search(&ctx, &all_symbols, &pal);
+        self.render_timeframe_search(&ctx, &pal);
+
+        // A drag or a text edit in progress becomes one undo step when it ends.
+        if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
+            for pane in &mut self.panes {
+                pane.chart_state.drawings.record_history(&pane.symbol);
+            }
+        }
 
         self.capture_window_geometry(&ctx);
         self.maybe_save_workspace_config(false);

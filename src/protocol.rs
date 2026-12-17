@@ -66,10 +66,87 @@ pub enum Timeframe {
     H4,
     D1,
     W1,
+    MN1,
+    // Typed-only extras (timeframe switcher): not in `ALL`, so no toolbar/menu buttons.
+    M2,
+    M3,
+    M10,
+    H2,
+    H6,
+    H8,
+    H12,
+    M4,
+    M6,
+    M12,
+    M20,
+    H3,
+    /// Aggregated client-side. Build with `Timeframe::new` so native ones never end up here.
+    Custom { unit: CustomTfUnit, count: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CustomTfUnit {
+    Minutes,
+    Hours,
+    Days,
+    Weeks,
+    Months,
+}
+
+impl CustomTfUnit {
+    fn seconds(self) -> i64 {
+        match self {
+            CustomTfUnit::Minutes => 60,
+            CustomTfUnit::Hours => 3600,
+            CustomTfUnit::Days => 86_400,
+            CustomTfUnit::Weeks => 604_800,
+            // Nominal, like MN1.
+            CustomTfUnit::Months => 2_592_000,
+        }
+    }
+}
+
+/// `as_str` hands out `&'static str`; custom labels are leaked once each (bounded by `new`'s ranges).
+fn intern(label: String) -> &'static str {
+    static LABELS: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut set = LABELS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&s) = set.get(label.as_str()) {
+        return s;
+    }
+    let s: &'static str = label.leak();
+    set.insert(s);
+    s
 }
 
 impl Timeframe {
-    pub const ALL: [Timeframe; 9] = [
+    /// Every supported timeframe: `ALL` plus the typed-only extras.
+    pub const EVERY: [Timeframe; 22] = [
+        Timeframe::M1,
+        Timeframe::M2,
+        Timeframe::M3,
+        Timeframe::M4,
+        Timeframe::M5,
+        Timeframe::M6,
+        Timeframe::M10,
+        Timeframe::M12,
+        Timeframe::M15,
+        Timeframe::M20,
+        Timeframe::M30,
+        Timeframe::M45,
+        Timeframe::H1,
+        Timeframe::H2,
+        Timeframe::H3,
+        Timeframe::H4,
+        Timeframe::H6,
+        Timeframe::H8,
+        Timeframe::H12,
+        Timeframe::D1,
+        Timeframe::W1,
+        Timeframe::MN1,
+    ];
+
+    pub const ALL: [Timeframe; 10] = [
         Timeframe::M1,
         Timeframe::M5,
         Timeframe::M15,
@@ -79,6 +156,7 @@ impl Timeframe {
         Timeframe::H4,
         Timeframe::D1,
         Timeframe::W1,
+        Timeframe::MN1,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -92,7 +170,123 @@ impl Timeframe {
             Timeframe::H4 => "H4",
             Timeframe::D1 => "D1",
             Timeframe::W1 => "W1",
+            Timeframe::MN1 => "MN1",
+            Timeframe::M2 => "M2",
+            Timeframe::M3 => "M3",
+            Timeframe::M10 => "M10",
+            Timeframe::H2 => "H2",
+            Timeframe::H6 => "H6",
+            Timeframe::H8 => "H8",
+            Timeframe::H12 => "H12",
+            Timeframe::M4 => "M4",
+            Timeframe::M6 => "M6",
+            Timeframe::M12 => "M12",
+            Timeframe::M20 => "M20",
+            Timeframe::H3 => "H3",
+            Timeframe::Custom { unit, count } => {
+                let prefix = match unit {
+                    CustomTfUnit::Minutes => "M",
+                    CustomTfUnit::Hours => "H",
+                    CustomTfUnit::Days => "D",
+                    CustomTfUnit::Weeks => "W",
+                    CustomTfUnit::Months => "MN",
+                };
+                intern(format!("{prefix}{count}"))
+            }
         }
+    }
+
+    /// UI label (`1m`, `4h`, `D`, `3M`). Wire and config strings stay `as_str`.
+    pub fn short_label(self) -> String {
+        let s = self.as_str();
+        let (unit, count) = match s.strip_prefix("MN") {
+            Some(count) => ("M", count),
+            None => match s.split_at(1) {
+                ("M", count) => ("m", count),
+                ("H", count) => ("h", count),
+                other => other,
+            },
+        };
+        if count == "1" && matches!(unit, "D" | "W" | "M") {
+            unit.to_string()
+        } else {
+            format!("{count}{unit}")
+        }
+    }
+
+    /// The native timeframe matching `count` units if MT5 has one, else a `Custom`.
+    pub fn new(unit: CustomTfUnit, count: u32) -> Option<Timeframe> {
+        let max = match unit {
+            CustomTfUnit::Minutes => 10_080,
+            CustomTfUnit::Hours => 720,
+            CustomTfUnit::Days => 365,
+            CustomTfUnit::Weeks => 520,
+            CustomTfUnit::Months => 120,
+        };
+        if !(1..=max).contains(&count) {
+            return None;
+        }
+        let secs = i64::from(count) * unit.seconds();
+        let native = match unit {
+            CustomTfUnit::Months => (count == 1).then_some(Timeframe::MN1),
+            _ => Timeframe::EVERY
+                .into_iter()
+                .find(|&t| t != Timeframe::MN1 && t.seconds() == secs),
+        };
+        Some(native.unwrap_or(Timeframe::Custom { unit, count: count as u16 }))
+    }
+
+    /// Inverse of `as_str`.
+    pub fn from_label(label: &str) -> Option<Timeframe> {
+        if let Some(t) = Timeframe::EVERY.into_iter().find(|t| t.as_str() == label) {
+            return Some(t);
+        }
+        let (unit, digits) = if let Some(d) = label.strip_prefix("MN") {
+            (CustomTfUnit::Months, d)
+        } else {
+            let unit = match label.get(..1)? {
+                "M" => CustomTfUnit::Minutes,
+                "H" => CustomTfUnit::Hours,
+                "D" => CustomTfUnit::Days,
+                "W" => CustomTfUnit::Weeks,
+                _ => return None,
+            };
+            (unit, label.get(1..)?)
+        };
+        Timeframe::new(unit, digits.parse().ok()?)
+    }
+
+    /// For aggregated timeframes: the native timeframe to fetch and how many of its bars
+    /// make one target bar. `None` for timeframes MT5 serves directly.
+    pub fn base_aggregation_source(self) -> Option<(Timeframe, u32)> {
+        let source = match self {
+            Timeframe::M45 => Timeframe::M15,
+            Timeframe::Custom { unit, .. } => match unit {
+                CustomTfUnit::Days => Timeframe::D1,
+                CustomTfUnit::Weeks => Timeframe::W1,
+                CustomTfUnit::Months => Timeframe::MN1,
+                CustomTfUnit::Minutes | CustomTfUnit::Hours => Timeframe::EVERY
+                    .into_iter()
+                    .filter(|&t| !matches!(t, Timeframe::M45 | Timeframe::W1 | Timeframe::MN1))
+                    .filter(|t| self.seconds() % t.seconds() == 0)
+                    .max_by_key(|t| t.seconds())?,
+            },
+            _ => return None,
+        };
+        Some((source, (self.seconds() / source.seconds()) as u32))
+    }
+
+    /// Calendar months per bar, for timeframes bucketed by month.
+    pub fn months(self) -> Option<u32> {
+        match self {
+            Timeframe::MN1 => Some(1),
+            Timeframe::Custom { unit: CustomTfUnit::Months, count } => Some(u32::from(count.max(1))),
+            _ => None,
+        }
+    }
+
+    pub fn is_weekly(self) -> bool {
+        matches!(self, Timeframe::W1 | Timeframe::Custom { unit: CustomTfUnit::Weeks, .. })
     }
 
     pub fn seconds(self) -> i64 {
@@ -106,19 +300,32 @@ impl Timeframe {
             Timeframe::H4 => 14400,
             Timeframe::D1 => 86400,
             Timeframe::W1 => 604800,
+            // Nominal; real months differ, see `indicators::bar_bucket_time`.
+            Timeframe::MN1 => 2_592_000,
+            Timeframe::M2 => 120,
+            Timeframe::M3 => 180,
+            Timeframe::M10 => 600,
+            Timeframe::H2 => 7200,
+            Timeframe::H6 => 21600,
+            Timeframe::H8 => 28800,
+            Timeframe::H12 => 43200,
+            Timeframe::M4 => 240,
+            Timeframe::M6 => 360,
+            Timeframe::M12 => 720,
+            Timeframe::M20 => 1200,
+            Timeframe::H3 => 10800,
+            Timeframe::Custom { unit, count } => i64::from(count.max(1)) * unit.seconds(),
         }
     }
 
-    /// The next timeframe down from this one (the previous entry in `ALL`), or `None`
-    /// at the floor (M1). Used by the chart magnifier to pick which lower-timeframe
-    /// candles to show for the time under the cursor.
+    /// The next `ALL` timeframe below this one, or `None` at the floor (M1). Used by the
+    /// chart magnifier to pick which lower-timeframe candles to show under the cursor.
     pub fn one_step_lower(self) -> Option<Timeframe> {
-        let idx = Timeframe::ALL.iter().position(|&t| t == self)?;
-        if idx == 0 {
-            None
-        } else {
-            Some(Timeframe::ALL[idx - 1])
+        // Custom bars only nest cleanly inside their aggregation source.
+        if let (Timeframe::Custom { .. }, Some((source, _))) = (self, self.base_aggregation_source()) {
+            return Some(source);
         }
+        Timeframe::ALL.into_iter().rev().find(|t| t.seconds() < self.seconds())
     }
 }
 
@@ -288,6 +495,9 @@ pub fn candle_countdown_seconds(
     last_bar_time: Option<i64>,
     server_now_sec: i64,
 ) -> i64 {
+    if tf.months().is_some() {
+        return (crate::indicators::next_month_bucket(server_now_sec, tf) - server_now_sec).max(0);
+    }
     let tf_sec = tf.seconds().max(1);
     match last_bar_time {
         Some(open_ts) => {
@@ -507,6 +717,22 @@ pub enum DriverEvent {
         volume_max: f64,
         volume_step: f64,
     },
+    /// Reference price for the Watchlist's daily change % (see `daily_ref`).
+    DailyRef {
+        symbol: String,
+        ref_price: f64,
+    },
+}
+
+/// Previous completed D1 close, or today's D1 open when it is the only bar.
+/// `bars` are ordered oldest first.
+pub fn daily_ref(bars: &[BarItem]) -> Option<f64> {
+    match bars {
+        [] => None,
+        [today] => Some(today.open),
+        [.., prev, _] => Some(prev.close),
+    }
+    .filter(|p| *p > 0.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -531,6 +757,12 @@ pub enum DriverCommand {
     GetHistory {
         request_id: String,
         days: u32,
+    },
+    /// Every deal in a time range (uncapped, no orders); answered with `DriverEvent::History`.
+    GetDeals {
+        request_id: String,
+        from_ts: i64,
+        to_ts: i64,
     },
     GetNews {
         request_id: String,
@@ -593,6 +825,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_labels_leave_wire_strings_intact() {
+        let labels: Vec<_> = Timeframe::ALL.iter().map(|t| t.short_label()).collect();
+        assert_eq!(labels, ["1m", "5m", "15m", "30m", "45m", "1h", "4h", "D", "W", "M"]);
+        for (wire, label) in [("M7", "7m"), ("H5", "5h"), ("D2", "2D"), ("W3", "3W"), ("MN3", "3M")] {
+            let tf = Timeframe::from_label(wire).unwrap();
+            assert_eq!(tf.short_label(), label);
+            assert_eq!(tf.as_str(), wire);
+        }
+        for tf in Timeframe::EVERY {
+            let json = serde_json::to_string(&tf).unwrap();
+            assert_eq!(serde_json::from_str::<Timeframe>(&json).unwrap(), tf);
+            assert_eq!(Timeframe::from_label(tf.as_str()), Some(tf));
+        }
+    }
+
+    #[test]
     fn parses_hello_and_m45_bars() {
         let hello = r#"{"type":"hello","account":26813102,"broker":"Five Percent","server":"Real","currency":"USD","leverage":100,"trade_mode":"DEMO","symbols":["EURUSD","XAUUSD"]}"#;
         let ev: DriverEvent = serde_json::from_str(hello).unwrap();
@@ -602,6 +850,32 @@ mod tests {
         let ev2: DriverEvent = serde_json::from_str(bars).unwrap();
         assert!(matches!(ev2, DriverEvent::Bars { .. }));
         assert_eq!(Timeframe::M45.seconds(), 2700);
+    }
+
+    #[test]
+    fn custom_timeframes_round_trip_and_pick_optimal_sources() {
+        for (label, source, factor) in [
+            ("H5", Timeframe::H1, 5),
+            ("M45", Timeframe::M15, 3),
+            ("M7", Timeframe::M1, 7),
+            ("M11", Timeframe::M1, 11),
+            ("M90", Timeframe::M30, 3),
+            ("D2", Timeframe::D1, 2),
+            ("W2", Timeframe::W1, 2),
+            ("MN3", Timeframe::MN1, 3),
+        ] {
+            let tf = Timeframe::from_label(label).unwrap();
+            assert_eq!(tf.as_str(), label);
+            assert_eq!(tf.base_aggregation_source(), Some((source, factor)), "{label}");
+            let json = serde_json::to_string(&tf).unwrap();
+            assert_eq!(serde_json::from_str::<Timeframe>(&json).unwrap(), tf);
+        }
+        assert_eq!(Timeframe::H1.base_aggregation_source(), None);
+        assert_eq!(Timeframe::from_label("MN"), None);
+        assert_eq!(Timeframe::from_label("M0"), None);
+        let m3 = Timeframe::from_label("MN3").unwrap();
+        // 2024-02-15 -> next quarter starts 2024-04-01.
+        assert_eq!(candle_countdown_seconds(m3, None, 1_707_955_200), 1_711_929_600 - 1_707_955_200);
     }
 
     #[test]

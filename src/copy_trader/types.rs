@@ -5,7 +5,6 @@ pub const STATE_ACTIVE: u8 = 1;
 pub const STATE_IGNORED: u8 = 2;
 
 pub const POS_TYPE_BUY: i32 = 0;
-pub const POS_TYPE_SELL: i32 = 1;
 
 pub const ORD_TYPE_BUY_LIMIT: i32 = 2;
 pub const ORD_TYPE_SELL_LIMIT: i32 = 3;
@@ -108,10 +107,6 @@ impl Default for LotMode {
 }
 
 impl LotMode {
-    pub fn label(self) -> &'static str {
-        self.label_lang(Language::English)
-    }
-
     pub fn label_lang(self, lang: Language) -> &'static str {
         match (self, lang) {
             (Self::ProportionalEquity, Language::English) => "Proportional to Equity",
@@ -324,6 +319,7 @@ pub struct OrdMapRecord {
 #[derive(Debug, Clone)]
 pub struct DiscoveredTerminal {
     pub exe_path: String,
+    #[allow(dead_code)]
     pub folder: String,
 }
 
@@ -344,11 +340,13 @@ pub struct PositionViewRow {
 #[derive(Debug, Clone, Default)]
 pub struct CopierSnapshotView {
     pub running: bool,
+    #[allow(dead_code)]
     pub paused_new_entries: bool,
     pub status_text: String,
     pub bridge_type: ActiveBridge,
     pub master_account: AccountInfo,
     pub copier_account: AccountInfo,
+    #[allow(dead_code)]
     pub copier_terminal_trade_allowed: bool,
     pub current_ratio: f64,
     pub master_positions_count: usize,

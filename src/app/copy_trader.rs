@@ -100,7 +100,7 @@ impl AdvancedMetaApp {
             .default_size([860.0, 620.0])
             .resizable(true)
             .show(ctx, |ui| {
-                self.copy_trader_panel.render_ui(ui, ctx, None);
+                self.copy_trader_panel.render_ui(ui, ctx);
             });
         self.show_copy_trader_window = open;
     }

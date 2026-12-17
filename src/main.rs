@@ -3,6 +3,7 @@
 mod app;
 mod chart;
 mod config;
+mod copy_trader;
 mod drawings;
 mod i18n;
 mod icon;
@@ -10,6 +11,7 @@ mod indicators;
 mod menubar;
 mod mt5_pipe;
 mod multi_account;
+mod news;
 mod protocol;
 mod sound;
 mod theme;

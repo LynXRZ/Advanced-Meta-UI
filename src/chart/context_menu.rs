@@ -1,10 +1,17 @@
 use eframe::egui::{self, RichText};
 
-use crate::drawings::{build_setup_orders, trade_setup_summary, DrawingGeometry};
-use crate::i18n::{add_alarm_at_label, arm_alarm_label, delete_alarm_label, pause_alarm_label, setup_summary_line};
+use crate::drawings::{
+    build_setup_orders, trade_setup_summary, DrawingGeometry, DrawingTool, RiskMode,
+    SetupOrderType, TfRange, TimeframeVisibility, ToolDrawingDefaults,
+};
+use crate::i18n::{
+    add_alarm_at_label, arm_alarm_label, delete_alarm_label, drawing_tool_label, pause_alarm_label,
+    Language,
+};
+use crate::theme::{LineStyle, ThemePalette};
 
-use super::geometry::{alert_condition_for_price, fmt_price};
-use super::{AlarmDragState, ChartOutput, ChartParams, ChartState};
+use super::geometry::fmt_price;
+use super::{AlarmDragState, ChartOutput, ChartParams, ChartState, DrawingSettingsTab};
 
 pub(crate) fn show_chart_context_menu(
     response: &egui::Response,
@@ -17,10 +24,88 @@ pub(crate) fn show_chart_context_menu(
 ) {
     let lang = params.lang;
     let m = &lang.strings().setup_menu;
-    response.context_menu(|ui| {
-        if let Some(setup_id) = hovered_setup {
-            let _ = render_setup_editor(ui, state, params, setup_id, out, true);
-            return;
+    let is_note = hovered_setup.is_some_and(|id| {
+        state.drawings.drawings_for(params.symbol).iter().any(|d| {
+            d.id == id
+                && matches!(
+                    d.geometry,
+                    DrawingGeometry::TextNote { .. } | DrawingGeometry::Callout { .. }
+                )
+        })
+    });
+    let close_behavior = if is_note {
+        egui::PopupCloseBehavior::CloseOnClickOutside
+    } else {
+        egui::PopupCloseBehavior::CloseOnClick
+    };
+    egui::Popup::context_menu(response).close_behavior(close_behavior).show(|ui| {
+        if let Some(draw_id) = hovered_setup {
+            let geom_kind = state
+                .drawings
+                .drawings_for(params.symbol)
+                .iter()
+                .find(|d| d.id == draw_id)
+                .map(|d| drawing_geometry_tool(&d.geometry));
+            if let Some(tool) = geom_kind {
+                let settings_lbl = match lang {
+                    Language::English => "Settings...",
+                    Language::Turkish => "Ayarlar...",
+                };
+                let del_lbl = match lang {
+                    Language::English => "Delete",
+                    Language::Turkish => "Sil",
+                };
+                if is_note {
+                    let note = state
+                        .drawings
+                        .drawings_by_symbol
+                        .get_mut(params.symbol)
+                        .and_then(|list| list.iter_mut().find(|d| d.id == draw_id));
+                    if let Some(
+                        DrawingGeometry::TextNote { text, .. } | DrawingGeometry::Callout { text, .. },
+                    ) = note.map(|d| &mut d.geometry)
+                    {
+                        let edit = ui.add(egui::TextEdit::singleline(text).desired_width(200.0));
+                        if edit.lost_focus() {
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                ui.close();
+                            }
+                        } else {
+                            edit.request_focus();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(settings_lbl).clicked() {
+                        state.drawing_settings_id = Some(draw_id);
+                        ui.close();
+                    }
+                    if ui.button(del_lbl).clicked() {
+                        delete_drawing(state, params.symbol, draw_id);
+                        ui.close();
+                    }
+                    return;
+                }
+                if matches!(tool, DrawingTool::LongSetup | DrawingTool::ShortSetup) {
+                    if ui.button(settings_lbl).clicked() {
+                        state.drawing_settings_id = Some(draw_id);
+                        ui.close();
+                    }
+                    ui.separator();
+                    let _ = render_setup_editor(ui, state, params, draw_id, out, true);
+                    return;
+                }
+                ui.label(RichText::new(drawing_tool_label(lang, tool)).strong());
+                ui.separator();
+                if ui.button(settings_lbl).clicked() {
+                    state.drawing_settings_id = Some(draw_id);
+                    ui.close();
+                }
+                if ui.button(del_lbl).clicked() {
+                    delete_drawing(state, params.symbol, draw_id);
+                    ui.close();
+                }
+                return;
+            }
         }
         if let Some(al) = hovered_alarm {
             let is_enabled = params
@@ -49,11 +134,7 @@ pub(crate) fn show_chart_context_menu(
                 .button(add_alarm_at_label(lang, &fmt_price(p, params.digits)))
                 .clicked()
             {
-                let ref_bid = params
-                    .latest_tick
-                    .map(|t| t.bid)
-                    .or_else(|| params.bars.last().map(|b| b.close));
-                out.add_alert = Some((p, alert_condition_for_price(p, ref_bid)));
+                out.add_alert = Some(p);
                 ui.close();
             }
         }
@@ -129,7 +210,11 @@ pub(super) fn show_setup_quick_window(
     };
     let default_x = (plot_rect.max.x - 295.0).max(plot_rect.min.x + 12.0);
     let default_y = plot_rect.min.y + 12.0;
+    let frame = egui::Frame::window(&ui.ctx().global_style())
+        .fill(params.palette.window_fill)
+        .stroke(egui::Stroke::new(1.0, params.palette.chart_border));
     egui::Window::new(title)
+        .frame(frame)
         .id(egui::Id::NULL.with("setup_quick_window"))
         .default_pos(egui::pos2(default_x, default_y))
         .default_width(280.0)
@@ -151,9 +236,21 @@ fn render_setup_editor(
     close_popup_on_action: bool,
 ) -> bool {
     let digits = params.digits;
-    let lang = params.lang;
-    let m = &lang.strings().setup_menu;
+    let m = &params.lang.strings().setup_menu;
+    let pal = params.palette;
     let step = 10f64.powi(-(digits as i32));
+    let min_lot = params.setup_volume_min.max(0.01);
+    let summarize = |g: &DrawingGeometry| {
+        trade_setup_summary(
+            g,
+            params.account_equity,
+            params.setup_tick_value,
+            params.setup_tick_size,
+            params.setup_volume_min,
+            params.setup_volume_max,
+            params.setup_volume_step,
+        )
+    };
     let mut place = false;
     let mut delete = false;
 
@@ -164,12 +261,13 @@ fn render_setup_editor(
         let Some(d) = list.iter_mut().find(|d| d.id == setup_id) else {
             return false;
         };
+        // Pre-edit values, for the inline SL/TP dollars and unit conversion.
+        let before = summarize(&d.geometry);
         let DrawingGeometry::TradeSetup {
             is_long,
             entry_price,
             sl_price,
             tp_price,
-            extra_tps,
             risk_mode,
             split_entries,
             order_type,
@@ -179,87 +277,173 @@ fn render_setup_editor(
             return false;
         };
 
-        if close_popup_on_action {
-            ui.label(
-                RichText::new(if *is_long {
-                    m.long_setup_label
-                } else {
-                    m.short_setup_label
-                })
-                .strong(),
-            );
-            ui.separator();
-        }
+        ui.horizontal(|ui| {
+            let (side, fill) = if *is_long {
+                ("LONG", pal.ok_fg)
+            } else {
+                ("SHORT", pal.err_fg)
+            };
+            egui::Frame::NONE
+                .fill(fill)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(side).strong().color(pal.window_fill));
+                });
+            egui::Frame::NONE
+                .fill(pal.extreme_bg)
+                .stroke(egui::Stroke::new(1.0, pal.chart_border))
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(params.symbol).strong());
+                });
+        });
+        ui.add_space(4.0);
 
         ui.horizontal(|ui| {
-            let order_lbl = match lang {
-                crate::i18n::Language::English => "Type:",
-                crate::i18n::Language::Turkish => "Tür:",
-            };
-            ui.label(order_lbl);
-            for (kind, lbl) in [
-                (crate::drawings::SetupOrderType::Auto, "Auto"),
-                (crate::drawings::SetupOrderType::Market, "Market"),
-                (crate::drawings::SetupOrderType::Limit, "Limit"),
-                (crate::drawings::SetupOrderType::Stop, "Stop"),
-            ] {
-                if ui.selectable_label(*order_type == kind, lbl).clicked() {
-                    *order_type = kind;
-                    if kind == crate::drawings::SetupOrderType::Market {
-                        if let Some(p) = params
-                            .latest_tick
-                            .map(|t| if *is_long { t.ask } else { t.bid })
-                            .filter(|p| *p > 0.0)
-                            .or_else(|| params.bars.last().map(|b| b.close))
-                        {
-                            *entry_price = p;
+            ui.label(m.type_label);
+            egui::Frame::NONE
+                .fill(pal.extreme_bg)
+                .corner_radius(4)
+                .inner_margin(2)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (kind, lbl) in [
+                        (SetupOrderType::Auto, "Auto"),
+                        (SetupOrderType::Market, "Market"),
+                        (SetupOrderType::Limit, "Limit"),
+                        (SetupOrderType::Stop, "Stop"),
+                    ] {
+                        if ui.selectable_label(*order_type == kind, lbl).clicked() {
+                            *order_type = kind;
+                            if kind == SetupOrderType::Market {
+                                if let Some(p) = params
+                                    .latest_tick
+                                    .map(|t| if *is_long { t.ask } else { t.bid })
+                                    .filter(|p| *p > 0.0)
+                                    .or_else(|| params.bars.last().map(|b| b.close))
+                                {
+                                    *entry_price = p;
+                                }
+                            }
                         }
                     }
-                }
-            }
+                });
         });
+        ui.add_space(4.0);
 
-        ui.horizontal(|ui| {
-            ui.label(m.risk_label);
-            if ui.selectable_label(risk_mode.is_percent(), "%").clicked() {
-                *risk_mode = crate::drawings::RiskMode::Percent(risk_mode.value());
-            }
-            if ui.selectable_label(!risk_mode.is_percent(), "$").clicked() {
-                *risk_mode = crate::drawings::RiskMode::Dollar(risk_mode.value());
-            }
-            let mut val = risk_mode.value();
-            if ui
-                .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
-                .changed()
-            {
-                *risk_mode = risk_mode.with_value(val.max(0.0));
-            }
-        });
+        egui::Grid::new(("setup_grid", setup_id))
+            .num_columns(2)
+            .spacing([10.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(m.risk_label);
+                ui.horizontal(|ui| {
+                    // Switching units converts the value, so 1% never turns into 1 lot.
+                    let is_pct = risk_mode.is_percent();
+                    if ui.selectable_label(is_pct, "%").clicked() && !is_pct {
+                        let pct = before
+                            .as_ref()
+                            .filter(|_| params.account_equity > 0.0)
+                            .map_or(1.0, |s| s.risk_amount / params.account_equity * 100.0);
+                        *risk_mode = RiskMode::Percent(pct);
+                    }
+                    let is_usd = matches!(risk_mode, RiskMode::Dollar(_));
+                    if ui.selectable_label(is_usd, "$").clicked() && !is_usd {
+                        *risk_mode =
+                            RiskMode::Dollar(before.as_ref().map_or(10.0, |s| s.risk_amount));
+                    }
+                    let is_lots = matches!(risk_mode, RiskMode::Lots(_));
+                    if ui.selectable_label(is_lots, m.lot).clicked() && !is_lots {
+                        *risk_mode =
+                            RiskMode::Lots(before.as_ref().map_or(min_lot, |s| s.total_volume));
+                    }
+                    let mut val = risk_mode.value();
+                    let drag = egui::DragValue::new(&mut val);
+                    let drag = if matches!(risk_mode, RiskMode::Lots(_)) {
+                        drag.speed(0.01).range(min_lot..=1_000_000.0).fixed_decimals(2)
+                    } else {
+                        drag.speed(0.1).range(0.0..=1_000_000.0).max_decimals(3)
+                    };
+                    if ui.add(drag).changed() {
+                        *risk_mode = risk_mode.with_value(val);
+                    }
+                });
+                ui.end_row();
 
-        ui.horizontal(|ui| {
-            ui.label(m.entry_label);
-            ui.add_enabled(
-                *order_type != crate::drawings::SetupOrderType::Market,
-                egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label(m.sl_label);
-            ui.add(egui::DragValue::new(sl_price).speed(step).fixed_decimals(digits));
-        });
-        ui.horizontal(|ui| {
-            ui.label(m.tp_label);
-            ui.add(egui::DragValue::new(tp_price).speed(step).fixed_decimals(digits));
-        });
+                ui.label(m.entry_label);
+                ui.add_enabled(
+                    *order_type != SetupOrderType::Market,
+                    egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits),
+                );
+                ui.end_row();
 
-        ui.horizontal(|ui| {
-            ui.label(m.split_entries_label);
-            let mut n = *split_entries as i32;
-            if ui.add(egui::DragValue::new(&mut n).range(1..=10)).changed() {
-                *split_entries = n.clamp(1, 10) as u32;
-            }
-        });
+                ui.label(m.sl_label);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(sl_price).speed(step).fixed_decimals(digits));
+                    if let Some(s) = &before {
+                        ui.colored_label(pal.err_fg, format!("-${:.2}", s.risk_amount));
+                    }
+                });
+                ui.end_row();
 
+                ui.label(m.tp_label);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(tp_price).speed(step).fixed_decimals(digits));
+                    if let Some(s) = &before {
+                        ui.colored_label(pal.ok_fg, format!("+${:.2}", s.reward_amount));
+                    }
+                });
+                ui.end_row();
+
+                ui.label(m.split_entries_label);
+                ui.add(egui::DragValue::new(split_entries).range(1..=10));
+                ui.end_row();
+            });
+        ui.add_space(6.0);
+
+        let summary = summarize(&d.geometry);
+        egui::Frame::NONE
+            .fill(pal.extreme_bg)
+            .stroke(egui::Stroke::new(1.0, pal.chart_border))
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                let Some(s) = &summary else {
+                    ui.label(m.fetching_symbol_info);
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(m.lot_size_label);
+                    ui.label(
+                        RichText::new(format!("{:.2}", s.total_volume))
+                            .size(20.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.colored_label(pal.err_fg, format!("SL -${:.2}", s.risk_amount));
+                    ui.separator();
+                    ui.colored_label(pal.ok_fg, format!("TP +${:.2}", s.reward_amount));
+                    if s.risk_amount > 0.0 {
+                        ui.separator();
+                        ui.strong(format!("R:R 1:{:.2}", s.reward_amount / s.risk_amount));
+                    }
+                });
+            });
+        ui.add_space(6.0);
+
+        let DrawingGeometry::TradeSetup {
+            is_long,
+            entry_price,
+            tp_price,
+            extra_tps,
+            ..
+        } = &mut d.geometry
+        else {
+            return false;
+        };
         ui.label(m.extra_tps_label);
         let mut remove_idx = None;
         for (i, (px, pct)) in extra_tps.iter_mut().enumerate() {
@@ -287,30 +471,17 @@ fn render_setup_editor(
         }
 
         ui.separator();
-        match trade_setup_summary(
-            &d.geometry,
-            params.account_equity,
-            params.setup_tick_value,
-            params.setup_tick_size,
-        ) {
-            Some(summary) => {
-                ui.label(setup_summary_line(
-                    lang,
-                    summary.total_volume,
-                    summary.risk_amount,
-                    summary.reward_amount,
-                ));
-            }
-            None => {
-                ui.label(m.fetching_symbol_info);
-            }
-        }
-
+        let action_fill = if *is_long { pal.ok_fg } else { pal.err_fg };
         ui.horizontal(|ui| {
-            if ui.button(m.place_orders_btn).clicked() {
+            let place_btn = egui::Button::new(
+                RichText::new(m.place_orders_btn).strong().color(pal.window_fill),
+            )
+            .fill(action_fill);
+            if ui.add_enabled(summary.is_some(), place_btn).clicked() {
                 place = true;
             }
-            if ui.button(m.delete_setup_btn).clicked() {
+            let delete_btn = egui::Button::new(RichText::new(m.delete_setup_btn).color(pal.err_fg));
+            if ui.add(delete_btn).clicked() {
                 delete = true;
             }
         });
@@ -368,4 +539,613 @@ fn render_setup_editor(
         return true;
     }
     false
+}
+
+fn delete_drawing(state: &mut ChartState, symbol: &str, draw_id: u64) {
+    if let Some(list) = state.drawings.drawings_by_symbol.get_mut(symbol) {
+        list.retain(|d| d.id != draw_id);
+    }
+    if state.drawings.selected_id == Some(draw_id) {
+        state.drawings.selected_id = None;
+    }
+    if state.drawing_settings_id == Some(draw_id) {
+        state.drawing_settings_id = None;
+    }
+}
+
+fn drawing_geometry_tool(geom: &DrawingGeometry) -> DrawingTool {
+    match geom {
+        DrawingGeometry::TrendLine { .. } => DrawingTool::TrendLine,
+        DrawingGeometry::Ray { .. } => DrawingTool::Ray,
+        DrawingGeometry::ExtendedLine { .. } => DrawingTool::ExtendedLine,
+        DrawingGeometry::HorizontalLine { .. } => DrawingTool::HorizontalLine,
+        DrawingGeometry::HorizontalRay { .. } => DrawingTool::HorizontalRay,
+        DrawingGeometry::VerticalLine { .. } => DrawingTool::VerticalLine,
+        DrawingGeometry::CrossLine { .. } => DrawingTool::CrossLine,
+        DrawingGeometry::Channel { .. } => DrawingTool::Channel,
+        DrawingGeometry::FibRetracement { .. } => DrawingTool::FibRetracement,
+        DrawingGeometry::FibExtension { .. } => DrawingTool::FibExtension,
+        DrawingGeometry::PriceRange { .. } => DrawingTool::PriceRange,
+        DrawingGeometry::Rectangle { .. } => DrawingTool::Rectangle,
+        DrawingGeometry::Ellipse { .. } => DrawingTool::Ellipse,
+        DrawingGeometry::Triangle { .. } => DrawingTool::Triangle,
+        DrawingGeometry::ArrowLine { .. } => DrawingTool::ArrowLine,
+        DrawingGeometry::Brush { .. } => DrawingTool::Brush,
+        DrawingGeometry::Highlighter { .. } => DrawingTool::Highlighter,
+        DrawingGeometry::TextNote { .. } => DrawingTool::TextNote,
+        DrawingGeometry::Callout { .. } => DrawingTool::Callout,
+        DrawingGeometry::TradeSetup { is_long: true, .. } => DrawingTool::LongSetup,
+        DrawingGeometry::TradeSetup { is_long: false, .. } => DrawingTool::ShortSetup,
+    }
+}
+
+pub(super) fn show_drawing_settings_modal(
+    ui: &egui::Ui,
+    state: &mut ChartState,
+    params: &ChartParams<'_>,
+    out: &mut ChartOutput,
+) {
+    if !params.is_active {
+        return;
+    }
+    let Some(draw_id) = state.drawing_settings_id else {
+        return;
+    };
+    let Some(tool) = state
+        .drawings
+        .drawings_for(params.symbol)
+        .iter()
+        .find(|d| d.id == draw_id)
+        .map(|d| drawing_geometry_tool(&d.geometry))
+    else {
+        state.drawing_settings_id = None;
+        return;
+    };
+
+    let pal = params.palette;
+    let lang = params.lang;
+    let ctx = ui.ctx().clone();
+    let frame = egui::Frame::popup(&ctx.global_style())
+        .fill(pal.window_fill)
+        .stroke(egui::Stroke::new(1.0, pal.chart_border))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(16.0);
+
+    let mut close_modal = false;
+    let modal = egui::Modal::new(egui::Id::unique(("drawing_settings_modal", params.pane_id)))
+        .frame(frame)
+        .show(&ctx, |ui| {
+            ui.set_width(410.0);
+
+            // Header
+            ui.horizontal(|ui| {
+                let title = match lang {
+                    Language::English => format!("{} Settings", drawing_tool_label(lang, tool)),
+                    Language::Turkish => format!("{} Ayarları", drawing_tool_label(lang, tool)),
+                };
+                ui.label(RichText::new(title).size(15.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("×").size(16.0)).frame(false))
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // Category Tabs: Style | Inputs | Visibility
+            let tab_labels = match lang {
+                Language::English => [
+                    (DrawingSettingsTab::Style, "Style"),
+                    (DrawingSettingsTab::Inputs, "Inputs"),
+                    (DrawingSettingsTab::Visibility, "Visibility"),
+                ],
+                Language::Turkish => [
+                    (DrawingSettingsTab::Style, "Stil"),
+                    (DrawingSettingsTab::Inputs, "Girdiler"),
+                    (DrawingSettingsTab::Visibility, "Görünürlük"),
+                ],
+            };
+            ui.horizontal(|ui| {
+                for (tab, lbl) in tab_labels {
+                    let selected = state.drawing_settings_tab == tab;
+                    let btn = egui::Button::new(
+                        RichText::new(lbl)
+                            .strong()
+                            .color(if selected { pal.accent } else { pal.muted_fg }),
+                    )
+                    .fill(if selected {
+                        pal.rail_btn_active_bg
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(if selected {
+                        egui::Stroke::new(1.0, pal.accent)
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .corner_radius(egui::CornerRadius::same(6));
+                    if ui.add_sized([120.0, 28.0], btn).clicked() {
+                        state.drawing_settings_tab = tab;
+                    }
+                }
+            });
+            ui.separator();
+            ui.add_space(6.0);
+
+            let look = |state: &ChartState| {
+                state
+                    .drawings
+                    .drawings_for(params.symbol)
+                    .iter()
+                    .find(|d| d.id == draw_id)
+                    .map(ToolDrawingDefaults::of)
+            };
+            let look_before = look(state);
+            match state.drawing_settings_tab {
+                DrawingSettingsTab::Style => {
+                    if let Some(d) = state
+                        .drawings
+                        .drawings_by_symbol
+                        .get_mut(params.symbol)
+                        .and_then(|list| list.iter_mut().find(|d| d.id == draw_id))
+                    {
+                        render_drawing_style_tab(ui, d, tool, &pal, lang);
+                    }
+                }
+                DrawingSettingsTab::Inputs => {
+                    if matches!(tool, DrawingTool::LongSetup | DrawingTool::ShortSetup) {
+                        let _ = render_setup_editor(ui, state, params, draw_id, out, false);
+                    } else if let Some(d) = state
+                        .drawings
+                        .drawings_by_symbol
+                        .get_mut(params.symbol)
+                        .and_then(|list| list.iter_mut().find(|d| d.id == draw_id))
+                    {
+                        render_drawing_inputs_tab(ui, &mut d.geometry, params.digits, lang);
+                    }
+                }
+                DrawingSettingsTab::Visibility => {
+                    if let Some(d) = state
+                        .drawings
+                        .drawings_by_symbol
+                        .get_mut(params.symbol)
+                        .and_then(|list| list.iter_mut().find(|d| d.id == draw_id))
+                    {
+                        render_drawing_visibility_tab(ui, &mut d.visibility, &pal, lang);
+                    }
+                }
+            }
+
+            if let Some(after) = look(state).filter(|a| Some(*a) != look_before) {
+                state.drawings.tool_defaults.insert(tool, after);
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                let del_lbl = match lang {
+                    Language::English => "Delete Drawing",
+                    Language::Turkish => "Çizimi Sil",
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(del_lbl).color(pal.err_fg))
+                            .corner_radius(egui::CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    delete_drawing(state, params.symbol, draw_id);
+                    close_modal = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok_lbl = match lang {
+                        Language::English => "Done",
+                        Language::Turkish => "Tamam",
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(ok_lbl).strong())
+                                .corner_radius(egui::CornerRadius::same(6)),
+                        )
+                        .clicked()
+                    {
+                        close_modal = true;
+                    }
+                });
+            });
+        });
+
+    if close_modal || modal.should_close() {
+        state.drawing_settings_id = None;
+    }
+}
+
+fn render_drawing_style_tab(
+    ui: &mut egui::Ui,
+    d: &mut crate::drawings::ChartDrawing,
+    tool: DrawingTool,
+    pal: &ThemePalette,
+    lang: Language,
+) {
+    let presets: [egui::Color32; 8] = [
+        egui::Color32::from_rgb(56, 189, 248),
+        egui::Color32::from_rgb(34, 197, 94),
+        egui::Color32::from_rgb(239, 68, 68),
+        egui::Color32::from_rgb(250, 204, 21),
+        egui::Color32::from_rgb(168, 85, 247),
+        egui::Color32::from_rgb(244, 114, 182),
+        egui::Color32::from_rgb(245, 158, 11),
+        egui::Color32::WHITE,
+    ];
+    let is_box = matches!(d.geometry, DrawingGeometry::Rectangle { .. });
+    let (c_lbl, w_lbl, t_lbl, f_lbl) = match lang {
+        Language::English => ("Color", "Line Width", "Line Type", "Fill Opacity"),
+        Language::Turkish => ("Renk", "Çizgi Kalınlığı", "Çizgi Tipi", "Dolgu Opaklığı"),
+    };
+    let (line_lbl, inside_lbl) = match lang {
+        Language::English => ("Outside Line Color", "Inside Fill Color"),
+        Language::Turkish => ("Dış Çizgi Rengi", "İç Dolgu Rengi"),
+    };
+    let color_row = |ui: &mut egui::Ui, color: &mut egui::Color32| {
+        ui.horizontal(|ui| {
+            egui::color_picker::color_edit_button_srgba(
+                ui,
+                color,
+                egui::color_picker::Alpha::Opaque,
+            );
+            for pc in presets {
+                let (sw, resp) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                ui.painter().rect_filled(sw, egui::CornerRadius::same(3), pc);
+                if *color == pc {
+                    ui.painter().rect_stroke(
+                        sw,
+                        egui::CornerRadius::same(3),
+                        egui::Stroke::new(1.5, pal.accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if resp.clicked() {
+                    *color = pc;
+                }
+            }
+        });
+    };
+
+    egui::Grid::new("drawing_style_grid")
+        .num_columns(2)
+        .spacing([12.0, 10.0])
+        .show(ui, |ui| {
+            ui.label(if is_box { line_lbl } else { c_lbl });
+            color_row(ui, &mut d.color);
+            ui.end_row();
+
+            if is_box {
+                ui.label(inside_lbl);
+                let shown = d.style.fill_color.map_or(d.color, |[r, g, b, _]| {
+                    egui::Color32::from_rgb(r, g, b)
+                });
+                let mut fill = shown;
+                color_row(ui, &mut fill);
+                if fill != shown {
+                    d.style.fill_color = Some(fill.to_array());
+                }
+                ui.end_row();
+            }
+
+            ui.label(w_lbl);
+            let max_w = if tool == DrawingTool::Highlighter { 24.0 } else { 8.0 };
+            ui.add(
+                egui::Slider::new(&mut d.style.line_width, 1.0..=max_w)
+                    .step_by(0.5)
+                    .suffix(" px"),
+            );
+            ui.end_row();
+
+            ui.label(t_lbl);
+            ui.horizontal(|ui| {
+                let styles = match lang {
+                    Language::English => [
+                        (LineStyle::Solid, "Solid"),
+                        (LineStyle::Dashed, "Dashed"),
+                        (LineStyle::Dotted, "Dotted"),
+                    ],
+                    Language::Turkish => [
+                        (LineStyle::Solid, "Düz"),
+                        (LineStyle::Dashed, "Kesikli"),
+                        (LineStyle::Dotted, "Noktalı"),
+                    ],
+                };
+                for (st, lbl) in styles {
+                    let active = d.style.line_style == st;
+                    if ui.selectable_label(active, lbl).clicked() {
+                        d.style.line_style = st;
+                    }
+                }
+            });
+            ui.end_row();
+
+            if matches!(
+                d.geometry,
+                DrawingGeometry::Rectangle { .. }
+                    | DrawingGeometry::Ellipse { .. }
+                    | DrawingGeometry::Triangle { .. }
+                    | DrawingGeometry::Channel { .. }
+                    | DrawingGeometry::PriceRange { .. }
+                    | DrawingGeometry::Callout { .. }
+                    | DrawingGeometry::Highlighter { .. }
+            ) {
+                ui.label(f_lbl);
+                let mut alpha = d.style.fill_alpha as i32;
+                if ui.add(egui::Slider::new(&mut alpha, 0..=if is_box { 255 } else { 160 })).changed() {
+                    d.style.fill_alpha = alpha.clamp(0, 255) as u8;
+                }
+                ui.end_row();
+            }
+        });
+}
+
+fn render_drawing_inputs_tab(
+    ui: &mut egui::Ui,
+    geom: &mut DrawingGeometry,
+    digits: usize,
+    lang: Language,
+) {
+    let step = 10f64.powi(-(digits as i32));
+    let (p_lbl, p1_lbl, p2_lbl, p3_lbl, off_lbl, txt_lbl) = match lang {
+        Language::English => ("Price", "Point 1", "Point 2", "Point 3", "Offset", "Text"),
+        Language::Turkish => ("Fiyat", "Nokta 1", "Nokta 2", "Nokta 3", "Fark", "Metin"),
+    };
+    egui::Grid::new("drawing_inputs_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| match geom {
+            DrawingGeometry::HorizontalLine { price } => {
+                ui.label(p_lbl);
+                ui.add(egui::DragValue::new(price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+            }
+            DrawingGeometry::HorizontalRay { p } | DrawingGeometry::CrossLine { p } => {
+                ui.label(p_lbl);
+                ui.add(egui::DragValue::new(&mut p.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+            }
+            DrawingGeometry::VerticalLine { time } => {
+                let dt = chrono::DateTime::from_timestamp(*time, 0)
+                    .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| time.to_string());
+                ui.label(match lang {
+                    Language::English => "Time",
+                    Language::Turkish => "Zaman",
+                });
+                ui.monospace(dt);
+                ui.end_row();
+            }
+            DrawingGeometry::TextNote { p, text } => {
+                ui.label(p_lbl);
+                ui.add(egui::DragValue::new(&mut p.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(txt_lbl);
+                ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
+                ui.end_row();
+            }
+            DrawingGeometry::Callout { p1, p2, text } => {
+                ui.label(p1_lbl);
+                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(p2_lbl);
+                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(txt_lbl);
+                ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
+                ui.end_row();
+            }
+            DrawingGeometry::TrendLine { p1, p2 }
+            | DrawingGeometry::Ray { p1, p2 }
+            | DrawingGeometry::ExtendedLine { p1, p2 }
+            | DrawingGeometry::FibRetracement { p1, p2 }
+            | DrawingGeometry::PriceRange { p1, p2 }
+            | DrawingGeometry::Rectangle { p1, p2 }
+            | DrawingGeometry::Ellipse { p1, p2 }
+            | DrawingGeometry::ArrowLine { p1, p2 } => {
+                ui.label(p1_lbl);
+                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(p2_lbl);
+                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+            }
+            DrawingGeometry::Channel {
+                p1,
+                p2,
+                price_offset,
+            } => {
+                ui.label(p1_lbl);
+                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(p2_lbl);
+                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(off_lbl);
+                ui.add(egui::DragValue::new(price_offset).speed(step).fixed_decimals(digits));
+                ui.end_row();
+            }
+            DrawingGeometry::FibExtension { p1, p2, p3 }
+            | DrawingGeometry::Triangle { p1, p2, p3 } => {
+                ui.label(p1_lbl);
+                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(p2_lbl);
+                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+                ui.label(p3_lbl);
+                ui.add(egui::DragValue::new(&mut p3.price).speed(step).fixed_decimals(digits));
+                ui.end_row();
+            }
+            DrawingGeometry::Brush { points } | DrawingGeometry::Highlighter { points } => {
+                ui.label(match lang {
+                    Language::English => "Points",
+                    Language::Turkish => "Noktalar",
+                });
+                ui.monospace(format!("{}", points.len()));
+                ui.end_row();
+            }
+            DrawingGeometry::TradeSetup { .. } => {}
+        });
+}
+
+fn render_drawing_visibility_tab(
+    ui: &mut egui::Ui,
+    vis: &mut TimeframeVisibility,
+    pal: &ThemePalette,
+    lang: Language,
+) {
+    let (m_lbl, h_lbl, d_lbl, w_lbl, mo_lbl, reset_lbl) = match lang {
+        Language::English => (
+            "Minutes",
+            "Hours",
+            "Days",
+            "Weeks",
+            "Months",
+            "Show on All Timeframes",
+        ),
+        Language::Turkish => (
+            "Dakika",
+            "Saat",
+            "Gün",
+            "Hafta",
+            "Ay",
+            "Tüm Zaman Dilimlerinde Göster",
+        ),
+    };
+
+    draw_tf_range_row(ui, "vis_min", m_lbl, &mut vis.minutes, 59, "m", pal);
+    ui.add_space(4.0);
+    draw_tf_range_row(ui, "vis_hr", h_lbl, &mut vis.hours, 24, "h", pal);
+    ui.add_space(4.0);
+    draw_tf_range_row(ui, "vis_day", d_lbl, &mut vis.days, 6, "d", pal);
+    ui.add_space(4.0);
+    draw_tf_range_row(ui, "vis_wk", w_lbl, &mut vis.weeks, 52, "w", pal);
+    ui.add_space(4.0);
+    draw_tf_range_row(ui, "vis_mo", mo_lbl, &mut vis.months, 12, "M", pal);
+
+    ui.add_space(8.0);
+    if ui.button(reset_lbl).clicked() {
+        *vis = TimeframeVisibility::default();
+    }
+}
+
+fn draw_tf_range_row(
+    ui: &mut egui::Ui,
+    salt: &str,
+    label: &str,
+    range: &mut TfRange,
+    max_bound: u16,
+    unit_suffix: &str,
+    pal: &ThemePalette,
+) {
+    ui.horizontal(|ui| {
+        ui.add_sized([82.0, 22.0], egui::Checkbox::new(&mut range.enabled, label));
+        let slider_w = (ui.available_width() - 78.0).max(90.0);
+        ui.add_enabled_ui(range.enabled, |ui| {
+            draw_dual_range_slider(ui, salt, range, 1, max_bound, slider_w, pal);
+        });
+        let text = if range.enabled {
+            if range.min == range.max {
+                format!("{} {unit_suffix}", range.min)
+            } else {
+                format!("{}–{} {unit_suffix}", range.min, range.max)
+            }
+        } else {
+            "—".to_string()
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.monospace(RichText::new(text).size(11.5).color(if range.enabled {
+                ui.visuals().text_color()
+            } else {
+                pal.muted_fg
+            }));
+        });
+    });
+}
+
+fn draw_dual_range_slider(
+    ui: &mut egui::Ui,
+    salt: &str,
+    range: &mut TfRange,
+    min_bound: u16,
+    max_bound: u16,
+    width: f32,
+    pal: &ThemePalette,
+) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 22.0), egui::Sense::click_and_drag());
+    let pad = 7.0_f32;
+    let track_min = rect.left() + pad;
+    let track_max = (rect.right() - pad).max(track_min + 1.0);
+    let track_w = track_max - track_min;
+    let span = (max_bound - min_bound).max(1) as f32;
+
+    let val_to_x = |v: u16| -> f32 {
+        track_min + ((v.clamp(min_bound, max_bound) - min_bound) as f32 / span) * track_w
+    };
+    let x_to_val = |x: f32| -> u16 {
+        let t = ((x - track_min) / track_w).clamp(0.0, 1.0);
+        (min_bound as f32 + t * span).round() as u16
+    };
+
+    let drag_id = ui.scope_id().with(salt).with("active_thumb");
+    if resp.drag_started() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let x_min = val_to_x(range.min);
+            let x_max = val_to_x(range.max);
+            let thumb = if (pos.x - x_min).abs() <= (pos.x - x_max).abs() {
+                0_u8
+            } else {
+                1_u8
+            };
+            ui.data_mut(|d| d.insert_temp(drag_id, thumb));
+        }
+    }
+    if (resp.dragged() || resp.clicked()) && ui.is_enabled() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let v = x_to_val(pos.x);
+            let thumb = ui.data(|d| d.get_temp::<u8>(drag_id)).unwrap_or(1);
+            if thumb == 0 {
+                range.min = v.min(range.max);
+            } else {
+                range.max = v.max(range.min);
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        ui.data_mut(|d| d.remove::<u8>(drag_id));
+    }
+
+    let cy = rect.center().y;
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(track_min, cy - 2.0),
+        egui::pos2(track_max, cy + 2.0),
+    );
+    ui.painter()
+        .rect_filled(track_rect, egui::CornerRadius::same(2), pal.extreme_bg);
+
+    let x_min = val_to_x(range.min);
+    let x_max = val_to_x(range.max);
+    let active_col = if range.enabled { pal.accent } else { pal.muted_fg };
+    let active_rect = egui::Rect::from_min_max(
+        egui::pos2(x_min, cy - 2.5),
+        egui::pos2(x_max, cy + 2.5),
+    );
+    ui.painter()
+        .rect_filled(active_rect, egui::CornerRadius::same(2), active_col);
+
+    for tx in [x_min, x_max] {
+        ui.painter()
+            .circle_filled(egui::pos2(tx, cy), 5.5, pal.window_fill);
+        ui.painter()
+            .circle_stroke(egui::pos2(tx, cy), 5.5, egui::Stroke::new(1.8, active_col));
+    }
 }

@@ -37,9 +37,36 @@ pub fn compute_ema(bars: &[BarItem], period: usize) -> Vec<Option<f64>> {
     out
 }
 
+fn month_start(sec: i64, months_ahead: u32) -> Option<i64> {
+    use chrono::Datelike;
+    let date = chrono::DateTime::from_timestamp(sec, 0)?.date_naive();
+    let first = date.with_day(1)?.checked_add_months(chrono::Months::new(months_ahead))?;
+    Some(first.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
+}
+
+/// Start of the month bucket containing `sec`, `buckets_ahead` buckets later. Buckets are
+/// `months` wide, counted as `year * 12 + month0`.
+fn month_bucket(sec: i64, months: u32, buckets_ahead: i64) -> Option<i64> {
+    use chrono::Datelike;
+    let date = chrono::DateTime::from_timestamp(sec, 0)?.date_naive();
+    let n = i64::from(months.max(1));
+    let index = i64::from(date.year()) * 12 + i64::from(date.month0());
+    let start = (index.div_euclid(n) + buckets_ahead) * n;
+    let year = i32::try_from(start.div_euclid(12)).ok()?;
+    let first = chrono::NaiveDate::from_ymd_opt(year, start.rem_euclid(12) as u32 + 1, 1)?;
+    Some(first.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
+}
+
+pub fn next_month_bucket(sec: i64, tf: Timeframe) -> i64 {
+    month_bucket(sec, tf.months().unwrap_or(1), 1).unwrap_or(sec)
+}
+
 pub fn bar_bucket_time(sec: i64, tf: Timeframe) -> i64 {
+    if let Some(months) = tf.months() {
+        return month_bucket(sec, months, 0).unwrap_or(sec);
+    }
     let tf_sec = tf.seconds().max(1);
-    if tf == Timeframe::W1 {
+    if tf.is_weekly() {
         // Unix epoch 1970-01-01 was a Thursday; shift by 3 days so weekly
         // candles align to Monday 00:00 UTC instead of Thursday 00:00 UTC.
         const THREE_DAYS: i64 = 3 * 86_400;
@@ -368,6 +395,16 @@ mod tests {
         assert!((renko[1].close - 1.020).abs() < 1e-6);
         assert!((renko[2].open - 1.010).abs() < 1e-6);
         assert!((renko[2].close - 1.000).abs() < 1e-6);
+    }
+
+    #[test]
+    fn monthly_buckets_follow_the_calendar() {
+        let jan1 = 1_767_225_600; // 2026-01-01 00:00 UTC
+        let jan31 = jan1 + 30 * 86_400;
+        let feb1 = jan1 + 31 * 86_400;
+        assert_eq!(bar_bucket_time(jan31, Timeframe::MN1), jan1);
+        assert_eq!(next_month_bucket(jan31, Timeframe::MN1), feb1);
+        assert_eq!(bar_bucket_time(feb1, Timeframe::MN1), feb1);
     }
 
     #[test]

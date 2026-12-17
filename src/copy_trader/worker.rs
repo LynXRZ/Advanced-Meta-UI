@@ -1,4 +1,4 @@
-use crate::types::{AccountInfo, DiscoveredTerminal, Order, Position, SymbolInfo, TerminalInfo};
+use crate::copy_trader::types::{AccountInfo, DiscoveredTerminal, Order, Position, SymbolInfo, TerminalInfo};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -90,6 +90,7 @@ pub struct SubprocessMt5Worker {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    #[allow(dead_code)]
     pub init_account: AccountInfo,
 }
 
@@ -437,13 +438,13 @@ pub fn resolve_worker_script(configured_path: &str) -> PathBuf {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("mt5_worker.py"));
             candidates.push(dir.join("python_copier/mt5_worker.py"));
-            candidates.push(dir.join("../python_copier/mt5_worker.py"));
+            candidates.push(dir.join("python_copier/mt5_worker.py"));
             candidates.push(dir.join("../../python_copier/mt5_worker.py"));
             candidates.push(dir.join("../../../python_copier/mt5_worker.py"));
         }
     }
 
-    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../python_copier/mt5_worker.py");
+    let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR")).join("python_copier/mt5_worker.py");
     candidates.push(manifest_candidate);
 
     for c in candidates {

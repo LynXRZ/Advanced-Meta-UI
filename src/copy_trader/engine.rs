@@ -1,10 +1,10 @@
-use crate::types::{
+use crate::copy_trader::types::{
     AccountInfo, CopierConfig, CopierSnapshotView, LotMode, OrdMapRecord, Order, PosMapRecord,
     Position, PositionViewRow, SymbolInfo, MARGIN_MODE_HEDGING, ORD_TYPE_BUY_LIMIT,
     ORD_TYPE_BUY_STOP, ORD_TYPE_SELL_LIMIT, ORD_TYPE_SELL_STOP, POS_TYPE_BUY, STATE_ACTIVE,
     STATE_IGNORED,
 };
-use crate::worker::{Mt5Worker, TradeResult};
+use crate::copy_trader::worker::{Mt5Worker, TradeResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1457,8 +1457,8 @@ impl<W: Mt5Worker> CopierEngine<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::TerminalInfo;
-    use crate::worker::SnapshotResponse;
+    use crate::copy_trader::types::TerminalInfo;
+    use crate::copy_trader::worker::SnapshotResponse;
 
     struct MockWorker {
         account: AccountInfo,

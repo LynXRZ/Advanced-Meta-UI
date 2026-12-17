@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32};
 
 use crate::chart::{normalize_split_weights, ChartLayout, ChartState, MAX_BAR_SPACING, MIN_BAR_SPACING};
-use crate::config::{PaneConfig, SavedDrawing};
+use crate::config::{magnifier_ltf, PaneConfig, SavedDrawing};
 use crate::drawings::ChartDrawing;
 use crate::indicators::{infer_digits, needs_latest_bar_refresh};
 use crate::protocol::{BarItem, DriverCommand, Timeframe};
@@ -43,7 +43,6 @@ pub(super) struct ChartPane {
     /// symbol/timeframe change, not continuously live.
     pub(super) magnifier_bars: Vec<BarItem>,
     pub(super) magnifier_timeframe: Option<Timeframe>,
-    pub(super) magnifier_custom_tf: Option<Timeframe>,
     pub(super) magnifier_loading: bool,
 }
 
@@ -69,7 +68,6 @@ impl ChartPane {
             last_rect: None,
             magnifier_bars: Vec::new(),
             magnifier_timeframe: None,
-            magnifier_custom_tf: None,
             magnifier_loading: false,
         }
     }
@@ -103,6 +101,8 @@ impl ChartPane {
                         color: col,
                         geometry: sd.geometry.clone(),
                         group: sd.group.clone(),
+                        style: sd.style,
+                        visibility: sd.visibility,
                     },
                 );
             }
@@ -122,6 +122,8 @@ impl ChartPane {
                             color: d.color.to_array(),
                             geometry: d.geometry.clone(),
                             group: d.group.clone(),
+                            style: d.style,
+                            visibility: d.visibility,
                         })
                         .collect(),
                 );
@@ -186,7 +188,19 @@ impl AdvancedMetaApp {
         });
     }
 
-    /// Fetches the next-timeframe-down bars for this pane's magnifier (see
+    /// Refetches enabled magnifiers whose lower timeframe no longer matches the saved choice.
+    pub(super) fn refresh_stale_magnifiers(&mut self) {
+        for idx in 0..self.panes.len() {
+            let pane = &self.panes[idx];
+            if pane.chart_state.magnifier_enabled
+                && pane.magnifier_timeframe != magnifier_ltf(&self.magnifier_ltf_by_tf, pane.timeframe)
+            {
+                self.request_magnifier_bars(idx);
+            }
+        }
+    }
+
+    /// Fetches the lower-timeframe bars for this pane's magnifier (see
     /// `ChartState::magnifier_enabled`). No-op if the pane is already at the floor
     /// timeframe (M1) or not connected. Call once per toggle-on or symbol/timeframe
     /// change -- the magnifier isn't continuously live-updated.
@@ -194,10 +208,7 @@ impl AdvancedMetaApp {
         if pane_idx >= self.panes.len() || !self.mt5_connected {
             return;
         }
-        let custom = self.panes[pane_idx]
-            .magnifier_custom_tf
-            .filter(|t| t.seconds() < self.panes[pane_idx].timeframe.seconds());
-        let Some(lower_tf) = custom.or_else(|| self.panes[pane_idx].timeframe.one_step_lower()) else {
+        let Some(lower_tf) = magnifier_ltf(&self.magnifier_ltf_by_tf, self.panes[pane_idx].timeframe) else {
             self.panes[pane_idx].magnifier_timeframe = None;
             self.panes[pane_idx].magnifier_bars.clear();
             return;
@@ -564,31 +575,16 @@ impl AdvancedMetaApp {
 
         self.sync_subscriptions();
         self.request_all_pane_bars();
+        self.refresh_stale_magnifiers();
     }
 
     pub(super) fn add_chart_tab(&mut self) {
-        let mut n = 1usize;
-        let name = loop {
-            let candidate = format!("Group {n}");
-            if !self.chart_tabs.iter().any(|t| t.name == candidate) {
-                break candidate;
-            }
-            n += 1;
-        };
         let sym = self.active_symbol().to_string();
         let tf = self.active_timeframe();
         let id = self.next_id;
         self.next_id += 1;
         let pane = ChartPane::new(id, sym, tf);
-        self.chart_tabs.push(super::ChartTabState {
-            name,
-            chart_layout: crate::chart::ChartLayout::Single,
-            chart_row_weights: vec![1.0],
-            chart_col_weights: vec![vec![1.0]],
-            panes: vec![pane],
-            active_pane: 0,
-            layout_pane_cache: Vec::new(),
-        });
+        self.chart_tabs.push(new_tab_state(pane));
         let new_idx = self.chart_tabs.len() - 1;
         self.switch_chart_tab(new_idx);
     }
@@ -597,6 +593,7 @@ impl AdvancedMetaApp {
         if self.chart_tabs.len() <= 1 || idx >= self.chart_tabs.len() {
             return;
         }
+        let new_active = active_after_close(self.active_chart_tab, idx, self.chart_tabs.len());
         if idx == self.active_chart_tab {
             let next_idx = if idx + 1 < self.chart_tabs.len() {
                 idx + 1
@@ -606,9 +603,13 @@ impl AdvancedMetaApp {
             self.switch_chart_tab(next_idx);
         }
         self.chart_tabs.remove(idx);
-        if idx < self.active_chart_tab {
-            self.active_chart_tab = self.active_chart_tab.saturating_sub(1);
-        }
+        self.active_chart_tab = new_active;
+        self.renaming_chart_tab = None;
+    }
+
+    /// Drops the tab at `from` into the gap `slot` (0 = before the first tab, len = after the last).
+    pub(super) fn move_chart_tab(&mut self, from: usize, slot: usize) {
+        self.active_chart_tab = move_tab(&mut self.chart_tabs, self.active_chart_tab, from, slot);
         self.renaming_chart_tab = None;
     }
 
@@ -619,5 +620,83 @@ impl AdvancedMetaApp {
                 tab.name = trimmed.to_string();
             }
         }
+    }
+}
+
+fn new_tab_state(pane: ChartPane) -> super::ChartTabState {
+    super::ChartTabState {
+        name: pane.symbol.clone(),
+        chart_layout: crate::chart::ChartLayout::Single,
+        chart_row_weights: vec![1.0],
+        chart_col_weights: vec![vec![1.0]],
+        panes: vec![pane],
+        active_pane: 0,
+        layout_pane_cache: Vec::new(),
+    }
+}
+
+/// Active index once `closed` is removed from `len` (>= 2) tabs.
+fn active_after_close(active: usize, closed: usize, len: usize) -> usize {
+    if closed < active || (closed == active && active + 1 == len) {
+        active - 1
+    } else {
+        active
+    }
+}
+
+/// Moves `tabs[from]` into gap `slot` and returns where the active tab ended up.
+fn move_tab<T>(tabs: &mut Vec<T>, active: usize, from: usize, slot: usize) -> usize {
+    if from >= tabs.len() || slot > tabs.len() {
+        return active;
+    }
+    let to = if slot > from { slot - 1 } else { slot };
+    let tab = tabs.remove(from);
+    tabs.insert(to, tab);
+    if active == from {
+        return to;
+    }
+    let without = if active > from { active - 1 } else { active };
+    if without >= to {
+        without + 1
+    } else {
+        without
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::*;
+
+    #[test]
+    fn reorder_keeps_active_tab_identity() {
+        for from in 0..4 {
+            for slot in 0..=4 {
+                for active in 0..4 {
+                    let mut tabs = vec!['a', 'b', 'c', 'd'];
+                    let name = tabs[active];
+                    let new_active = move_tab(&mut tabs, active, from, slot);
+                    assert_eq!(tabs[new_active], name, "from {from} slot {slot}");
+                }
+            }
+        }
+        let mut tabs = vec!['a', 'b', 'c'];
+        move_tab(&mut tabs, 0, 0, 3);
+        assert_eq!(tabs, ['b', 'c', 'a']);
+        move_tab(&mut tabs, 0, 2, 0);
+        assert_eq!(tabs, ['a', 'b', 'c']);
+    }
+
+    #[test]
+    fn close_updates_active_tab() {
+        assert_eq!(active_after_close(2, 0, 3), 1); // left of active
+        assert_eq!(active_after_close(0, 2, 3), 0); // right of active
+        assert_eq!(active_after_close(1, 1, 3), 1); // active: right neighbour takes over
+        assert_eq!(active_after_close(2, 2, 3), 1); // active last: left neighbour
+    }
+
+    #[test]
+    fn new_tab_is_named_after_its_pair() {
+        let pane = ChartPane::new(1, "XAUUSD".into(), crate::protocol::Timeframe::H1);
+        assert_eq!(new_tab_state(pane).name, "XAUUSD");
     }
 }

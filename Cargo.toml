@@ -1,14 +1,9 @@
-[workspace]
-members = ["copy_trader"]
-default-members = ["."]
-
 [package]
 name = "advanced-meta-ui"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2021"
 
 [dependencies]
-copy_trader = { path = "copy_trader" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "links"] }
 egui_extras = { version = "0.38", features = ["svg"] }
 serde = { version = "1", features = ["derive"] }

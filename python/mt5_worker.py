@@ -7,7 +7,7 @@ Requires zero MQL5 code, zero Expert Advisors, and zero chart attachments.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import glob
 import json
 import os
@@ -34,12 +34,18 @@ TIMEFRAME_MAP = {
     "M3": mt5.TIMEFRAME_M3,
     "M5": mt5.TIMEFRAME_M5,
     "M10": mt5.TIMEFRAME_M10,
+    "M4": mt5.TIMEFRAME_M4,
+    "M6": mt5.TIMEFRAME_M6,
+    "M12": mt5.TIMEFRAME_M12,
+    "M20": mt5.TIMEFRAME_M20,
+    "H3": mt5.TIMEFRAME_H3,
     "M15": mt5.TIMEFRAME_M15,
     "M30": mt5.TIMEFRAME_M30,
     "H1": mt5.TIMEFRAME_H1,
     "H2": mt5.TIMEFRAME_H2,
     "H4": mt5.TIMEFRAME_H4,
     "H6": mt5.TIMEFRAME_H6,
+    "H8": mt5.TIMEFRAME_H8,
     "H12": mt5.TIMEFRAME_H12,
     "D1": mt5.TIMEFRAME_D1,
     "W1": mt5.TIMEFRAME_W1,
@@ -100,7 +106,7 @@ ORDER_STATE_NAMES = {
 
 _write_lock = threading.Lock()
 _last_emitted: dict[str, str] = {}
-_m45_m15_cursors: dict[str, int] = {}
+_agg_cursors: dict[tuple[str, str], dict[int, int]] = {}
 _symbol_aliases: dict[str, str] = {}
 
 
@@ -379,18 +385,60 @@ def _serialize_rates(rates: Any, digits: int) -> list[dict[str, Any]]:
     ]
 
 
-def _aggregate_m15_to_m45(
+_UNIT_SECONDS = {"M": 60, "H": 3600, "D": 86400, "W": 604800, "MN": 2592000}
+# Native intraday/daily labels usable as a source, largest first.
+_SOURCES = (
+    ("D1", 86400), ("H12", 43200), ("H8", 28800), ("H6", 21600), ("H4", 14400),
+    ("H3", 10800), ("H2", 7200), ("H1", 3600), ("M30", 1800), ("M20", 1200),
+    ("M15", 900), ("M12", 720), ("M10", 600), ("M6", 360), ("M5", 300),
+    ("M4", 240), ("M3", 180), ("M2", 120), ("M1", 60),
+)
+
+
+def _aggregation_plan(tf_str: str) -> tuple[str, int, str, int] | None:
+    """(source label, source bars per candle, unit, count) for non-native timeframes."""
+    if tf_str in TIMEFRAME_MAP:
+        return None
+    unit = tf_str.rstrip("0123456789")
+    digits = tf_str[len(unit):]
+    if unit not in _UNIT_SECONDS or not digits or int(digits) <= 0:
+        return None
+    n = int(digits)
+    if unit in ("D", "W", "MN"):
+        return {"D": "D1", "W": "W1", "MN": "MN1"}[unit], n, unit, n
+    secs = n * _UNIT_SECONDS[unit]
+    for label, src_secs in _SOURCES:
+        if secs % src_secs == 0:
+            return label, secs // src_secs, unit, n
+    return None
+
+
+def _agg_bucket(t: int, unit: str, n: int) -> int:
+    if unit == "MN":
+        d = datetime.fromtimestamp(t, timezone.utc)
+        year, month0 = divmod((d.year * 12 + d.month - 1) // n * n, 12)
+        return int(datetime(year, month0 + 1, 1, tzinfo=timezone.utc).timestamp())
+    size = n * _UNIT_SECONDS[unit]
+    if unit == "W":
+        # MT5 stamps W1 bars on Sunday; buckets start Monday (epoch was a Thursday).
+        return (t + 4 * 86400) // size * size - 3 * 86400
+    return t // size * size
+
+
+def _aggregate_bars(
     rates: Any,
+    unit: str,
+    n: int,
     digits: int,
     drop_oldest_incomplete: bool,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Aggregate ascending M15 MT5 rates into 2700-second (45m) OHLCV candles."""
+    """Aggregate ascending MT5 rates into OHLCV candles of `n` units."""
     buckets: list[dict[str, Any]] = []
     bucket_counts: list[int] = []
 
     for r in rates:
         t = int(r["time"])
-        b_time = (t // 2700) * 2700
+        b_time = _agg_bucket(t, unit, n)
         o = round(float(r["open"]), digits)
         h = round(float(r["high"]), digits)
         l = round(float(r["low"]), digits)
@@ -410,12 +458,12 @@ def _aggregate_m15_to_m45(
             cur["volume"] += v
             bucket_counts[-1] += 1
 
-    dropped_m15 = 0
+    dropped = 0
     if drop_oldest_incomplete and len(buckets) > 1:
-        dropped_m15 = bucket_counts[0]
+        dropped = bucket_counts[0]
         buckets = buckets[1:]
 
-    return buckets, dropped_m15
+    return buckets, dropped
 
 
 def _fetch_bars_for_timeframe(
@@ -425,26 +473,43 @@ def _fetch_bars_for_timeframe(
     count: int,
     digits: int,
 ) -> tuple[list[dict[str, Any]] | None, bool]:
-    if tf_str == "M45":
-        m15_start = 0 if start_pos == 0 else max(0, _m45_m15_cursors.get(symbol, start_pos * 3) - 30)
-        m15_count = min(15000, count * 3 + (6 if start_pos == 0 else 36))
-        rates = mt5.copy_rates_from_pos(symbol, mt5.TIMEFRAME_M15, m15_start, m15_count)
+    plan = _aggregation_plan(tf_str)
+    if plan is not None:
+        source, factor, unit, n = plan
+        cursors = _agg_cursors.setdefault((symbol, tf_str), {})
+        held = max((k for k in cursors if k <= start_pos), default=None) if start_pos else None
+        prev = None if held is None else cursors[held] + (start_pos - held) * factor
+        overlap = max(30, min(1000, factor * 10))
+        if start_pos == 0:
+            src_start, extra = 0, factor * 2
+        else:
+            pos = prev if prev is not None else start_pos * factor
+            src_start, extra = max(0, pos - overlap), overlap + factor
+        src_count = min(15000, count * factor + extra)
+        rates = mt5.copy_rates_from_pos(symbol, TIMEFRAME_MAP[source], src_start, src_count)
         if rates is None or len(rates) == 0:
             return None, False
 
-        reached_end = len(rates) < m15_count
-        bars, dropped_m15 = _aggregate_m15_to_m45(
-            rates, digits, drop_oldest_incomplete=(not reached_end)
+        reached_end = len(rates) < src_count
+        bars, dropped = _aggregate_bars(
+            rates, unit, n, digits, drop_oldest_incomplete=(not reached_end)
         )
         if start_pos == 0 and len(bars) > count:
-            # Keep newest `count` M45 bars and track exact M15 cursor for next scroll-left page
-            trimmed = bars[-count:]
-            oldest_kept_time = trimmed[0]["time"]
-            consumed_m15 = sum(1 for r in rates if int(r["time"]) >= oldest_kept_time)
-            _m45_m15_cursors[symbol] = consumed_m15
-            bars = trimmed
+            bars = bars[-count:]
+            oldest = bars[0]["time"]
+            cursors[len(bars)] = sum(
+                1 for r in rates if _agg_bucket(int(r["time"]), unit, n) >= oldest
+            )
         else:
-            _m45_m15_cursors[symbol] = m15_start + len(rates) - dropped_m15
+            # Drop candles the previous page already covered (same as the Rust worker).
+            if prev is not None and prev > src_start:
+                idx = len(rates) - (prev - src_start)
+                if idx < 0:
+                    bars = []
+                else:
+                    edge = _agg_bucket(int(rates[idx]["time"]), unit, n)
+                    bars = [b for b in bars if b["time"] < edge]
+            cursors[start_pos + len(bars)] = src_start + len(rates) - dropped
         return bars, (not reached_end)
 
     tf_const = TIMEFRAME_MAP.get(tf_str, mt5.TIMEFRAME_M15)
@@ -485,9 +550,6 @@ def handle_get_bars(cmd: dict[str, Any], attempt: int = 0) -> dict[str, Any] | N
     start_pos = max(0, int(cmd.get("start_pos", 0)))
 
     symbol = _resolve_symbol(req_symbol)
-    if start_pos == 0 and tf_str == "M45":
-        _m45_m15_cursors.pop(symbol, None)
-
     selected = mt5.symbol_select(symbol, True)
     sym_info = mt5.symbol_info(symbol)
     if sym_info is None or not selected:
@@ -872,6 +934,41 @@ def handle_cancel_order(cmd: dict[str, Any]) -> None:
     send_trade_result(req_id, result, "cancel order returned None")
 
 
+def _deal_dict(d: Any) -> dict[str, Any]:
+    return {
+        "ticket": int(d.ticket),
+        "order": int(d.order),
+        "position_id": int(getattr(d, "position_id", 0) or 0),
+        "time": int(d.time),
+        "symbol": str(d.symbol or ""),
+        "deal_type": DEAL_TYPE_NAMES.get(d.type, str(d.type)),
+        "entry": DEAL_ENTRY_NAMES.get(d.entry, str(d.entry)),
+        "volume": float(d.volume),
+        "price": float(d.price),
+        "commission": round(float(d.commission), 2),
+        "swap": round(float(d.swap), 2),
+        "profit": round(float(d.profit), 2),
+        "fee": round(float(d.fee), 2),
+        "comment": str(d.comment or ""),
+    }
+
+
+def handle_get_deals(cmd: dict[str, Any]) -> None:
+    req_id = str(cmd.get("request_id", ""))
+    deals_raw = mt5.history_deals_get(int(cmd.get("from_ts", 0)), int(cmd.get("to_ts", 0)))
+    if deals_raw is None:
+        emit_error(f"history_deals_get failed: {mt5.last_error()}", req_id)
+        return
+    emit(
+        {
+            "type": "history",
+            "request_id": req_id,
+            "deals": [_deal_dict(d) for d in reversed(deals_raw)],
+            "orders": [],
+        }
+    )
+
+
 def handle_get_history(cmd: dict[str, Any]) -> None:
     req_id = str(cmd.get("request_id", ""))
     days = int(cmd.get("days", 30))
@@ -885,26 +982,7 @@ def handle_get_history(cmd: dict[str, Any]) -> None:
     deals_raw = mt5.history_deals_get(from_dt, to_dt) or ()
     orders_raw = mt5.history_orders_get(from_dt, to_dt) or ()
 
-    deals = []
-    for d in reversed(deals_raw):
-        deals.append(
-            {
-                "ticket": int(d.ticket),
-                "order": int(d.order),
-                "position_id": int(getattr(d, "position_id", 0) or 0),
-                "time": int(d.time),
-                "symbol": str(d.symbol or ""),
-                "deal_type": DEAL_TYPE_NAMES.get(d.type, str(d.type)),
-                "entry": DEAL_ENTRY_NAMES.get(d.entry, str(d.entry)),
-                "volume": float(d.volume),
-                "price": float(d.price),
-                "commission": round(float(d.commission), 2),
-                "swap": round(float(d.swap), 2),
-                "profit": round(float(d.profit), 2),
-                "fee": round(float(d.fee), 2),
-                "comment": str(d.comment or ""),
-            }
-        )
+    deals = [_deal_dict(d) for d in reversed(deals_raw)]
 
     orders = []
     for o in reversed(orders_raw):
@@ -1126,7 +1204,7 @@ def connect_mt5(terminal_path: str | None, emit_state: bool = True) -> tuple[boo
         return False, f"MT5 initialized but no active account logged in ({err})"
 
     _last_emitted.clear()
-    _m45_m15_cursors.clear()
+    _agg_cursors.clear()
     _symbol_aliases.clear()
     if emit_state:
         send_account(force=True)
@@ -1230,7 +1308,7 @@ def main() -> None:
                 continue
 
             if not connected:
-                if ctype in ("get_bars", "get_history", "get_codebase", "get_terminal_logs", "get_symbol_info", "sync_state"):
+                if ctype in ("get_bars", "get_history", "get_deals", "get_codebase", "get_terminal_logs", "get_symbol_info", "sync_state"):
                     if len(deferred_cmds) >= 24:
                         deferred_cmds.pop(0)
                     deferred_cmds.append(cmd)
@@ -1257,6 +1335,8 @@ def main() -> None:
                         pending_bar_sync.pop(key, None)
                 elif ctype == "get_history":
                     handle_get_history(cmd)
+                elif ctype == "get_deals":
+                    handle_get_deals(cmd)
                 elif ctype == "get_codebase":
                     handle_get_codebase(cmd)
                 elif ctype == "get_terminal_logs":

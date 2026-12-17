@@ -76,6 +76,22 @@ impl AdvancedMetaApp {
             }
         }
 
+        self.route_order(order_sym, side, self.order_kind, vol, price, sl, tp);
+    }
+
+    /// Sends a validated order to the active account (or every broadcast target),
+    /// unless Guardian blocks it. Shared by the order ticket and Quick Order.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn route_order(
+        &mut self,
+        order_sym: String,
+        side: &str,
+        kind: OrderKind,
+        vol: f64,
+        price: f64,
+        sl: f64,
+        tp: f64,
+    ) {
         let primary_exe = self.active_terminal_exe();
         let target_exes: Vec<String> = if self.broadcast_all_accounts {
             self.multi_slots
@@ -117,7 +133,7 @@ impl AdvancedMetaApp {
                 targets: target_exes,
                 symbol: order_sym,
                 side: side.to_string(),
-                order_kind: self.order_kind.as_str().to_string(),
+                order_kind: kind.as_str().to_string(),
                 base_volume: vol,
                 reference_equity: ref_eq,
                 lot_mode: self.broadcast_lot_mode,
@@ -134,7 +150,7 @@ impl AdvancedMetaApp {
             request_id: req_id,
             symbol: order_sym,
             side: side.to_string(),
-            order_kind: self.order_kind.as_str().to_string(),
+            order_kind: kind.as_str().to_string(),
             volume: vol,
             price,
             sl,
