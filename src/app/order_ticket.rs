@@ -93,7 +93,7 @@ impl AdvancedMetaApp {
         tp: f64,
     ) {
         let primary_exe = self.active_terminal_exe();
-        let target_exes: Vec<String> = if self.broadcast_all_accounts {
+        let target_exes: Vec<String> = if self.multi_copy_enabled && self.broadcast_all_accounts {
             self.multi_slots
                 .iter()
                 .filter(|s| {
@@ -118,7 +118,7 @@ impl AdvancedMetaApp {
             return;
         }
 
-        if self.broadcast_all_accounts && target_exes.is_empty() {
+        if self.multi_copy_enabled && self.broadcast_all_accounts && target_exes.is_empty() {
             let tag = self.s().tags.trade;
             self.push_log(tag, "No connected target accounts enabled for broadcast", false, true);
             return;
@@ -251,7 +251,7 @@ impl AdvancedMetaApp {
                             send_to_all_enabled_label(lang, enabled_n, connected_n),
                         );
                     });
-                    if self.broadcast_all_accounts {
+                    if self.multi_copy_enabled && self.broadcast_all_accounts {
                         ui.horizontal(|ui| {
                             ui.label(s.order_ticket.lot_label);
                             for mode in [BroadcastLotMode::SameLot, BroadcastLotMode::ProportionalEquity] {
@@ -322,14 +322,14 @@ impl AdvancedMetaApp {
                 let tk = self.ticks.get(&ord_sym);
                 let bid_str = tk.map(|t| format!("{:.d$}", t.bid)).unwrap_or_else(|| "---".into());
                 let ask_str = tk.map(|t| format!("{:.d$}", t.ask)).unwrap_or_else(|| "---".into());
-                let has_pipe = if self.broadcast_all_accounts {
+                let has_pipe = if self.multi_copy_enabled && self.broadcast_all_accounts {
                     self.multi_slots
                         .iter()
                         .any(|s| s.connected && *self.multi_enabled.get(&s.exe_path).unwrap_or(&true))
                 } else {
                     self.multi_slots.iter().any(|s| s.connected)
                 };
-                let can_trade = if self.broadcast_all_accounts {
+                let can_trade = if self.multi_copy_enabled && self.broadcast_all_accounts {
                     has_pipe
                 } else {
                     self.mt5_connected || has_pipe

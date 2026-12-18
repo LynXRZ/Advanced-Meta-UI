@@ -279,7 +279,7 @@ impl CopyTraderPanel {
     }
 
     pub fn start(&mut self, ctx: &egui::Context) {
-        if self.is_running() {
+        if self.is_running() || !self.cfg.enabled {
             return;
         }
         self.apply_text_fields();
@@ -541,12 +541,36 @@ impl CopyTraderPanel {
                             let _ = tx.send(RunnerCmd::SetPaused(self.paused_new_entries));
                         }
                     }
-                } else if ui.button(s.start_copier).clicked() {
+                } else if ui
+                    .add_enabled(self.cfg.enabled, egui::Button::new(s.start_copier))
+                    .on_disabled_hover_text(s.enable_to_edit)
+                    .clicked()
+                {
                     self.start(ctx);
                 }
             });
         });
         ui.separator();
+
+        // Main switch: OFF stops the copier and locks every option below.
+        ui.horizontal(|ui| {
+            let was_on = self.cfg.enabled;
+            ui.checkbox(&mut self.cfg.enabled, s.main_switch);
+            let (txt, col) = if self.cfg.enabled {
+                (s.main_switch_on, egui::Color32::from_rgb(60, 200, 110))
+            } else {
+                (s.main_switch_off, egui::Color32::GRAY)
+            };
+            ui.colored_label(col, txt);
+            if was_on != self.cfg.enabled {
+                if !self.cfg.enabled {
+                    self.stop();
+                }
+                self.save_config();
+            }
+        });
+        ui.separator();
+        let is_active = self.cfg.enabled;
 
         {
             if let Some(err) = last_error {
@@ -646,7 +670,7 @@ impl CopyTraderPanel {
                     });
                     ui.add_space(4.0);
 
-                    ui.add_enabled_ui(!self.is_running(), |ui| {
+                    let opts = ui.add_enabled_ui(is_active && !self.is_running(), |ui| {
                         egui::Grid::new("cfg_grid")
                             .num_columns(2)
                             .spacing([14.0, 6.0])
@@ -792,6 +816,9 @@ impl CopyTraderPanel {
                                 ui.end_row();
                             });
                     });
+                    if !is_active {
+                        opts.response.on_hover_text(s.enable_to_edit);
+                    }
                 });
                 ui.add_space(8.0);
             }
@@ -884,5 +911,50 @@ impl CopyTraderPanel {
             });
         }
         lang_changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn panel(enabled: bool) -> CopyTraderPanel {
+        CopyTraderPanel {
+            cfg: CopierConfig { enabled, ..Default::default() },
+            cfg_path: std::env::temp_dir().join("copy_trader_main_switch_test.json"),
+            symbol_map_text: String::new(),
+            magic_filter_text: String::new(),
+            discovered: Vec::new(),
+            show_settings: false,
+            shared: Arc::new(Mutex::new(SharedUiState::default())),
+            cmd_tx: None,
+            worker_thread: None,
+            paused_new_entries: false,
+            save_banner: None,
+        }
+    }
+
+    #[test]
+    fn disabled_main_switch_blocks_start() {
+        let mut p = panel(false);
+        p.cfg.master_terminal_path = "a".into();
+        p.cfg.copier_terminal_path = "b".into();
+        p.start(&egui::Context::default());
+        assert!(!p.is_running());
+        assert!(p.shared.lock().unwrap().last_error.is_none());
+    }
+
+    #[test]
+    fn enabled_main_switch_reaches_start_validation() {
+        let mut p = panel(true);
+        p.start(&egui::Context::default());
+        assert!(p.shared.lock().unwrap().last_error.is_some()); // empty paths rejected
+    }
+
+    #[test]
+    fn enabled_flag_round_trips_and_defaults_on() {
+        let json = serde_json::to_string(&CopierConfig { enabled: false, ..Default::default() }).unwrap();
+        assert!(!serde_json::from_str::<CopierConfig>(&json).unwrap().enabled);
+        assert!(serde_json::from_str::<CopierConfig>("{}").unwrap().enabled);
     }
 }

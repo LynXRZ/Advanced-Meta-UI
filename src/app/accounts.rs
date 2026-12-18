@@ -32,15 +32,14 @@ impl AdvancedMetaApp {
 
     pub(super) fn sync_multi_config_if_changed(&mut self) {
         let primary_exe = self.active_terminal_exe();
-        let mut enabled_exes: Vec<String> = self
-            .multi_enabled
-            .iter()
-            .filter_map(|(exe, &on)| if on { Some(exe.clone()) } else { None })
-            .collect();
-        enabled_exes.sort();
+        let (enabled_exes, sync_linked) = effective_sync_config(
+            self.multi_copy_enabled,
+            self.sync_linked_sltp_close,
+            &self.multi_enabled,
+        );
         let sig = format!(
             "{}|{}|{}",
-            self.sync_linked_sltp_close,
+            sync_linked,
             primary_exe.to_lowercase(),
             enabled_exes.join(",")
         );
@@ -49,7 +48,7 @@ impl AdvancedMetaApp {
             self.multi_bridge.send(MultiCommand::SetSyncConfig {
                 primary_exe,
                 enabled_exes,
-                sync_linked: self.sync_linked_sltp_close,
+                sync_linked,
             });
         }
     }
@@ -362,6 +361,21 @@ impl AdvancedMetaApp {
         let lang = self.language;
         let s = self.s();
         ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.multi_copy_enabled,
+                RichText::new(s.accounts.copy_switch_label).strong(),
+            );
+            let (col, txt) = if self.multi_copy_enabled {
+                (pal.ok_fg, s.accounts.copy_active)
+            } else {
+                (pal.muted_fg, s.accounts.copy_inactive)
+            };
+            ui.colored_label(col, RichText::new(txt).strong());
+        });
+        ui.separator();
+        // Everything below is greyed out unless the main switch is on.
+        ui.add_enabled_ui(self.multi_copy_enabled, |ui| {
+        ui.horizontal(|ui| {
             if ui.button(s.accounts.scan_pipes_btn).clicked() {
                 self.multi_bridge.send(MultiCommand::RefreshNow);
             }
@@ -549,5 +563,42 @@ impl AdvancedMetaApp {
         if let Some(exe) = switch_to_exe {
             self.select_terminal(exe);
         }
+        });
+    }
+}
+
+/// Exes to sync and the linked-sync flag actually sent to the multi-account worker.
+/// Main switch off => nothing is synced.
+pub(super) fn effective_sync_config(
+    copy_enabled: bool,
+    sync_linked: bool,
+    multi_enabled: &std::collections::HashMap<String, bool>,
+) -> (Vec<String>, bool) {
+    if !copy_enabled {
+        return (Vec::new(), false);
+    }
+    let mut exes: Vec<String> = multi_enabled
+        .iter()
+        .filter_map(|(exe, &on)| on.then(|| exe.clone()))
+        .collect();
+    exes.sort();
+    (exes, sync_linked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_sync_config;
+    use std::collections::HashMap;
+
+    #[test]
+    fn main_switch_gates_sync_config() {
+        let mut m = HashMap::new();
+        m.insert("a.exe".to_string(), true);
+        m.insert("b.exe".to_string(), false);
+        assert_eq!(effective_sync_config(false, true, &m), (vec![], false));
+        assert_eq!(
+            effective_sync_config(true, true, &m),
+            (vec!["a.exe".to_string()], true)
+        );
     }
 }

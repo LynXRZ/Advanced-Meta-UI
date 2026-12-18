@@ -124,6 +124,8 @@ impl LotMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CopierConfig {
+    /// Main Copy Trader switch: when false nothing starts and all options are locked.
+    pub enabled: bool,
     pub master_terminal_path: String,
     pub copier_terminal_path: String,
     pub master_portable: bool,
@@ -173,6 +175,7 @@ pub struct CopierConfig {
 impl Default for CopierConfig {
     fn default() -> Self {
         Self {
+            enabled: true, // true keeps existing users' behavior unchanged
             master_terminal_path: String::new(),
             copier_terminal_path: String::new(),
             master_portable: false,
