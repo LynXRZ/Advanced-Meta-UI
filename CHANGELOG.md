@@ -1,5 +1,21 @@
 # Changelog
 
+## [v0.1.2.1-Alpha] - 2026-12-18
+
+### Fixed
+
+#### Copy Trade bugfix (thanks to Duygu)
+- `AMUI:`-tagged positions and orders no longer fuzzy-pair with unrelated same-symbol positions/orders across accounts when syncing SL/TP.
+- Added a main Copy Trade switch at the top of the Multi Accounts panel (and in Copy Trader). Cross-account options, Start/broadcast actions and SL/TP/Close syncing are only active when the main switch is enabled.
+
+#### Calendar timezone bugfix
+- Fixed the Agenda day-hop bug: the broker's `server_offset` is now subtracted from the MT5 server-clock `deal.time` before converting to Windows' local calendar day, so late-evening and month-end trades stay on the right day.
+
+### Changed
+
+#### Guardian improvements
+- The **Guarded Accounts** controls (`Monitor multi-account slots` and the per-account checkboxes) are disabled whenever Guardian is inactive, and multi-slot monitoring is strictly gated on Guardian being enabled.
+
 ## [v0.1.2-Alpha] - 2026-12-17
 
 ### Added

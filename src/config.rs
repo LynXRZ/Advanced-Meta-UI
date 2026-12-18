@@ -395,6 +395,8 @@ pub struct WorkspaceConfig {
     pub selected_terminal: String,
     pub bridge_mode: BridgeMode,
     pub multi_enabled: HashMap<String, bool>,
+    /// Main Copy Trade switch: gates all multi-account syncing/broadcasting.
+    pub multi_copy_enabled: bool,
     pub broadcast_all_accounts: bool,
     pub sync_linked_sltp_close: bool,
     pub broadcast_lot_mode: BroadcastLotMode,
@@ -512,6 +514,7 @@ impl Default for WorkspaceConfig {
             selected_terminal: String::new(),
             bridge_mode: BridgeMode::Auto,
             multi_enabled: HashMap::new(),
+            multi_copy_enabled: true,
             broadcast_all_accounts: true,
             sync_linked_sltp_close: true,
             broadcast_lot_mode: BroadcastLotMode::SameLot,
@@ -864,6 +867,18 @@ mod tests {
     }
 
     #[test]
+    fn multi_copy_enabled_roundtrips_and_defaults_on() {
+        let mut cfg = WorkspaceConfig::default();
+        assert!(cfg.multi_copy_enabled);
+        cfg.multi_copy_enabled = false;
+        let back: WorkspaceConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!back.multi_copy_enabled);
+        let old: WorkspaceConfig = serde_json::from_str("{}").unwrap();
+        assert!(old.multi_copy_enabled);
+    }
+
+    #[test]
     fn workspace_config_roundtrip_preserves_charts_and_multi_account() {
         let mut drawings = HashMap::new();
         drawings.insert(
@@ -955,6 +970,7 @@ mod tests {
             selected_terminal: r"C:\MT5_A\terminal64.exe".into(),
             bridge_mode: BridgeMode::RustOnly,
             multi_enabled,
+            multi_copy_enabled: false,
             broadcast_all_accounts: false,
             sync_linked_sltp_close: false,
             broadcast_lot_mode: BroadcastLotMode::ProportionalEquity,
@@ -1067,6 +1083,7 @@ mod tests {
             loaded.multi_enabled.get(r"C:\MT5_B\terminal64.exe"),
             Some(&false)
         );
+        assert!(!loaded.multi_copy_enabled);
         assert!(!loaded.broadcast_all_accounts);
         assert!(!loaded.sync_linked_sltp_close);
         assert_eq!(

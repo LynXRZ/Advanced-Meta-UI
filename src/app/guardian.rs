@@ -301,6 +301,11 @@ fn plan_guardian_enforcement(
     plan
 }
 
+/// Guarded Accounts only ever receive Guardian SL actions while Guardian itself is enabled.
+fn multi_slot_guardian_active(cfg: &GuardianConfig) -> bool {
+    cfg.enabled && cfg.monitor_multi_accounts
+}
+
 impl AdvancedMetaApp {
     pub(super) fn is_account_guarded(&self, exe_path: &str) -> bool {
         self.guardian_accounts
@@ -363,7 +368,7 @@ impl AdvancedMetaApp {
     }
 
     fn poll_multi_slot_guardian(&mut self) {
-        if !self.guardian_config.enabled || !self.guardian_config.monitor_multi_accounts {
+        if !multi_slot_guardian_active(&self.guardian_config) {
             self.guardian_state.slot_states.clear();
             return;
         }
@@ -858,6 +863,8 @@ impl AdvancedMetaApp {
 
         // --- Guarded Accounts (Multi-Slot) ---
         ui.label(RichText::new("Guarded Accounts").strong());
+        let guardian_on = self.guardian_config.enabled;
+        ui.add_enabled_ui(guardian_on, |ui| {
         ui.checkbox(
             &mut self.guardian_config.monitor_multi_accounts,
             "Monitor multi-account slots",
@@ -881,12 +888,25 @@ impl AdvancedMetaApp {
                 }
             }
         }
+        })
+        .response
+        .on_disabled_hover_text("Enable Guardian to use Guarded Accounts");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_guardian_never_acts_on_checked_guarded_accounts() {
+        let mut cfg = GuardianConfig::default();
+        cfg.monitor_multi_accounts = true;
+        cfg.enabled = false;
+        assert!(!multi_slot_guardian_active(&cfg));
+        cfg.enabled = true;
+        assert!(multi_slot_guardian_active(&cfg));
+    }
 
     fn pos(ticket: u64, side: &str, sl: f64, tp: f64) -> PositionItem {
         PositionItem {

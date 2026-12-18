@@ -88,8 +88,12 @@ fn month_range(month: Month) -> (i64, i64) {
     (ts(first_day(month)), ts(first_day(next_month(month))))
 }
 
-fn local_day(ts: i64) -> Option<NaiveDate> {
-    Local.timestamp_opt(ts, 0).single().map(|t| t.date_naive())
+/// MT5 stamps deals with the broker server's wall clock (`server_offset` seconds ahead of UTC),
+/// so the offset has to come off before converting to the local day.
+// shortcut: today's offset is applied to all deals, so across a broker DST change a deal within
+// an hour of midnight can land a day off; store offsets per date if that ever matters.
+fn local_day(ts: i64, server_offset: i64) -> Option<NaiveDate> {
+    Local.timestamp_opt(ts - server_offset, 0).single().map(|t| t.date_naive())
 }
 
 fn net(d: &HistoryDealItem) -> f64 {
@@ -121,6 +125,7 @@ struct Summary {
 fn aggregate<'a>(
     deals: impl Iterator<Item = &'a HistoryDealItem>,
     month: Month,
+    server_offset: i64,
 ) -> (BTreeMap<NaiveDate, Day<'a>>, Summary) {
     let mut days: BTreeMap<NaiveDate, Day<'a>> = BTreeMap::new();
     let mut sum = Summary::default();
@@ -129,7 +134,7 @@ fn aggregate<'a>(
         if !matches!(d.deal_type.as_str(), "BUY" | "SELL") {
             continue;
         }
-        let Some(date) = local_day(d.time).filter(|x| (x.year(), x.month()) == month) else {
+        let Some(date) = local_day(d.time, server_offset).filter(|x| (x.year(), x.month()) == month) else {
             continue;
         };
         let pnl = net(d);
@@ -416,7 +421,11 @@ impl AdvancedMetaApp {
         egui::ScrollArea::vertical().id_salt("agenda_scroll").auto_shrink([false, false]).show(ui, |ui| {
             // The Toolbox history (when loaded) is merged in so fresh closes show at once.
             let cached = self.agenda.cache.get(&month).map(|c| c.deals.as_slice()).unwrap_or(&[]);
-            let (days, sum) = aggregate(self.history_deals.iter().chain(cached), month);
+            let (days, sum) = aggregate(
+                self.history_deals.iter().chain(cached),
+                month,
+                self.news_state.server_offset,
+            );
 
             let floating = live_floating(&self.positions, month, today);
             let total = sum.live_net(floating);
@@ -660,7 +669,7 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 3, 10).unwrap();
         let yesterday = today.pred_opt().unwrap();
         let deals = [deal(1, (2026, 3, 9), "SELL", "OUT", 11.5), deal(2, (2026, 3, 10), "SELL", "OUT", 21.5)];
-        let (days, sum) = aggregate(deals.iter(), (2026, 3));
+        let (days, sum) = aggregate(deals.iter(), (2026, 3), 0);
         for (profit, swap) in [(30.0, -5.0), (-70.0, -5.0)] {
             let open = [position(profit, swap), position(1.0, 0.0)];
             let floating = live_floating(&open, (2026, 3), today);
@@ -674,6 +683,27 @@ mod tests {
         // Open positions with nothing closed today still show on today's cell.
         let tomorrow = today.succ_opt().unwrap();
         assert_eq!(day_pnl(&days, tomorrow, tomorrow, Some(-4.0)), Some(-4.0));
+    }
+
+    #[test]
+    fn server_time_deals_stay_on_their_local_day() {
+        // Late on Mar 10 and on the last evening of March, as a UTC+3 broker stamps them.
+        let offset = 3 * 3600;
+        let at = |ticket, d| {
+            let mut x = deal(ticket, (2026, 3, d), "SELL", "OUT", 11.5);
+            x.time += 11 * 3600 + 1800 + offset; // noon -> 23:30 local, in server time
+            x
+        };
+        let deals = [at(1, 10), at(2, 31)];
+        let date = |d| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+        let (days, _) = aggregate(deals.iter(), (2026, 3), offset);
+        assert_eq!(days.keys().copied().collect::<Vec<_>>(), [date(10), date(31)]);
+        // Today's cell gets its own close plus floating; tomorrow gets nothing.
+        assert_eq!(day_pnl(&days, date(10), date(10), Some(5.0)), Some(15.0));
+        assert_eq!(day_pnl(&days, date(11), date(10), Some(5.0)), None);
+        // Ignoring the offset is the bug: one deal hops a day, the other out of the month.
+        let (hopped, _) = aggregate(deals.iter(), (2026, 3), 0);
+        assert_eq!(hopped.keys().copied().collect::<Vec<_>>(), [date(11)]);
     }
 
     #[test]
@@ -697,7 +727,7 @@ mod tests {
             deal(6, (2026, 4, 1), "SELL", "OUT", 999.0),
         ];
         // Chained twice: history and cache overlap, tickets must count once.
-        let (days, sum) = aggregate(deals.iter().chain(deals.iter()), (2026, 3));
+        let (days, sum) = aggregate(deals.iter().chain(deals.iter()), (2026, 3), 0);
         assert_eq!(days.len(), 2);
         let d2 = &days[&NaiveDate::from_ymd_opt(2026, 3, 2).unwrap()];
         assert!((d2.net - 98.5).abs() < 1e-9);
@@ -716,7 +746,7 @@ mod tests {
             // +1.5 cancels the helper's commission and swap, so net == the given value.
             .map(|(i, &(day, p))| deal(i as u64 + 1, (2026, 3, day), "SELL", "OUT", p + 1.5))
             .collect();
-        let (days, sum) = aggregate(deals.iter(), (2026, 3));
+        let (days, sum) = aggregate(deals.iter(), (2026, 3), 0);
         let perf = performance(&days);
         (sum, perf)
     }

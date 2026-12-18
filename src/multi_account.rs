@@ -1734,6 +1734,10 @@ fn pair_positions_for_slave(
             if used_s[si] || m.pos_type != s.pos_type {
                 continue;
             }
+            // An AMUI-tagged order belongs to a specific batch: never fuzzy-pair it with another one.
+            if m.comment.starts_with("AMUI:") || s.comment.starts_with("AMUI:") {
+                continue;
+            }
             if !strip_common_suffix(&s.symbol).eq_ignore_ascii_case(&m_base) {
                 continue;
             }
@@ -1813,6 +1817,9 @@ fn pair_orders_for_slave(
         let m_base = strip_common_suffix(&m.symbol);
         for (si, s) in slave_orders.iter().enumerate() {
             if used_s[si] || m.ord_type != s.ord_type {
+                continue;
+            }
+            if m.comment.starts_with("AMUI:") || s.comment.starts_with("AMUI:") {
                 continue;
             }
             if !strip_common_suffix(&s.symbol).eq_ignore_ascii_case(&m_base) {
@@ -2171,5 +2178,27 @@ mod tests {
         let p2 = find_linked_positions(&both_two, &HashMap::new(), master_exe, 642965156, "EURUSD", true);
         assert_eq!(p1[0].ticket, 642948118);
         assert_eq!(p2[0].ticket, 642970000);
+    }
+
+    #[test]
+    fn amui_tagged_positions_never_fuzzy_pair_with_unrelated_positions() {
+        let (m, s) = (r"C:\MT5_A\terminal64.exe", r"C:\MT5_B\terminal64.exe");
+        let p = |t: i64, c: &str| PipePosition {
+            pos_id: t,
+            ticket: t,
+            symbol: "EURUSD".into(),
+            pos_type: POS_TYPE_SELL,
+            comment: c.into(),
+            ..Default::default()
+        };
+        // Primary #1 (batch 77) has no slave twin; slave holds unrelated #2 (batch 99) and #3 (untagged).
+        let pipes = vec![mk_pipe(m, vec![p(1, "AMUI:77")]), mk_pipe(s, vec![p(2, "AMUI:99"), p(3, "")])];
+        assert!(find_linked_positions(&pipes, &HashMap::new(), m, 1, "EURUSD", true).is_empty());
+        // Matching tag still links, leaving the unrelated ones untouched.
+        let mut pipes = pipes;
+        pipes[1].state.positions.push(p(4, "AMUI:77"));
+        let l = find_linked_positions(&pipes, &HashMap::new(), m, 1, "EURUSD", true);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].ticket, 4);
     }
 }

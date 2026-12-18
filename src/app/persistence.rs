@@ -66,6 +66,7 @@ impl AdvancedMetaApp {
             selected_terminal: self.selected_terminal.clone(),
             bridge_mode: self.bridge_mode,
             multi_enabled: self.multi_enabled.clone(),
+            multi_copy_enabled: self.multi_copy_enabled,
             broadcast_all_accounts: self.broadcast_all_accounts,
             sync_linked_sltp_close: self.sync_linked_sltp_close,
             broadcast_lot_mode: self.broadcast_lot_mode,

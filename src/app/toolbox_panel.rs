@@ -26,7 +26,7 @@ impl AdvancedMetaApp {
                     ticket,
                     volume: 0.0,
                 });
-                if self.sync_linked_sltp_close {
+                if self.multi_copy_enabled && self.sync_linked_sltp_close {
                     self.multi_bridge.send(MultiCommand::ClosePositionAll {
                         primary_exe: self.active_terminal_exe(),
                         primary_ticket: ticket,
@@ -42,7 +42,7 @@ impl AdvancedMetaApp {
                     sl,
                     tp,
                 });
-                if self.sync_linked_sltp_close {
+                if self.multi_copy_enabled && self.sync_linked_sltp_close {
                     let sym = self
                         .positions
                         .iter()
@@ -73,7 +73,7 @@ impl AdvancedMetaApp {
                     sl,
                     tp,
                 });
-                if self.sync_linked_sltp_close {
+                if self.multi_copy_enabled && self.sync_linked_sltp_close {
                     let sym = self
                         .orders
                         .iter()
@@ -97,7 +97,7 @@ impl AdvancedMetaApp {
                     request_id: req_id,
                     ticket,
                 });
-                if self.sync_linked_sltp_close {
+                if self.multi_copy_enabled && self.sync_linked_sltp_close {
                     self.multi_bridge.send(MultiCommand::CancelOrderAll {
                         primary_exe: self.active_terminal_exe(),
                         primary_ticket: ticket,
