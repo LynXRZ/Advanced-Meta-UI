@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Weekday};
+use chrono::{DateTime, Datelike, Local, TimeZone, Weekday};
 use eframe::egui::{self, Pos2, Rect, Stroke};
 
 use crate::i18n::Language;
@@ -39,10 +39,10 @@ fn tr_month_short(m: u32) -> &'static str {
     MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
 }
 
-pub(crate) fn fmt_time(ts: i64, _tf: Timeframe, lang: Language) -> String {
-    let Some(dt) = DateTime::from_timestamp(ts, 0) else {
-        return String::new();
-    };
+fn fmt_time_dt<Tz: TimeZone>(dt: &DateTime<Tz>, lang: Language) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     match lang {
         Language::English => dt.format("%A %d %B %Y %H:%M").to_string(),
         Language::Turkish => format!(
@@ -56,10 +56,10 @@ pub(crate) fn fmt_time(ts: i64, _tf: Timeframe, lang: Language) -> String {
     }
 }
 
-pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
-    let Some(dt) = DateTime::from_timestamp(ts, 0) else {
-        return String::new();
-    };
+fn fmt_axis_time_dt<Tz: TimeZone>(dt: &DateTime<Tz>, tf: Timeframe, lang: Language) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     // Date-style labels for custom day/week/month timeframes too.
     let tf = match tf {
         _ if tf.months().is_some() => Timeframe::MN1,
@@ -84,6 +84,46 @@ pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
             format!("{} {}", tr_month_short(dt.month()), dt.year())
         }
         _ => dt.format("%H:%M").to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fmt_time(ts: i64, _tf: Timeframe, lang: Language) -> String {
+    let Some(dt) = DateTime::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    fmt_time_dt(&dt, lang)
+}
+
+#[cfg(test)]
+pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
+    let Some(dt) = DateTime::from_timestamp(ts, 0) else {
+        return String::new();
+    };
+    fmt_axis_time_dt(&dt, tf, lang)
+}
+
+/// Converts a broker-server-clock timestamp (`ts`) to PC local time using `server_offset`.
+pub(crate) fn fmt_time_local(ts: i64, _tf: Timeframe, lang: Language, server_offset: i64) -> String {
+    let utc_ts = ts - server_offset;
+    if let Some(dt) = Local.timestamp_opt(utc_ts, 0).single() {
+        fmt_time_dt(&dt, lang)
+    } else if let Some(dt) = DateTime::from_timestamp(utc_ts, 0) {
+        fmt_time_dt(&dt, lang)
+    } else {
+        String::new()
+    }
+}
+
+/// Converts a broker-server-clock timestamp (`ts`) to PC local axis label using `server_offset`.
+pub(crate) fn fmt_axis_time_local(ts: i64, tf: Timeframe, lang: Language, server_offset: i64) -> String {
+    let utc_ts = ts - server_offset;
+    if let Some(dt) = Local.timestamp_opt(utc_ts, 0).single() {
+        fmt_axis_time_dt(&dt, tf, lang)
+    } else if let Some(dt) = DateTime::from_timestamp(utc_ts, 0) {
+        fmt_axis_time_dt(&dt, tf, lang)
+    } else {
+        String::new()
     }
 }
 

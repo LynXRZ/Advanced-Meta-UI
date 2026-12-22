@@ -12,7 +12,7 @@ use super::context_menu::show_chart_context_menu;
 use super::draw;
 use super::geometry::{
     bar_time_signed,bar_x_signed, draw_dotted_segment,
-    draw_styled_hline, fmt_price, fmt_time, plus_button_rect, round_price,
+    draw_styled_hline, fmt_price, fmt_time_local, plus_button_rect, round_price,
     should_show_synced_horizontal, sync_chart_dataset_state,
 };
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line};
@@ -1190,6 +1190,7 @@ pub fn render_chart(
         left_idx_f,
         series_bars,
         params.timeframe,
+        params.server_offset,
         params.show_grid,
         &pal,
         params.lang,
@@ -1304,6 +1305,7 @@ pub fn render_chart(
             volume_max: params.setup_volume_max,
             volume_step: params.setup_volume_step,
             hide_sensitive: params.hide_sensitive_info,
+            server_offset: params.server_offset,
         }),
     );
 
@@ -1693,7 +1695,7 @@ pub fn render_chart(
                             plot_rect,
                             full_rect,
                             cross_x,
-                            fmt_time(ts, params.timeframe, params.lang),
+                            fmt_time_local(ts, params.timeframe, params.lang, params.server_offset),
                             pal.crosshair_badge_bg,
                             pal.crosshair_badge_fg,
                         );
@@ -1836,7 +1838,7 @@ pub fn render_chart(
                         plot_rect,
                         full_rect,
                         sync_x,
-                        fmt_time(synced.time, params.timeframe, params.lang),
+                        fmt_time_local(synced.time, params.timeframe, params.lang, params.server_offset),
                         pal.crosshair_badge_bg,
                         pal.crosshair_badge_fg,
                     );

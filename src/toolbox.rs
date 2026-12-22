@@ -1101,6 +1101,106 @@ fn render_exposure(ui: &mut egui::Ui, state: &mut ToolboxUiState, data: &Toolbox
     );
 }
 
+struct HistoryTradeRow {
+    time: i64,
+    ticket: u64,
+    symbol: String,
+    deal_type: String,
+    entry: String,
+    volume: f64,
+    price_text: String,
+    commission: f64,
+    swap: f64,
+    profit: f64,
+    comment: String,
+}
+
+/// Combines MT5 `IN` and closing (`OUT`/`INOUT`/`OUT_BY`) deals sharing a `position_id > 0`
+/// into a single trade row, matching MetaTrader's one-line-per-position history view.
+fn build_history_trade_rows(deals: &[HistoryDealItem]) -> Vec<HistoryTradeRow> {
+    use std::collections::{HashMap, HashSet};
+
+    struct EntryInfo<'a> {
+        deal: &'a HistoryDealItem,
+        commission: f64,
+        swap: f64,
+        profit: f64,
+    }
+
+    let mut entry_by_pos: HashMap<u64, EntryInfo<'_>> = HashMap::new();
+    let mut has_closing: HashSet<u64> = HashSet::new();
+    for d in deals {
+        if d.position_id == 0 {
+            continue;
+        }
+        if d.entry == "IN" {
+            entry_by_pos
+                .entry(d.position_id)
+                .and_modify(|e| {
+                    e.commission += d.commission;
+                    e.swap += d.swap;
+                    e.profit += d.profit;
+                })
+                .or_insert(EntryInfo {
+                    deal: d,
+                    commission: d.commission,
+                    swap: d.swap,
+                    profit: d.profit,
+                });
+        } else {
+            has_closing.insert(d.position_id);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(deals.len());
+    for d in deals {
+        if d.entry == "IN" && d.position_id > 0 && has_closing.contains(&d.position_id) {
+            continue;
+        }
+        if d.entry != "IN" && d.position_id > 0 {
+            if let Some(in_info) = entry_by_pos.remove(&d.position_id) {
+                let in_d = in_info.deal;
+                rows.push(HistoryTradeRow {
+                    time: d.time,
+                    ticket: d.position_id,
+                    symbol: if d.symbol.is_empty() {
+                        in_d.symbol.clone()
+                    } else {
+                        d.symbol.clone()
+                    },
+                    deal_type: in_d.deal_type.clone(),
+                    entry: format!("{} -> {}", in_d.entry, d.entry),
+                    volume: d.volume,
+                    price_text: format!("{} -> {}", in_d.price, d.price),
+                    commission: d.commission + in_info.commission,
+                    swap: d.swap + in_info.swap,
+                    profit: d.profit + in_info.profit,
+                    comment: if d.comment.is_empty() {
+                        in_d.comment.clone()
+                    } else {
+                        d.comment.clone()
+                    },
+                });
+                continue;
+            }
+        }
+        rows.push(HistoryTradeRow {
+            time: d.time,
+            ticket: if d.position_id > 0 { d.position_id } else { d.ticket },
+            symbol: d.symbol.clone(),
+            deal_type: d.deal_type.clone(),
+            entry: d.entry.clone(),
+            volume: d.volume,
+            price_text: format!("{}", d.price),
+            commission: d.commission,
+            swap: d.swap,
+            profit: d.profit,
+            comment: d.comment.clone(),
+        });
+    }
+    rows
+}
+
 fn render_history(
     ui: &mut egui::Ui,
     state: &mut ToolboxUiState,
@@ -1109,12 +1209,13 @@ fn render_history(
 ) {
     let lang = data.lang;
     let t = &lang.strings().toolbox;
+    let trade_rows = build_history_trade_rows(data.history_deals);
     let (profit, comm, swap) = data.history_deals.iter().fold((0.0, 0.0, 0.0), |acc, d| {
         (acc.0 + d.profit, acc.1 + d.commission, acc.2 + d.swap)
     });
 
     ui.horizontal_wrapped(|ui| {
-        if ui.selectable_label(!state.history_show_orders, deals_tab_label(lang, data.history_deals.len())).clicked() {
+        if ui.selectable_label(!state.history_show_orders, deals_tab_label(lang, trade_rows.len())).clicked() {
             state.history_show_orders = false;
         }
         if ui.selectable_label(state.history_show_orders, orders_tab_label(lang, data.history_orders.len())).clicked() {
@@ -1147,9 +1248,9 @@ fn render_history(
             TableCol { title: t.col_ticket, default_w: 84.0, min_w: 48.0 },
             TableCol { title: t.col_symbol, default_w: 82.0, min_w: 48.0 },
             TableCol { title: t.col_type, default_w: 64.0, min_w: 42.0 },
-            TableCol { title: t.col_entry, default_w: 64.0, min_w: 42.0 },
+            TableCol { title: t.col_entry, default_w: 72.0, min_w: 42.0 },
             TableCol { title: t.col_lots, default_w: 58.0, min_w: 40.0 },
-            TableCol { title: t.col_price, default_w: 84.0, min_w: 52.0 },
+            TableCol { title: t.col_price, default_w: 132.0, min_w: 64.0 },
             TableCol { title: t.col_comm, default_w: 68.0, min_w: 44.0 },
             TableCol { title: t.col_swap, default_w: 64.0, min_w: 42.0 },
             TableCol { title: t.col_profit, default_w: 78.0, min_w: 48.0 },
@@ -1160,11 +1261,11 @@ fn render_history(
             &mut state.col_widths,
             "hist_deals",
             &deal_cols,
-            data.history_deals.len(),
+            trade_rows.len(),
             Some(t.deals_empty),
             0.0,
             |ui, row_i, col_i| {
-                let d = &data.history_deals[row_i];
+                let d = &trade_rows[row_i];
                 match col_i {
                     0 => {
                         ui.monospace(fmt_unix(d.time));
@@ -1193,7 +1294,7 @@ fn render_history(
                         });
                     }
                     6 => {
-                        ui.monospace(format!("{}", d.price));
+                        ui.monospace(&d.price_text);
                     }
                     7 => {
                         ui.monospace(if data.hide_sensitive_info {
@@ -1965,6 +2066,54 @@ mod tests {
         assert!(!hist_hidden.contains("150"));
         assert!(!hist_hidden.contains("12.5"));
         assert!(hist_hidden.contains("Net: ••••"));
+    }
+
+    #[test]
+    fn history_trade_rows_merge_in_and_out_into_one_line() {
+        let deals = vec![
+            HistoryDealItem {
+                ticket: 101,
+                order: 1001,
+                position_id: 500,
+                time: 1_700_000_000,
+                symbol: "EURUSD".into(),
+                deal_type: "BUY".into(),
+                entry: "IN".into(),
+                volume: 0.10,
+                price: 1.0850,
+                commission: -0.35,
+                swap: 0.0,
+                profit: 0.0,
+                fee: 0.0,
+                comment: "entry".into(),
+            },
+            HistoryDealItem {
+                ticket: 102,
+                order: 1002,
+                position_id: 500,
+                time: 1_700_003_600,
+                symbol: "EURUSD".into(),
+                deal_type: "SELL".into(),
+                entry: "OUT".into(),
+                volume: 0.10,
+                price: 1.0880,
+                commission: -0.35,
+                swap: -0.10,
+                profit: 30.0,
+                fee: 0.0,
+                comment: String::new(),
+            },
+        ];
+        let rows = build_history_trade_rows(&deals);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ticket, 500);
+        assert_eq!(rows[0].deal_type, "BUY");
+        assert_eq!(rows[0].entry, "IN -> OUT");
+        assert_eq!(rows[0].price_text, "1.085 -> 1.088");
+        assert!((rows[0].commission - -0.70).abs() < 1e-9);
+        assert!((rows[0].swap - -0.10).abs() < 1e-9);
+        assert!((rows[0].profit - 30.0).abs() < 1e-9);
+        assert_eq!(rows[0].comment, "entry");
     }
 }
 
