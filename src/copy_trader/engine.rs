@@ -241,6 +241,10 @@ impl<W: Mt5Worker> CopierEngine<W> {
     }
 
     fn passes_filters(&self, symbol: &str, magic: i64, comment: &str) -> bool {
+        // Multi-account BroadcastOrder (`AMUI:B<id>`) already executes on all enabled accounts directly.
+        if comment.starts_with("AMUI:B") {
+            return false;
+        }
         if let Some(mf) = self.cfg.magic_filter {
             if magic != mf {
                 return false;
@@ -1353,12 +1357,20 @@ impl<W: Mt5Worker> CopierEngine<W> {
         let m_positions: Vec<Position> = m_snap
             .positions
             .into_iter()
-            .filter(|p| self.passes_filters(&p.symbol, p.magic, &p.comment))
+            .filter(|p| {
+                self.passes_filters(&p.symbol, p.magic, &p.comment)
+                    && !(p.comment.starts_with("AMUI:")
+                        && c_snap.positions.iter().any(|cp| cp.comment == p.comment))
+            })
             .collect();
         let m_orders: Vec<Order> = m_snap
             .orders
             .into_iter()
-            .filter(|o| self.passes_filters(&o.symbol, o.magic, &o.comment))
+            .filter(|o| {
+                self.passes_filters(&o.symbol, o.magic, &o.comment)
+                    && !(o.comment.starts_with("AMUI:")
+                        && c_snap.orders.iter().any(|co| co.comment == o.comment))
+            })
             .collect();
 
         if self.master_login != self.copier_login {

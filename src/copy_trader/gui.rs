@@ -196,6 +196,8 @@ pub struct CopyTraderPanel {
     worker_thread: Option<JoinHandle<()>>,
     paused_new_entries: bool,
     save_banner: Option<String>,
+    /// Warning text set by the host app while Restricted Mode is on; blocks `start`.
+    pub restricted: Option<String>,
 }
 
 impl CopyTraderPanel {
@@ -220,6 +222,7 @@ impl CopyTraderPanel {
             worker_thread: None,
             paused_new_entries: false,
             save_banner: None,
+            restricted: None,
         }
     }
 
@@ -232,6 +235,194 @@ impl CopyTraderPanel {
             .lock()
             .map(|st| st.view.clone())
             .unwrap_or_default()
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.shared
+            .lock()
+            .ok()
+            .and_then(|st| st.last_error.clone())
+    }
+
+    /// Syncs discovered terminals and Master/Copier defaults from Multi Accounts so the user
+    /// never has to re-scan or re-add terminals separately for Copy Trader.
+    pub fn sync_terminals(
+        &mut self,
+        terminals: &[crate::worker::Mt5TerminalInfo],
+        primary_exe: &str,
+        multi_enabled: &HashMap<String, bool>,
+    ) {
+        self.discovered = terminals
+            .iter()
+            .map(|t| DiscoveredTerminal {
+                exe_path: t.exe_path.clone(),
+                folder: std::path::Path::new(&t.exe_path)
+                    .parent()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| t.label.clone()),
+            })
+            .collect();
+
+        let has_exe = |exe: &str| {
+            !exe.is_empty()
+                && terminals
+                    .iter()
+                    .any(|t| t.exe_path.eq_ignore_ascii_case(exe))
+        };
+
+        if has_exe(primary_exe) {
+            self.cfg.master_terminal_path = primary_exe.to_string();
+        } else if !has_exe(&self.cfg.master_terminal_path) {
+            if let Some(first) = terminals.first() {
+                self.cfg.master_terminal_path = first.exe_path.clone();
+            }
+        }
+
+        if !has_exe(&self.cfg.copier_terminal_path)
+            || self
+                .cfg
+                .copier_terminal_path
+                .eq_ignore_ascii_case(&self.cfg.master_terminal_path)
+            || !multi_enabled
+                .get(&self.cfg.copier_terminal_path)
+                .copied()
+                .unwrap_or(true)
+        {
+            if let Some(slave) = terminals.iter().find(|t| {
+                !t.exe_path.eq_ignore_ascii_case(&self.cfg.master_terminal_path)
+                    && multi_enabled.get(&t.exe_path).copied().unwrap_or(true)
+            }) {
+                self.cfg.copier_terminal_path = slave.exe_path.clone();
+            } else {
+                self.cfg.copier_terminal_path.clear();
+            }
+        }
+    }
+
+    pub fn has_valid_pair(&self) -> bool {
+        !self.cfg.master_terminal_path.is_empty()
+            && !self.cfg.copier_terminal_path.is_empty()
+            && !self
+                .cfg
+                .master_terminal_path
+                .eq_ignore_ascii_case(&self.cfg.copier_terminal_path)
+    }
+
+    /// Syncs an additional slave `CopyTraderPanel` with the primary template rules and master/slave paths.
+    pub fn sync_as_slave(&mut self, master_exe: &str, slave_exe: &str, template: &CopyTraderPanel) {
+        let rules_changed = self.cfg.lot_mode != template.cfg.lot_mode
+            || (self.cfg.risk_multiplier - template.cfg.risk_multiplier).abs() > 1e-9
+            || (self.cfg.fixed_lot - template.cfg.fixed_lot).abs() > 1e-9
+            || self.cfg.copy_sl_tp != template.cfg.copy_sl_tp
+            || self.cfg.copy_pending_orders != template.cfg.copy_pending_orders
+            || self.cfg.close_on_master_close != template.cfg.close_on_master_close
+            || self.cfg.copy_existing_on_start != template.cfg.copy_existing_on_start
+            || !self.cfg.master_terminal_path.eq_ignore_ascii_case(master_exe)
+            || !self.cfg.copier_terminal_path.eq_ignore_ascii_case(slave_exe);
+
+        self.discovered = template.discovered.clone();
+        self.restricted = template.restricted.clone();
+        self.cfg.master_terminal_path = master_exe.to_string();
+        self.cfg.copier_terminal_path = slave_exe.to_string();
+        self.cfg.lot_mode = template.cfg.lot_mode;
+        self.cfg.risk_multiplier = template.cfg.risk_multiplier;
+        self.cfg.fixed_lot = template.cfg.fixed_lot;
+        self.cfg.copy_sl_tp = template.cfg.copy_sl_tp;
+        self.cfg.copy_pending_orders = template.cfg.copy_pending_orders;
+        self.cfg.close_on_master_close = template.cfg.close_on_master_close;
+        self.cfg.copy_existing_on_start = template.cfg.copy_existing_on_start;
+        self.cfg.bridge_mode = template.cfg.bridge_mode;
+        self.cfg.language = template.cfg.language;
+        if rules_changed && self.is_running() {
+            self.stop();
+        }
+    }
+
+    /// Renders compact auto-copy rule settings inline inside Multi Accounts.
+    pub fn render_auto_copy_rules(
+        &mut self,
+        ui: &mut egui::Ui,
+        app_lang: crate::i18n::Language,
+    ) {
+        let lang = match app_lang {
+            crate::i18n::Language::English => Language::English,
+            crate::i18n::Language::Turkish => Language::Turkish,
+        };
+        if self.cfg.language != lang {
+            self.cfg.language = lang;
+            self.save_config();
+        }
+        let s = tr(lang);
+        let running = self.is_running();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.small(s.lot_sizing_mode);
+            egui::ComboBox::from_id_salt("ma_auto_copy_lot")
+                .selected_text(self.cfg.lot_mode.label_lang(lang))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        LotMode::ProportionalEquity,
+                        LotMode::ProportionalBalance,
+                        LotMode::Multiplier,
+                        LotMode::Fixed,
+                    ] {
+                        if ui
+                            .selectable_label(self.cfg.lot_mode == mode, mode.label_lang(lang))
+                            .clicked()
+                        {
+                            self.cfg.lot_mode = mode;
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        if self.cfg.lot_mode == LotMode::Multiplier {
+            ui.horizontal(|ui| {
+                ui.small(s.risk_mult);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.cfg.risk_multiplier)
+                            .speed(0.05)
+                            .range(0.01..=100.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        } else if self.cfg.lot_mode == LotMode::Fixed {
+            ui.horizontal(|ui| {
+                ui.small(s.fixed_lot);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut self.cfg.fixed_lot)
+                            .speed(0.01)
+                            .range(0.01..=100.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui.checkbox(&mut self.cfg.copy_sl_tp, s.copy_sltp).changed();
+            changed |= ui
+                .checkbox(&mut self.cfg.copy_pending_orders, s.copy_pending)
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.cfg.close_on_master_close, s.close_on_master)
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.cfg.copy_existing_on_start, s.copy_existing)
+                .changed();
+        });
+        if changed {
+            self.save_config();
+            if running {
+                self.stop();
+            }
+        }
     }
 
     pub fn poll_worker_finished(&mut self) {
@@ -282,10 +473,16 @@ impl CopyTraderPanel {
         if self.is_running() || !self.cfg.enabled {
             return;
         }
+        let s = tr(self.cfg.language);
+        if let Some(msg) = &self.restricted {
+            if let Ok(mut st) = self.shared.lock() {
+                st.last_error = Some(msg.clone());
+            }
+            return;
+        }
         self.apply_text_fields();
         self.save_config();
 
-        let s = tr(self.cfg.language);
         if self.cfg.master_terminal_path.trim().is_empty()
             || self.cfg.copier_terminal_path.trim().is_empty()
         {
@@ -732,7 +929,7 @@ impl CopyTraderPanel {
                                         .show_ui(ui, |ui| {
                                             for bm in [
                                                 BridgeMode::Auto,
-                                                BridgeMode::RustOnly,
+                                                BridgeMode::NativeBridge,
                                                 BridgeMode::PythonOnly,
                                             ] {
                                                 ui.selectable_value(
@@ -931,6 +1128,7 @@ mod tests {
             worker_thread: None,
             paused_new_entries: false,
             save_banner: None,
+            restricted: None,
         }
     }
 

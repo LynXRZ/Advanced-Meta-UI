@@ -110,6 +110,8 @@ impl AdvancedMetaApp {
                         pane.loading_history = false;
                         pane.pending_bars_req = None;
                         pane.bars_error = None;
+                        pane.empty_retry = None;
+                        pane.empty_retry_count = 0;
                     }
                     self.sync_subscriptions();
                     self.request_all_pane_bars();
@@ -202,6 +204,16 @@ impl AdvancedMetaApp {
                             }
                             pane.pending_bars_req = None;
                             pane.bars_error = None;
+                            if !pane.bars.is_empty() {
+                                pane.empty_retry = None;
+                                pane.empty_retry_count = 0;
+                            } else if start_pos == 0 {
+                                super::pane::schedule_empty_retry(
+                                    &mut pane.empty_retry,
+                                    &mut pane.empty_retry_count,
+                                    std::time::Instant::now(),
+                                );
+                            }
 
                             let suspicious = internal_gap || history_exhausted;
                             if suspicious {
@@ -327,6 +339,8 @@ impl AdvancedMetaApp {
                             request_id: req_id,
                             days: self.history_days,
                         });
+                    } else if is_algo_trading_disabled_msg(&comment) {
+                        self.show_algo_trading_warning = true;
                     }
                 }
                 DriverEvent::Error {
@@ -346,6 +360,13 @@ impl AdvancedMetaApp {
                         if matches_pane {
                             pane.bars_error = Some(message.clone());
                             pane.pending_bars_req = None;
+                            if pane.bars.is_empty() && self.mt5_connected {
+                                super::pane::schedule_empty_retry(
+                                    &mut pane.empty_retry,
+                                    &mut pane.empty_retry_count,
+                                    std::time::Instant::now(),
+                                );
+                            }
                         }
                     }
                     self.agenda.on_error(&request_id);
@@ -404,6 +425,9 @@ impl AdvancedMetaApp {
                 }
                 MultiEvent::BatchLog { title, results } => {
                     for (idx, r) in results.into_iter().enumerate() {
+                        if !r.ok && is_algo_trading_disabled_msg(&r.message) {
+                            self.show_algo_trading_warning = true;
+                        }
                         if self.hide_sensitive_info {
                             let label = format!("Terminal {}", idx + 1);
                             let status = if r.ok { "OK" } else { "Failed" };
@@ -423,7 +447,29 @@ impl AdvancedMetaApp {
                         }
                     }
                 }
+                MultiEvent::ConfirmedLinks(links) => {
+                    for mut link in links {
+                        link.ensure_hash();
+                        let dup = self.manual_ticket_links.iter().any(|l| {
+                            l.primary_exe.eq_ignore_ascii_case(&link.primary_exe)
+                                && l.primary_ticket == link.primary_ticket
+                                && l.target_exe.eq_ignore_ascii_case(&link.target_exe)
+                                && l.target_ticket == link.target_ticket
+                        });
+                        if !dup {
+                            self.manual_ticket_links.push(link);
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+fn is_algo_trading_disabled_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("auto-trading disabled")
+        || lower.contains("autotrading disabled")
+        || lower.contains("enable algo trading")
+        || lower.contains("10027")
 }

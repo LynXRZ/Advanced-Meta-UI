@@ -13,6 +13,16 @@ use super::AdvancedMetaApp;
 
 impl AdvancedMetaApp {
     pub(super) fn handle_toolbox_action(&mut self, action: ToolboxAction) {
+        if matches!(
+            action,
+            ToolboxAction::ClosePosition(_)
+                | ToolboxAction::ModifyPosition { .. }
+                | ToolboxAction::ModifyOrder { .. }
+                | ToolboxAction::CancelOrder(_)
+        ) && !self.require_unrestricted()
+        {
+            return;
+        }
         match action {
             ToolboxAction::SelectSymbol(sym) => {
                 self.add_watchlist_symbol(sym.clone());

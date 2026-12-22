@@ -1,5 +1,30 @@
 # Changelog
 
+## [v0.1.2.2-Alpha] - 2026-12-22
+
+### Added
+- **Restricted Mode & Disclaimers**: Added charting-only **Restricted Mode** (enabled by default) that blocks placing, modifying, or closing orders until disabled via Settings with an acceptance disclaimer (also added for Guardian).
+- **Trade Match System**: Added ticket-ID SHA-256 hashing and automatic order matching (market, limit, and stop) across Multi Accounts; SL/TP syncing only applies to matched trades.
+- **Multi-Account MT5 Copy Creator**: Added support for creating isolated MT5 terminal copies (`terminal64.exe`, `MetaEditor64.exe`, `metatester64.exe`) under `%APPDATA%\AdvancedMetaUI\Terminals`.
+- **Trade Setup Dollar Levels & Persistence**:
+  - `SL` and `TP` (`TP1..TPn`) badges on the chart now display computed dollar risk/reward (`-$...` / `+$...`), centered on the setup box with an equal `14.0` font size (respecting `Hide Sensitive Info`).
+  - Setup tool's left handle can now be dragged horizontally (`left`/`right`) as well as vertically.
+  - Setup popup Risk section now shows `%`, `$`, and `Lot` in 3 columns with editable inputs under each option, velocity-sensitive mouse-wheel stepping on `%` (`0.01%` slow / `0.10%` fast, 2 decimal places), and persistent Risk & Order Type (`Auto`/`Market`/`Limit`/`Stop`) defaults.
+- **Build Helper**: Added `build-release.bat` for one-click release builds.
+
+### Changed
+- **Unified Multi Accounts & Copy Trader**: Merged Copy Trader into **Multi Accounts** (`src/app/copy_trader.rs` removed), with draggable account cards (lock-order toggle, light-green active highlight) where the top account acts as Master.
+- **NativeBridge Default**: Renamed `RustOnly` bridge mode to `NativeBridge` and made it the default.
+- **Status-Tinted Right Rail**: Multi Accounts (green when active), Alarm (orange when active), Calendar (green/red for monthly profit/loss), and News (red on high-impact news days).
+- **Readability & Polish**: Increased small UI font sizes (`TextStyle::Small` and Agenda labels), improved Dark Mode selection contrast, and added a red hover box to modal `X` close buttons.
+
+### Fixed
+- **Startup MT5 Launch & Chart Auto-Load**: Fixed automatic MT5 launching for enabled Multi Account terminals and automatic chart data loading once terminals are ready.
+- **Copy Trading & Algo Trading**: Fixed duplicate order copying (`AMUI:B`), added an Algo Trading disabled warning popup/startup guard, and fixed Turkish/English localization in auto-trade submenus.
+- **Guardian Daily Floating Drawdown**: Fixed phantom positive floating drawdown calculation.
+- **Agenda Commissions**: Merged same-day entry (`IN`) commissions into closing trade rows in the day view.
+- **UI & Popups**: Fixed modal `X` close button click handling, vertical Favorites toolbar width expansion, and right-rail border/resize behavior.
+
 ## [v0.1.2.1-Alpha] - 2026-12-18
 
 ### Fixed

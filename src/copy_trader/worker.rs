@@ -499,6 +499,25 @@ pub fn discover_terminals() -> Vec<DiscoveredTerminal> {
         }
     }
 
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let custom_root = Path::new(&appdata).join("AdvancedMetaUI").join("Terminals");
+        if let Ok(entries) = std::fs::read_dir(custom_root) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if dir.is_dir() {
+                    let exe = dir.join("terminal64.exe");
+                    if exe.exists() {
+                        let exe_str = exe.to_string_lossy().to_string();
+                        found.entry(exe_str.to_lowercase()).or_insert(DiscoveredTerminal {
+                            exe_path: exe_str,
+                            folder: dir.to_string_lossy().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Ok(base) = std::env::var(env_var) {
             if let Ok(entries) = std::fs::read_dir(base) {

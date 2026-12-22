@@ -232,14 +232,6 @@ impl RiskMode {
         matches!(self, RiskMode::Percent(_))
     }
 
-    pub fn with_value(self, v: f64) -> Self {
-        match self {
-            RiskMode::Percent(_) => RiskMode::Percent(v),
-            RiskMode::Dollar(_) => RiskMode::Dollar(v),
-            RiskMode::Lots(_) => RiskMode::Lots(v),
-        }
-    }
-
     /// Resolves to a dollar risk amount given the account's equity; `None` for
     /// `Lots`, where the risk follows from the size instead.
     pub fn resolve_dollar(self, equity: f64) -> Option<f64> {
@@ -472,6 +464,10 @@ pub struct ToolDrawingDefaults {
     pub color: [u8; 4],
     pub style: DrawingStyle,
     pub visibility: TimeframeVisibility,
+    #[serde(default)]
+    pub setup_risk_mode: Option<RiskMode>,
+    #[serde(default)]
+    pub setup_order_type: Option<SetupOrderType>,
 }
 
 impl ToolDrawingDefaults {
@@ -480,6 +476,14 @@ impl ToolDrawingDefaults {
             color: d.color.to_array(),
             style: d.style,
             visibility: d.visibility,
+            setup_risk_mode: match &d.geometry {
+                DrawingGeometry::TradeSetup { risk_mode, .. } => Some(*risk_mode),
+                _ => None,
+            },
+            setup_order_type: match &d.geometry {
+                DrawingGeometry::TradeSetup { order_type, .. } => Some(*order_type),
+                _ => None,
+            },
         }
     }
 }
@@ -495,6 +499,7 @@ pub struct ChartDrawing {
 }
 
 impl ChartDrawing {
+    #[cfg(test)]
     pub fn new(id: u64, color: Color32, geometry: DrawingGeometry) -> Self {
         Self {
             id,
@@ -667,6 +672,66 @@ impl DrawingManager {
         }
     }
 
+    /// Returns the last saved `RiskMode` for `TradeSetup` drawings (defaulting to `1%`).
+    pub fn saved_setup_risk_mode(&self) -> RiskMode {
+        self.tool_defaults
+            .get(&DrawingTool::LongSetup)
+            .and_then(|d| d.setup_risk_mode)
+            .or_else(|| {
+                self.tool_defaults
+                    .get(&DrawingTool::ShortSetup)
+                    .and_then(|d| d.setup_risk_mode)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Saves `mode` as the default risk mode for future Long and Short `TradeSetup` drawings.
+    pub fn save_setup_risk_mode(&mut self, mode: RiskMode) {
+        for tool in [DrawingTool::LongSetup, DrawingTool::ShortSetup] {
+            let mut defaults = self.tool_defaults.get(&tool).copied().unwrap_or_else(|| {
+                ToolDrawingDefaults {
+                    color: tool.color().to_array(),
+                    style: DrawingStyle::default(),
+                    visibility: TimeframeVisibility::default(),
+                    setup_risk_mode: Some(mode),
+                    setup_order_type: None,
+                }
+            });
+            defaults.setup_risk_mode = Some(mode);
+            self.tool_defaults.insert(tool, defaults);
+        }
+    }
+
+    /// Returns the last saved `SetupOrderType` for `TradeSetup` drawings (defaulting to `Auto`).
+    pub fn saved_setup_order_type(&self) -> SetupOrderType {
+        self.tool_defaults
+            .get(&DrawingTool::LongSetup)
+            .and_then(|d| d.setup_order_type)
+            .or_else(|| {
+                self.tool_defaults
+                    .get(&DrawingTool::ShortSetup)
+                    .and_then(|d| d.setup_order_type)
+            })
+            .unwrap_or(SetupOrderType::Auto)
+    }
+
+    /// Saves `order_type` as the default order type for future Long and Short `TradeSetup` drawings.
+    pub fn save_setup_order_type(&mut self, order_type: SetupOrderType) {
+        for tool in [DrawingTool::LongSetup, DrawingTool::ShortSetup] {
+            let mut defaults = self.tool_defaults.get(&tool).copied().unwrap_or_else(|| {
+                ToolDrawingDefaults {
+                    color: tool.color().to_array(),
+                    style: DrawingStyle::default(),
+                    visibility: TimeframeVisibility::default(),
+                    setup_risk_mode: None,
+                    setup_order_type: Some(order_type),
+                }
+            });
+            defaults.setup_order_type = Some(order_type);
+            self.tool_defaults.insert(tool, defaults);
+        }
+    }
+
     /// A new drawing of `tool`, wearing whatever the user last set for that tool.
     pub fn new_drawing(&self, id: u64, tool: DrawingTool, geometry: DrawingGeometry) -> ChartDrawing {
         let mut d = ChartDrawing::with_tool_style(id, tool, geometry);
@@ -835,14 +900,6 @@ impl DrawingManager {
             Some(g) => !self.is_group_hidden(symbol, g),
             None => true,
         }
-    }
-
-    pub fn visible_drawings_for(&self, symbol: &str) -> Vec<ChartDrawing> {
-        self.drawings_for(symbol)
-            .iter()
-            .filter(|d| self.is_drawing_visible(symbol, d))
-            .cloned()
-            .collect()
     }
 
     pub fn visible_drawings_for_tf(&self, symbol: &str, tf: Timeframe) -> Vec<ChartDrawing> {
@@ -1400,7 +1457,7 @@ pub fn render_favorites_floating_bar(
         .inner_margin(egui::Margin::same(5));
 
     egui::Area::new(egui::Id::unique("favorites_floating_bar"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Middle)
         .default_pos(Pos2::new(64.0, 76.0))
         .movable(true)
         .show(ctx, |ui| {
@@ -1408,19 +1465,36 @@ pub fn render_favorites_floating_bar(
                 let is_vertical = *vertical;
                 let mut render_controls = |ui: &mut egui::Ui, picked: &mut Option<DrawingTool>| {
                     // Drag grip indicator
-                    let (grip_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(10.0, 26.0), Sense::hover());
-                    for row in [-5.0_f32, 0.0, 5.0] {
-                        ui.painter().circle_filled(
-                            grip_rect.center() + Vec2::new(-2.0, row),
-                            1.2,
-                            pal.muted_fg,
-                        );
-                        ui.painter().circle_filled(
-                            grip_rect.center() + Vec2::new(2.0, row),
-                            1.2,
-                            pal.muted_fg,
-                        );
+                    if is_vertical {
+                        let (grip_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(30.0, 10.0), Sense::hover());
+                        for col in [-5.0_f32, 0.0, 5.0] {
+                            ui.painter().circle_filled(
+                                grip_rect.center() + Vec2::new(col, -2.0),
+                                1.2,
+                                pal.muted_fg,
+                            );
+                            ui.painter().circle_filled(
+                                grip_rect.center() + Vec2::new(col, 2.0),
+                                1.2,
+                                pal.muted_fg,
+                            );
+                        }
+                    } else {
+                        let (grip_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(10.0, 26.0), Sense::hover());
+                        for row in [-5.0_f32, 0.0, 5.0] {
+                            ui.painter().circle_filled(
+                                grip_rect.center() + Vec2::new(-2.0, row),
+                                1.2,
+                                pal.muted_fg,
+                            );
+                            ui.painter().circle_filled(
+                                grip_rect.center() + Vec2::new(2.0, row),
+                                1.2,
+                                pal.muted_fg,
+                            );
+                        }
                     }
 
                     // Orientation toggle (Horizontal <-> Vertical)
@@ -1433,7 +1507,8 @@ pub fn render_favorites_floating_bar(
                         egui::RichText::new(orient_lbl).size(13.0).color(pal.muted_fg),
                     )
                     .frame(false);
-                    if ui.add_sized([22.0, 26.0], orient_btn).on_hover_text(orient_tip).clicked() {
+                    let orient_size = if is_vertical { [30.0, 20.0] } else { [22.0, 26.0] };
+                    if ui.add_sized(orient_size, orient_btn).on_hover_text(orient_tip).clicked() {
                         *vertical = !*vertical;
                     }
 
@@ -1485,8 +1560,11 @@ pub fn render_favorites_floating_bar(
                 };
 
                 if is_vertical {
-                    ui.vertical_centered(|ui| {
+                    ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::splat(3.0);
+                        if !favorite_tools.is_empty() {
+                            ui.set_max_width(30.0);
+                        }
                         render_controls(ui, &mut picked);
                     });
                 } else {
@@ -2306,6 +2384,11 @@ pub fn apply_drawing_drag(
                 }
             }
             DrawingHandle::Point1 => {
+                *entry_time = if *oend > *ot {
+                    (*ot + dt).min(*oend - 60)
+                } else {
+                    *ot + dt
+                };
                 if *order_type != SetupOrderType::Market {
                     *entry_price = current.price.max(1e-8);
                 }
@@ -2606,6 +2689,19 @@ impl<'a> CirclePainter<'a> {
     }
 }
 
+/// Optional account/symbol context used to render dollar risk/reward on `TradeSetup` drawings.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TradeSetupDisplaySpec {
+    pub account_equity: f64,
+    pub tick_value: f64,
+    pub tick_size: f64,
+    pub volume_min: f64,
+    pub volume_max: f64,
+    pub volume_step: f64,
+    pub hide_sensitive: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_all_drawings(
     plot_painter: &egui::Painter,
     full_painter: &egui::Painter,
@@ -2615,12 +2711,24 @@ pub fn render_all_drawings(
     digits: usize,
     xf: &ChartTransform<'_>,
     theme: AppTheme,
+    setup_spec: Option<TradeSetupDisplaySpec>,
 ) {
     let cp = CirclePainter {
         painter: plot_painter,
         clip: None,
     };
-    render_all_drawings_impl(&cp, full_painter, full_rect, mgr, symbol, digits, xf, theme, true);
+    render_all_drawings_impl(
+        &cp,
+        full_painter,
+        full_rect,
+        mgr,
+        symbol,
+        digits,
+        xf,
+        theme,
+        true,
+        setup_spec,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2639,7 +2747,18 @@ pub(crate) fn render_all_drawings_in_circle(
         painter,
         clip: Some((circle_center, circle_radius)),
     };
-    render_all_drawings_impl(&cp, painter, lens_rect, mgr, symbol, digits, xf, theme, false);
+    render_all_drawings_impl(
+        &cp,
+        painter,
+        lens_rect,
+        mgr,
+        symbol,
+        digits,
+        xf,
+        theme,
+        false,
+        None,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2653,6 +2772,7 @@ fn render_all_drawings_impl(
     xf: &ChartTransform<'_>,
     theme: AppTheme,
     show_axis_badges: bool,
+    setup_spec: Option<TradeSetupDisplaySpec>,
 ) {
     let pal = ThemePalette::for_theme(theme);
     let adapt_color = |c: Color32| -> Color32 {
@@ -2682,6 +2802,7 @@ fn render_all_drawings_impl(
                 xf,
                 &pal,
                 show_axis_badges,
+                setup_spec,
             );
         }
     }
@@ -2712,6 +2833,7 @@ fn render_all_drawings_impl(
                 xf,
                 &pal,
                 show_axis_badges,
+                setup_spec,
             );
         }
     }
@@ -2771,6 +2893,7 @@ fn render_geometry(
     xf: &ChartTransform<'_>,
     pal: &ThemePalette,
     show_axis_badges: bool,
+    setup_spec: Option<TradeSetupDisplaySpec>,
 ) {
     // Selection is shown by the handle dots only, never by a thicker line.
     let width = style.line_width.clamp(0.5, 24.0);
@@ -2833,6 +2956,7 @@ fn render_geometry(
                     xf,
                     pal,
                     show_axis_badges,
+                    setup_spec,
                 );
             }
         }
@@ -3096,6 +3220,7 @@ fn render_geometry(
             sl_price,
             tp_price,
             extra_tps,
+            risk_mode,
             ..
         } => {
             let x0 = xf.time_to_x(*entry_time);
@@ -3121,45 +3246,106 @@ fn render_geometry(
                 zone(y_entry, xf.price_to_y(*px), tp_color);
             }
 
-            let line_at = |y: f32, c: Color32, lbl: String| {
+            let summary = match setup_spec {
+                Some(spec) if !spec.hide_sensitive => trade_setup_summary(
+                    geom,
+                    spec.account_equity,
+                    spec.tick_value,
+                    spec.tick_size,
+                    spec.volume_min,
+                    spec.volume_max,
+                    spec.volume_step,
+                ),
+                _ => None,
+            };
+            let masked = matches!(setup_spec, Some(spec) if spec.hide_sensitive);
+            let sl_suffix = if masked {
+                " (•••)".to_string()
+            } else if let Some(ref s) = summary {
+                format!(" (-${:.2})", s.risk_amount)
+            } else if let Some(spec) = setup_spec {
+                if let Some(risk) = risk_mode.resolve_dollar(spec.account_equity) {
+                    format!(" (-${risk:.2})")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let tp_dollar_for = |target_tp: f64| -> Option<f64> {
+                let spec = setup_spec?;
+                let s = summary.as_ref()?;
+                if spec.tick_size <= 0.0 {
+                    return None;
+                }
+                let amt: f64 = s
+                    .legs
+                    .iter()
+                    .filter(|&&(_, tp, _)| (tp - target_tp).abs() <= 1e-12)
+                    .map(|&(e, tp, lots)| ((tp - e).abs() / spec.tick_size) * spec.tick_value * lots)
+                    .sum();
+                Some(amt)
+            };
+
+            let line_at = |y: f32, c: Color32, lbl: String, font_size: f32, center_if_fits: bool| {
                 plot_painter.line_segment(
                     [Pos2::new(x0, y), Pos2::new(x1, y)],
                     Stroke::new(width, c),
                 );
-                let badge = if x1 - x0 >= 100.0 {
-                    Rect::from_min_max(
-                        Pos2::new(x1 - 92.0, y - 8.0),
-                        Pos2::new(x1 - 2.0, y + 8.0),
-                    )
+                let font = FontId::monospace(font_size);
+                let fg = contrast_text(c);
+                let galley = plot_painter.painter.layout_no_wrap(lbl.clone(), font.clone(), fg);
+                let badge_w = (galley.size().x + 14.0).max(90.0);
+                let badge_h = (galley.size().y + 6.0).max(16.0);
+                let badge = if x1 - x0 >= badge_w + 10.0 {
+                    if center_if_fits {
+                        Rect::from_center_size(
+                            Pos2::new((x0 + x1) * 0.5, y),
+                            egui::vec2(badge_w, badge_h),
+                        )
+                    } else {
+                        Rect::from_min_max(
+                            Pos2::new(x1 - badge_w - 2.0, y - badge_h * 0.5),
+                            Pos2::new(x1 - 2.0, y + badge_h * 0.5),
+                        )
+                    }
                 } else {
                     Rect::from_min_max(
-                        Pos2::new(x1 + 4.0, y - 8.0),
-                        Pos2::new(x1 + 94.0, y + 8.0),
+                        Pos2::new(x1 + 4.0, y - badge_h * 0.5),
+                        Pos2::new(x1 + 4.0 + badge_w, y + badge_h * 0.5),
                     )
                 };
                 plot_painter.rect_filled(badge, CornerRadius::same(3), c);
-                plot_painter.text(
-                    badge.center(),
-                    Align2::CENTER_CENTER,
-                    lbl,
-                    FontId::monospace(9.5),
-                    contrast_text(c),
-                );
+                plot_painter.text(badge.center(), Align2::CENTER_CENTER, lbl, font, fg);
             };
             let tp1_lbl = if extra_tps.is_empty() {
-                format!("TP {tp_price:.digits$}")
+                if masked {
+                    format!("TP {tp_price:.digits$} (•••)")
+                } else if let Some(ref s) = summary {
+                    format!("TP {tp_price:.digits$} (+${:.2})", s.reward_amount)
+                } else {
+                    format!("TP {tp_price:.digits$}")
+                }
+            } else if masked {
+                format!("TP1 {tp_price:.digits$} (•••)")
+            } else if let Some(amt) = tp_dollar_for(*tp_price) {
+                format!("TP1 {tp_price:.digits$} (+${amt:.2})")
             } else {
                 format!("TP1 {tp_price:.digits$}")
             };
-            line_at(y_entry, color, format!("Entry {entry_price:.digits$}"));
-            line_at(y_sl, sl_color, format!("SL {sl_price:.digits$}"));
-            line_at(y_tp, tp_color, tp1_lbl);
+            const SETUP_BADGE_FONT_SIZE: f32 = 14.0;
+            line_at(y_entry, color, format!("Entry {entry_price:.digits$}"), SETUP_BADGE_FONT_SIZE, true);
+            line_at(y_sl, sl_color, format!("SL {sl_price:.digits$}{sl_suffix}"), SETUP_BADGE_FONT_SIZE, true);
+            line_at(y_tp, tp_color, tp1_lbl, SETUP_BADGE_FONT_SIZE, true);
             for (idx, (px, pct)) in extra_tps.iter().enumerate() {
-                line_at(
-                    xf.price_to_y(*px),
-                    tp_color,
-                    format!("TP{} {px:.digits$} ({pct:.0}%)", idx + 2),
-                );
+                let extra_lbl = if masked {
+                    format!("TP{} {px:.digits$} ({pct:.0}% •••)", idx + 2)
+                } else if let Some(amt) = tp_dollar_for(*px) {
+                    format!("TP{} {px:.digits$} ({pct:.0}% +${amt:.2})", idx + 2)
+                } else {
+                    format!("TP{} {px:.digits$} ({pct:.0}%)", idx + 2)
+                };
+                line_at(xf.price_to_y(*px), tp_color, extra_lbl, SETUP_BADGE_FONT_SIZE, true);
             }
 
             let dir_lbl = if *is_long { "LONG" } else { "SHORT" };

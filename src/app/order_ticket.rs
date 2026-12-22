@@ -32,7 +32,132 @@ fn parse_strict_optional_non_negative(raw: &str) -> Option<f64> {
     }
 }
 
+/// Warning text when Restricted Mode blocks a trade action; `None` when allowed.
+fn restricted_block(restricted: bool, lang: crate::i18n::Language) -> Option<&'static str> {
+    restricted.then(|| lang.strings().settings.restricted_warning)
+}
+
 impl AdvancedMetaApp {
+    /// Gate for every user-initiated open/place/modify/close. Returns `true` when allowed;
+    /// otherwise logs the warning, opens the warning popup and returns `false`.
+    pub(super) fn require_unrestricted(&mut self) -> bool {
+        let Some(msg) = restricted_block(self.restricted_mode, self.language) else {
+            return true;
+        };
+        let tag = self.s().tags.trade;
+        self.push_log(tag, msg, false, true);
+        self.show_restricted_warning = true;
+        false
+    }
+
+    pub(super) fn render_restricted_warning(&mut self, ctx: &egui::Context) {
+        if !self.show_restricted_warning {
+            return;
+        }
+        let st = &self.s().settings;
+        let (msg, btn) = (st.restricted_warning, st.restricted_open_settings);
+        let mut open = true;
+        let mut open_settings = false;
+        egui::Window::new("Restricted Mode")
+            .id(egui::Id::NULL.with("restricted_warning"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(340.0);
+                super::modal_title_bar(ui, "Restricted Mode", &mut open);
+                ui.label(RichText::new(msg).color(Color32::from_rgb(240, 180, 60)));
+                ui.add_space(6.0);
+                open_settings = ui.button(btn).clicked();
+            });
+        if open_settings {
+            self.show_settings_modal = true;
+        }
+        self.show_restricted_warning = open && !open_settings;
+    }
+
+    pub(super) fn render_restricted_disclaimer(&mut self, ctx: &egui::Context) {
+        if !self.show_restricted_disclaimer {
+            return;
+        }
+        let st = &self.s().settings;
+        let (title, body, accept_lbl, decline_lbl) = (
+            st.restricted_disclaimer_title,
+            st.restricted_disclaimer_body,
+            st.restricted_disclaimer_accept,
+            st.restricted_disclaimer_decline,
+        );
+        let mut open = true;
+        let mut accepted = false;
+        let mut declined = false;
+        egui::Window::new(title)
+            .id(egui::Id::NULL.with("restricted_disclaimer"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                super::modal_title_bar(ui, title, &mut open);
+                ui.label(RichText::new(body).color(Color32::BLACK));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(accept_lbl).clicked() {
+                        accepted = true;
+                    }
+                    if ui.button(decline_lbl).clicked() {
+                        declined = true;
+                    }
+                });
+            });
+        if accepted {
+            self.restricted_mode = false;
+            self.show_restricted_disclaimer = false;
+        } else if declined || !open {
+            self.restricted_mode = true;
+            self.show_restricted_disclaimer = false;
+        }
+    }
+
+    pub(super) fn render_algo_trading_warning(&mut self, ctx: &egui::Context) {
+        if !self.show_algo_trading_warning {
+            return;
+        }
+        let st = &self.s().settings;
+        let (title, msg, ok_lbl) = (st.algo_trading_title, st.algo_trading_warning, st.algo_trading_ok);
+        let disabled_list = self.accounts_with_algo_trading_disabled();
+        let mut open = true;
+        let mut ack = false;
+        egui::Window::new(title)
+            .id(egui::Id::NULL.with("algo_trading_warning"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                super::modal_title_bar(ui, title, &mut open);
+                ui.label(RichText::new(msg).color(Color32::from_rgb(240, 180, 60)));
+                if !disabled_list.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("Disabled on: {}", disabled_list.join(", ")))
+                            .color(Color32::from_rgb(239, 68, 68))
+                            .strong(),
+                    );
+                }
+                ui.add_space(8.0);
+                if ui.button(ok_lbl).clicked() {
+                    ack = true;
+                }
+            });
+        self.show_algo_trading_warning = open && !ack;
+    }
+
     pub(super) fn submit_order(&mut self, side: &str) {
         let Some(vol) = parse_strict_positive(&self.order_volume) else {
             let tag = self.s().tags.trade;
@@ -92,6 +217,24 @@ impl AdvancedMetaApp {
         sl: f64,
         tp: f64,
     ) {
+        if !self.require_unrestricted() {
+            return;
+        }
+        let algo_disabled = self.accounts_with_algo_trading_disabled();
+        if !algo_disabled.is_empty() {
+            let tag = self.s().tags.trade;
+            self.push_log(
+                tag,
+                format!(
+                    "Order blocked — Algo Trading is disabled on: {}. Enable Algo Trading (Ctrl+E) in MT5.",
+                    algo_disabled.join(", ")
+                ),
+                false,
+                true,
+            );
+            self.show_algo_trading_warning = true;
+            return;
+        }
         let primary_exe = self.active_terminal_exe();
         let target_exes: Vec<String> = if self.multi_copy_enabled && self.broadcast_all_accounts {
             self.multi_slots
@@ -167,13 +310,14 @@ impl AdvancedMetaApp {
         let lang = self.language;
         let s = self.s();
         let title = order_title(lang, self.active_symbol());
-        egui::Window::new(title)
+        egui::Window::new(&title)
             .id(egui::Id::NULL.with("order_ticket_modal"))
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .default_width(305.0)
             .show(ctx, |ui| {
+                super::modal_title_bar(ui, &title, &mut open);
                 ui.horizontal(|ui| {
                     for kind in [OrderKind::Market, OrderKind::Limit, OrderKind::Stop] {
                         if ui
@@ -367,5 +511,21 @@ impl AdvancedMetaApp {
         if !open {
             self.show_order_window = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::restricted_block;
+    use crate::i18n::Language;
+
+    #[test]
+    fn restricted_mode_blocks_with_warning_and_unrestricted_allows() {
+        for lang in [Language::English, Language::Turkish] {
+            let msg = restricted_block(true, lang).expect("blocked when restricted");
+            assert_eq!(msg, lang.strings().settings.restricted_warning);
+            assert!(restricted_block(false, lang).is_none());
+        }
+        assert!(restricted_block(true, Language::English).unwrap().contains("Restricted Mode"));
     }
 }

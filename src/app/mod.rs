@@ -1,7 +1,6 @@
 mod accounts;
 mod agenda;
 mod chart_grid;
-mod copy_trader;
 mod events;
 mod guardian;
 mod menu_commands;
@@ -18,6 +17,7 @@ mod symbol_search;
 mod timeframe_bar;
 mod timeframe_search;
 mod toolbox_panel;
+mod trade_match;
 mod tray;
 
 use std::collections::{BTreeSet, HashMap};
@@ -30,8 +30,7 @@ use eframe::egui;
 
 use crate::chart::{ChartLayout, ChartStyle, SharedCrosshair};
 use crate::config::{
-    ChartHoverStyle, ChartTabConfig, GuardianConfig, OrderKind, PaneConfig, RightDrawerTab,
-    WorkspaceConfig,
+    ChartHoverStyle, GuardianConfig, OrderKind, PaneConfig, RightDrawerTab, WorkspaceConfig,
 };
 use crate::multi_account::{AccountSlotState, BroadcastLotMode, MultiAccountBridge};
 use crate::protocol::{
@@ -89,7 +88,7 @@ pub(super) struct ChartTabState {
     pub(super) chart_layout: ChartLayout,
     pub(super) chart_row_weights: Vec<f32>,
     pub(super) chart_col_weights: Vec<Vec<f32>>,
-    pub(super) panes: Vec<ChartPane>,
+    pub(in crate::app) panes: Vec<ChartPane>,
     pub(super) active_pane: usize,
     pub(super) layout_pane_cache: Vec<(ChartLayout, Vec<PaneConfig>)>,
 }
@@ -106,6 +105,11 @@ pub struct AdvancedMetaApp {
     multi_copy_enabled: bool,
     broadcast_all_accounts: bool,
     sync_linked_sltp_close: bool,
+    manual_ticket_links: Vec<crate::multi_account::ManualTicketLink>,
+    last_sent_manual_links: Vec<crate::multi_account::ManualTicketLink>,
+    /// Trade Match System picker state: (primary ticket, (target exe, target ticket, target symbol)).
+    tm_primary_pick: Option<i64>,
+    tm_target_pick: Option<(String, i64, String)>,
     broadcast_lot_mode: BroadcastLotMode,
 
     mt5_connected: bool,
@@ -184,6 +188,11 @@ pub struct AdvancedMetaApp {
     chart_hover_style: ChartHoverStyle,
     chart_hover_deadzone_px: f32,
     hide_sensitive_info: bool,
+    restricted_mode: bool,
+    show_restricted_warning: bool,
+    show_restricted_disclaimer: bool,
+    show_algo_trading_warning: bool,
+    algo_warning_shown_for_run: bool,
     show_toolbar: bool,
     show_drawing_toolbar: bool,
     show_status_bar: bool,
@@ -257,16 +266,16 @@ pub struct AdvancedMetaApp {
     was_window_minimized: bool,
     last_candle_verify_at: Instant,
 
-    copy_trader_activated: bool,
-    copy_trader_status: Option<copy_trader::CopyTraderStatusView>,
-    last_copy_trader_poll_at: Instant,
+    auto_copy_enabled: bool,
+    multi_account_order: Vec<String>,
+    lock_account_order: bool,
     copy_trader_panel: crate::copy_trader::gui::CopyTraderPanel,
-    show_copy_trader_window: bool,
-    pending_copy_trader_start: bool,
+    extra_copiers: HashMap<String, crate::copy_trader::gui::CopyTraderPanel>,
 
     guardian_config: GuardianConfig,
     guardian_accounts: HashMap<String, bool>,
     guardian_state: GuardianRuntimeState,
+    new_account_name: String,
     agenda: agenda::AgendaState,
     news_state: news::NewsState,
 
@@ -391,7 +400,7 @@ impl AdvancedMetaApp {
         // Built before `cfg`'s fields are moved into the app.
         let news = news::NewsState::new(&cfg);
 
-        let mut app = Self {
+        let app = Self {
             worker,
             multi_bridge,
             terminals,
@@ -403,6 +412,10 @@ impl AdvancedMetaApp {
             multi_copy_enabled: cfg.multi_copy_enabled,
             broadcast_all_accounts: cfg.broadcast_all_accounts,
             sync_linked_sltp_close: cfg.sync_linked_sltp_close,
+            manual_ticket_links: cfg.manual_ticket_links.clone(),
+            last_sent_manual_links: Vec::new(),
+            tm_primary_pick: None,
+            tm_target_pick: None,
             broadcast_lot_mode: cfg.broadcast_lot_mode,
             mt5_connected: false,
             terminal_switching: false,
@@ -465,6 +478,11 @@ impl AdvancedMetaApp {
             chart_hover_style: cfg.chart_hover_style,
             chart_hover_deadzone_px: cfg.chart_hover_deadzone_px,
             hide_sensitive_info: cfg.hide_sensitive_info,
+            restricted_mode: cfg.restricted_mode,
+            show_restricted_warning: false,
+            show_restricted_disclaimer: false,
+            show_algo_trading_warning: false,
+            algo_warning_shown_for_run: false,
             // Always on: it holds the chart tabs and nothing can re-show it.
             show_toolbar: true,
             show_drawing_toolbar: cfg.show_drawing_toolbar,
@@ -531,15 +549,15 @@ impl AdvancedMetaApp {
             server_clock_ref: None,
             was_window_minimized: false,
             last_candle_verify_at: Instant::now() - Duration::from_secs(5),
-            copy_trader_activated: cfg.copy_trader_activated,
-            copy_trader_status: None,
-            last_copy_trader_poll_at: Instant::now() - Duration::from_secs(5),
+            auto_copy_enabled: cfg.auto_copy_enabled,
+            multi_account_order: cfg.multi_account_order,
+            lock_account_order: cfg.lock_account_order,
             copy_trader_panel: crate::copy_trader::gui::CopyTraderPanel::new(false),
-            show_copy_trader_window: false,
-            pending_copy_trader_start: cfg.copy_trader_activated,
+            extra_copiers: HashMap::new(),
             guardian_config: cfg.guardian_config,
             guardian_accounts: cfg.guardian_accounts,
             guardian_state: GuardianRuntimeState::default(),
+            new_account_name: String::new(),
             agenda: Default::default(),
             news_state: news,
             titlebar_icon: None,
@@ -673,7 +691,7 @@ impl eframe::App for AdvancedMetaApp {
         self.verify_pane_candles(&ctx);
         self.drain_multi_events();
         self.sync_multi_config_if_changed();
-        self.poll_copy_trader_status();
+        self.sync_auto_copier(&ctx);
         self.poll_guardian();
         self.poll_news(&ctx);
         self.handle_shortcuts(&ctx);
@@ -731,9 +749,11 @@ impl eframe::App for AdvancedMetaApp {
             });
 
         self.render_order_modal(&ctx);
+        self.render_restricted_warning(&ctx);
+        self.render_algo_trading_warning(&ctx);
         self.render_about_modal(&ctx);
         self.render_settings_window(&ctx);
-        self.render_copy_trader_window(&ctx);
+        self.render_restricted_disclaimer(&ctx);
         self.render_symbol_search(&ctx, &all_symbols, &pal);
         self.render_timeframe_search(&ctx, &pal);
 
@@ -751,4 +771,95 @@ impl eframe::App for AdvancedMetaApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.maybe_save_workspace_config(true);
     }
+}
+
+/// Draws a custom title bar for modal `egui::Window`s with `.title_bar(false)`.
+/// Paints a rounded red box around the `X` close button when hovered.
+pub(super) fn modal_title_bar(ui: &mut egui::Ui, title: &str, open: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let size = egui::vec2(20.0, 20.0);
+            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+            let hovered = resp.hovered();
+            if hovered {
+                let bg = if resp.is_pointer_button_down_on() {
+                    egui::Color32::from_rgb(185, 35, 45)
+                } else {
+                    egui::Color32::from_rgb(220, 50, 60)
+                };
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(4), bg);
+            }
+            let x_col = if hovered {
+                egui::Color32::WHITE
+            } else {
+                ui.visuals().text_color()
+            };
+            let r = rect.shrink(5.5);
+            let stroke = egui::Stroke::new(1.5, x_col);
+            ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
+            ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
+            if resp.clicked() {
+                *open = false;
+            }
+        });
+    });
+    ui.separator();
+}
+
+/// Renders a header row with the title on the left and a visual pill toggle switch on the right.
+pub(super) fn main_toggle_switch(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    label: &str,
+    status_text: Option<(&str, egui::Color32)>,
+    pal: &crate::theme::ThemePalette,
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).strong());
+        if let Some((txt, col)) = status_text {
+            ui.colored_label(col, egui::RichText::new(txt).strong());
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let desired_size = egui::vec2(38.0, 20.0);
+            let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+            if resp.clicked() {
+                *on = !*on;
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let anim = ui.ctx().animate_bool_responsive(resp.id, *on);
+            let radius = rect.height() * 0.5;
+            let track_bg = if *on {
+                pal.ok_fg
+            } else if resp.hovered() {
+                pal.widget_hovered_bg
+            } else {
+                pal.widget_inactive_bg
+            };
+            let border_col = if *on {
+                pal.ok_fg
+            } else if resp.hovered() {
+                pal.accent
+            } else {
+                pal.muted_fg
+            };
+            ui.painter().rect(
+                rect,
+                egui::CornerRadius::same(radius.round() as u8),
+                track_bg,
+                egui::Stroke::new(1.2, border_col),
+                egui::StrokeKind::Inside,
+            );
+            let pad = 3.0;
+            let knob_r = radius - pad;
+            let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), anim);
+            ui.painter().circle_filled(
+                egui::pos2(knob_x, rect.center().y),
+                knob_r,
+                egui::Color32::WHITE,
+            );
+        });
+    });
 }

@@ -15,6 +15,7 @@ pub enum AppTheme {
 }
 
 impl AppTheme {
+    #[cfg(test)]
     pub fn toggle(self) -> Self {
         match self {
             Self::Dark => Self::Light,
@@ -146,7 +147,6 @@ pub struct ThemePalette {
     pub selection_stroke: Color32,
 
     pub accent: Color32,
-    pub brand_title: Color32,
 
     pub chart_bg: Color32,
     pub chart_border: Color32,
@@ -276,11 +276,10 @@ impl ThemePalette {
             widget_inactive_bg: Color32::from_rgb(23, 29, 44),
             widget_hovered_bg: Color32::from_rgb(30, 38, 56),
             widget_active_bg: Color32::from_rgb(38, 49, 72),
-            selection_bg: Color32::from_rgb(56, 189, 248),
-            selection_stroke: Color32::from_rgb(6, 19, 31),
+            selection_bg: Color32::from_rgb(28, 72, 112),
+            selection_stroke: Color32::from_rgb(236, 246, 255),
 
-            accent: Color32::from_rgb(56, 189, 248),
-            brand_title: Color32::from_rgb(56, 189, 248),
+            accent: Color32::from_rgb(96, 205, 255),
 
             chart_bg: Color32::from_rgb(11, 14, 20),
             chart_border: Color32::from_rgba_unmultiplied(148, 163, 184, 36),
@@ -365,7 +364,6 @@ impl ThemePalette {
             selection_stroke: Color32::from_rgb(12, 74, 110),
 
             accent: Color32::from_rgb(2, 132, 199),
-            brand_title: Color32::from_rgb(3, 105, 161),
 
             chart_bg: Color32::from_rgb(255, 255, 255),
             chart_border: Color32::from_rgba_unmultiplied(100, 116, 139, 64),
@@ -496,6 +494,11 @@ pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset, font_size: f32) {
     for data in fonts.font_data.values_mut() {
         Arc::make_mut(data).tweak.scale *= font_size / 13.0;
     }
+    ctx.all_styles_mut(|style| {
+        if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+            small.size = 12.0;
+        }
+    });
     ctx.set_fonts(fonts);
 }
 
@@ -643,6 +646,8 @@ mod tests {
         assert!(!light.is_dark);
         assert_ne!(dark.chart_bg, light.chart_bg);
         assert_ne!(dark.panel_fill, light.panel_fill);
+        assert_ne!(dark.selection_bg, dark.accent);
+        assert_ne!(dark.selection_bg, dark.selection_stroke);
 
         let ctx = egui::Context::default();
         apply_theme(&ctx, AppTheme::Dark);

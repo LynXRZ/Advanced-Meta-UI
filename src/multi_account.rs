@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mt5_pipe::{
     connect_slot_with_fallback, normalize_lot, pipe_exists_in_namespace,
-    resolve_symbol_for_account, round_to_digits, strip_common_suffix, AnyMt5Client,
+    resolve_symbol_for_account, round_to_digits, sha256, AnyMt5Client,
     DirectMt5Client, PipeAccountInfo, PipeOrder, PipePosition, PipeTradeResult, PythonPipeClient,
     MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT, ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT,
     ORDER_TYPE_SELL_STOP, POS_TYPE_BUY, POS_TYPE_SELL,
@@ -33,6 +33,7 @@ impl BroadcastLotMode {
 
 #[derive(Debug, Clone)]
 pub struct AccountSlotState {
+    #[allow(dead_code)]
     pub terminal_id: String,
     pub exe_path: String,
     pub label: String,
@@ -40,6 +41,7 @@ pub struct AccountSlotState {
     pub active_bridge: ActiveBridge,
     pub status: String,
     pub account: Option<PipeAccountInfo>,
+    pub terminal_trade_allowed: bool,
     pub symbols: Vec<String>,
     pub positions: Vec<PipePosition>,
     pub orders: Vec<PipeOrder>,
@@ -49,6 +51,7 @@ pub struct AccountSlotState {
 pub enum MultiCommand {
     RefreshNow,
     SetBridgeMode(BridgeMode),
+    SetManualLinks(Vec<ManualTicketLink>),
     SetSyncConfig {
         primary_exe: String,
         enabled_exes: Vec<String>,
@@ -120,6 +123,8 @@ pub enum MultiEvent {
         title: String,
         results: Vec<AccountExecLog>,
     },
+    /// Automatically confirmed & hashed ticket pairs (Market, Limit, Stop, or AMUI-tagged).
+    ConfirmedLinks(Vec<ManualTicketLink>),
 }
 
 struct ManagedPipe {
@@ -137,6 +142,157 @@ struct LinkedEntry {
     exe_path: String,
     ticket: i64,
     symbol: String,
+}
+
+/// Manual Trade Match link: a primary ticket explicitly matched to a ticket on another account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualTicketLink {
+    pub primary_exe: String,
+    pub primary_ticket: i64,
+    pub target_exe: String,
+    pub target_ticket: i64,
+    pub target_symbol: String,
+    #[serde(default)]
+    pub match_hash: String,
+}
+
+/// Deterministic 12-hex-char SHA-256 hash of a matched `(primary_exe, primary_ticket, target_exe, target_ticket)` pair.
+pub fn ticket_match_hash(
+    primary_exe: &str,
+    primary_ticket: i64,
+    target_exe: &str,
+    target_ticket: i64,
+) -> String {
+    let mut data = Vec::with_capacity(primary_exe.len() + target_exe.len() + 20);
+    data.extend_from_slice(primary_exe.to_ascii_lowercase().as_bytes());
+    data.push(b':');
+    data.extend_from_slice(&primary_ticket.to_le_bytes());
+    data.extend_from_slice(b"->");
+    data.extend_from_slice(target_exe.to_ascii_lowercase().as_bytes());
+    data.push(b':');
+    data.extend_from_slice(&target_ticket.to_le_bytes());
+    let digest = sha256(&data);
+    let mut hex = String::with_capacity(12);
+    for b in &digest[..6] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+impl ManualTicketLink {
+    pub fn new(
+        primary_exe: String,
+        primary_ticket: i64,
+        target_exe: String,
+        target_ticket: i64,
+        target_symbol: String,
+    ) -> Self {
+        let match_hash = ticket_match_hash(&primary_exe, primary_ticket, &target_exe, target_ticket);
+        Self {
+            primary_exe,
+            primary_ticket,
+            target_exe,
+            target_ticket,
+            target_symbol,
+            match_hash,
+        }
+    }
+
+    pub fn ensure_hash(&mut self) {
+        if self.match_hash.is_empty() {
+            self.match_hash = ticket_match_hash(
+                &self.primary_exe,
+                self.primary_ticket,
+                &self.target_exe,
+                self.target_ticket,
+            );
+        }
+    }
+}
+
+/// Manual links as `comment_links` batches (`MANUAL:<n>`), so the strict pairing treats them like broadcast links.
+fn manual_to_comment_links(links: &[ManualTicketLink]) -> HashMap<String, Vec<LinkedEntry>> {
+    let e = |exe: &str, ticket, symbol: &str| LinkedEntry {
+        exe_path: exe.to_string(),
+        ticket,
+        symbol: symbol.to_string(),
+    };
+    links
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            (
+                format!("MANUAL:{i}"),
+                vec![e(&l.primary_exe, l.primary_ticket, ""), e(&l.target_exe, l.target_ticket, &l.target_symbol)],
+            )
+        })
+        .collect()
+}
+
+fn is_ct_position_match(m: &PipePosition, s_comment: &str) -> bool {
+    let rest = if let Some(r) = s_comment.strip_prefix("CTO:") {
+        r
+    } else if let Some(r) = s_comment.strip_prefix("CT:") {
+        r
+    } else {
+        return false;
+    };
+    let Ok(id) = rest.trim().parse::<i64>() else {
+        return false;
+    };
+    id > 0 && (id == m.ticket || (m.pos_id > 0 && id == m.pos_id))
+}
+
+fn is_ct_order_match(m: &PipeOrder, s_comment: &str) -> bool {
+    let rest = if let Some(r) = s_comment.strip_prefix("CTO:") {
+        r
+    } else if let Some(r) = s_comment.strip_prefix("CT:") {
+        r
+    } else {
+        return false;
+    };
+    let Ok(id) = rest.trim().parse::<i64>() else {
+        return false;
+    };
+    id > 0 && id == m.ticket
+}
+
+/// Positions of `slave` matched to `primary` (index pairs). `true` = matched by `AMUI:`/`CT:`/`CTO:` tag, `false` = manual/confirmed ticket link.
+pub fn match_positions(
+    primary_exe: &str,
+    primary: &[PipePosition],
+    slave_exe: &str,
+    slave: &[PipePosition],
+    links: &[ManualTicketLink],
+) -> Vec<(usize, usize, bool)> {
+    pair_positions_for_slave(primary_exe, primary, slave_exe, slave, &manual_to_comment_links(links))
+        .into_iter()
+        .map(|(mi, si)| {
+            let by_tag = (primary[mi].comment.starts_with("AMUI:")
+                && primary[mi].comment == slave[si].comment)
+                || is_ct_position_match(&primary[mi], &slave[si].comment);
+            (mi, si, by_tag)
+        })
+        .collect()
+}
+
+/// Pending orders of `slave` matched to `primary` (index pairs). `true` = matched by `AMUI:`/`CT:`/`CTO:` tag, `false` = manual/confirmed ticket link.
+pub fn match_orders(
+    primary_exe: &str,
+    primary: &[PipeOrder],
+    slave_exe: &str,
+    slave: &[PipeOrder],
+    links: &[ManualTicketLink],
+) -> Vec<(usize, usize, bool)> {
+    pair_orders_for_slave(primary_exe, primary, slave_exe, slave, &manual_to_comment_links(links))
+        .into_iter()
+        .map(|(mi, si)| {
+            let by_tag = (primary[mi].comment.starts_with("AMUI:")
+                && primary[mi].comment == slave[si].comment)
+                || is_ct_order_match(&primary[mi], &slave[si].comment);
+            (mi, si, by_tag)
+        })
+        .collect()
 }
 
 pub struct MultiAccountBridge {
@@ -219,8 +375,8 @@ fn apply_slot_connect_result(
             p.state.connected = false;
             p.state.active_bridge = ActiveBridge::None;
             p.state.status = if err.contains("Offline") || err.contains("pipe") {
-                if mode == BridgeMode::RustOnly {
-                    "Offline / Rust pipe unavailable".to_string()
+                if mode == BridgeMode::NativeBridge {
+                    "Offline / NativeBridge unavailable".to_string()
                 } else if err.contains("Python") {
                     format!("Offline ({err})")
                 } else {
@@ -233,7 +389,7 @@ fn apply_slot_connect_result(
             p.state.positions.clear();
             p.state.orders.clear();
             p.next_connect_at =
-                Instant::now() + Duration::from_secs(if mode == BridgeMode::RustOnly { 2 } else { 12 });
+                Instant::now() + Duration::from_secs(if mode == BridgeMode::NativeBridge { 2 } else { 12 });
         }
     }
 }
@@ -296,6 +452,7 @@ fn run_multi_loop(
                 active_bridge: ActiveBridge::None,
                 status: "Scanning bridge...".to_string(),
                 account: None,
+                terminal_trade_allowed: false,
                 symbols: Vec::new(),
                 positions: Vec::new(),
                 orders: Vec::new(),
@@ -312,6 +469,7 @@ fn run_multi_loop(
 
     // Tracks trade batches (`AMUI:<id>`) -> list of (exe_path, ticket, symbol)
     let mut comment_links: HashMap<String, Vec<LinkedEntry>> = HashMap::new();
+    let mut emitted_auto_hashes: HashSet<String> = HashSet::new();
     let mut sync_cfg = SyncConfigState::default();
     let mut sym_meta: HashMap<(String, String), (i32, f64)> = HashMap::new();
     let mut sltp_retry: HashMap<(String, i64), SltpRetryState> = HashMap::new();
@@ -355,6 +513,7 @@ fn run_multi_loop(
                                     active_bridge: ActiveBridge::None,
                                     status: "Not connected".into(),
                                     account: None,
+                                    terminal_trade_allowed: false,
                                     symbols: Vec::new(),
                                     positions: Vec::new(),
                                     orders: Vec::new(),
@@ -369,9 +528,17 @@ fn run_multi_loop(
                     }
                     force_poll = true;
                 }
+                MultiCommand::SetManualLinks(links) => {
+                    comment_links.retain(|k, _| !k.starts_with("MANUAL:"));
+                    comment_links.extend(manual_to_comment_links(&links));
+                    sltp_retry.clear();
+                    ord_retry.clear();
+                    force_poll = true;
+                }
                 MultiCommand::SetBridgeMode(new_mode) => {
                     if bridge_mode != new_mode {
                         bridge_mode = new_mode;
+                        crate::worker::launch_extra_terminals(bridge_mode, &sync_cfg.enabled_exes);
                         mode_generation = mode_generation.wrapping_add(1);
                         for p in &mut pipes {
                             p.client = None;
@@ -393,6 +560,8 @@ fn run_multi_loop(
                         sltp_retry.clear();
                         ord_retry.clear();
                     }
+                    // Auto-launch enabled multi-account terminals (once per exe, see LAUNCHED_TERMINALS).
+                    crate::worker::launch_extra_terminals(bridge_mode, &enabled_exes);
                     sync_cfg = SyncConfigState {
                         primary_exe,
                         enabled_exes,
@@ -415,7 +584,11 @@ fn run_multi_loop(
                     sl,
                     tp,
                 } => {
-                    let comment = format!("AMUI:{batch_id}");
+                    let comment = if targets.len() > 1 {
+                        format!("AMUI:B{batch_id}")
+                    } else {
+                        format!("AMUI:{batch_id}")
+                    };
                     let mut logs = Vec::new();
                     let mut created_links = Vec::new();
 
@@ -580,6 +753,20 @@ fn run_multi_loop(
                     }
 
                     if !created_links.is_empty() {
+                        let confirmed = confirm_order_batch(&sync_cfg.primary_exe, &created_links, &mut emitted_auto_hashes);
+                        if !confirmed.is_empty() {
+                            for c in &confirmed {
+                                logs.push(AccountExecLog {
+                                    label: "Trade Match".into(),
+                                    ok: true,
+                                    message: format!(
+                                        "Confirmed {} #{} -> #{} [hash:{}]",
+                                        c.target_symbol, c.primary_ticket, c.target_ticket, c.match_hash
+                                    ),
+                                });
+                            }
+                            let _ = event_tx.send(MultiEvent::ConfirmedLinks(confirmed));
+                        }
                         comment_links.insert(comment, created_links);
                     }
 
@@ -1008,8 +1195,9 @@ fn run_multi_loop(
                 if let Some(c) = p.client.as_mut() {
                     let was_rust = matches!(c, AnyMt5Client::Rust(_));
                     match c.fetch_snapshot() {
-                        Ok((acct, positions, orders)) => {
+                        Ok((acct, term_trade_allowed, positions, orders)) => {
                             p.state.account = Some(acct);
+                            p.state.terminal_trade_allowed = term_trade_allowed;
                             p.state.positions = positions;
                             p.state.orders = orders;
                             p.state.connected = true;
@@ -1021,6 +1209,7 @@ fn run_multi_loop(
                             p.state.active_bridge = ActiveBridge::None;
                             p.state.status = err;
                             p.state.account = None;
+                            p.state.terminal_trade_allowed = false;
                             p.state.positions.clear();
                             p.state.orders.clear();
                             if was_rust && bridge_mode == BridgeMode::Auto {
@@ -1063,6 +1252,16 @@ fn run_multi_loop(
                 if any_pos_synced || any_ord_synced {
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
                 }
+            }
+
+            let auto_confirmed = discover_auto_matches(
+                &pipes,
+                &comment_links,
+                &sync_cfg.primary_exe,
+                &mut emitted_auto_hashes,
+            );
+            if !auto_confirmed.is_empty() {
+                let _ = event_tx.send(MultiEvent::ConfirmedLinks(auto_confirmed));
             }
 
             let snapshots: Vec<AccountSlotState> = pipes.iter().map(|p| p.state.clone()).collect();
@@ -1139,6 +1338,15 @@ fn run_multi_loop(
                     &event_tx,
                 );
                 if any_changed || any_pos_synced || any_ord_synced {
+                    let auto_confirmed = discover_auto_matches(
+                        &pipes,
+                        &comment_links,
+                        &sync_cfg.primary_exe,
+                        &mut emitted_auto_hashes,
+                    );
+                    if !auto_confirmed.is_empty() {
+                        let _ = event_tx.send(MultiEvent::ConfirmedLinks(auto_confirmed));
+                    }
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
                     let snapshots: Vec<AccountSlotState> = pipes.iter().map(|p| p.state.clone()).collect();
                     let _ = event_tx.send(MultiEvent::Snapshot(snapshots));
@@ -1666,8 +1874,8 @@ fn sync_linked_orders_sltp(
 
 /// Strict 1-to-1 pairing between Primary positions and a Slave account's positions:
 /// 1) Exact `AMUI:<batch_id>` comment tag;
-/// 2) In-session `comment_links` ticket match;
-/// 3) Nearest `(open_time, volume, ticket)` match sharing canonical symbol & direction.
+/// 2) `comment_links` ticket match (broadcast batches and manual Trade Match links).
+/// Anything else is a non-matching ticket: never fuzzy-paired, so SL/TP is never synced to it.
 fn pair_positions_for_slave(
     primary_exe: &str,
     primary_positions: &[PipePosition],
@@ -1688,6 +1896,22 @@ fn pair_positions_for_slave(
             .iter()
             .enumerate()
             .find(|(si, s)| !used_s[*si] && s.comment == m.comment)
+        {
+            used_m[mi] = true;
+            used_s[si] = true;
+            pairs.push((mi, si));
+        }
+    }
+
+    // Pass 1b: Copy Trader CT:<master_ticket> / CTO:<master_ticket> comment tag match
+    for (mi, m) in primary_positions.iter().enumerate() {
+        if used_m[mi] {
+            continue;
+        }
+        if let Some((si, _)) = slave_positions
+            .iter()
+            .enumerate()
+            .find(|(si, s)| !used_s[*si] && is_ct_position_match(m, &s.comment))
         {
             used_m[mi] = true;
             used_s[si] = true;
@@ -1723,38 +1947,6 @@ fn pair_positions_for_slave(
         }
     }
 
-    // Pass 3: Greedy nearest chronological 1-to-1 match on canonical symbol + direction
-    let mut cands: Vec<(i64, i64, i64, i64, usize, usize)> = Vec::new();
-    for (mi, m) in primary_positions.iter().enumerate() {
-        if used_m[mi] {
-            continue;
-        }
-        let m_base = strip_common_suffix(&m.symbol);
-        for (si, s) in slave_positions.iter().enumerate() {
-            if used_s[si] || m.pos_type != s.pos_type {
-                continue;
-            }
-            // An AMUI-tagged order belongs to a specific batch: never fuzzy-pair it with another one.
-            if m.comment.starts_with("AMUI:") || s.comment.starts_with("AMUI:") {
-                continue;
-            }
-            if !strip_common_suffix(&s.symbol).eq_ignore_ascii_case(&m_base) {
-                continue;
-            }
-            let dt = (m.open_time - s.open_time).abs();
-            let dvol = ((m.volume - s.volume).abs() * 1000.0).round() as i64;
-            cands.push((dt, dvol, m.ticket, s.ticket, mi, si));
-        }
-    }
-    cands.sort_unstable();
-    for (_, _, _, _, mi, si) in cands {
-        if !used_m[mi] && !used_s[si] {
-            used_m[mi] = true;
-            used_s[si] = true;
-            pairs.push((mi, si));
-        }
-    }
-
     pairs
 }
 
@@ -1777,6 +1969,22 @@ fn pair_orders_for_slave(
             .iter()
             .enumerate()
             .find(|(si, s)| !used_s[*si] && s.comment == m.comment)
+        {
+            used_m[mi] = true;
+            used_s[si] = true;
+            pairs.push((mi, si));
+        }
+    }
+
+    // Pass 1b: Copy Trader CTO:<master_ticket> / CT:<master_ticket> comment tag match
+    for (mi, m) in primary_orders.iter().enumerate() {
+        if used_m[mi] {
+            continue;
+        }
+        if let Some((si, _)) = slave_orders
+            .iter()
+            .enumerate()
+            .find(|(si, s)| !used_s[*si] && is_ct_order_match(m, &s.comment))
         {
             used_m[mi] = true;
             used_s[si] = true;
@@ -1809,37 +2017,108 @@ fn pair_orders_for_slave(
         }
     }
 
-    let mut cands: Vec<(i64, i64, i64, i64, usize, usize)> = Vec::new();
-    for (mi, m) in primary_orders.iter().enumerate() {
-        if used_m[mi] {
+    pairs
+}
+
+/// Confirms newly placed orders (Market, Limit, or Stop) from a `PlaceOrderAll` batch,
+/// pairs the Primary ticket with every Secondary ticket, and computes each pair's SHA-256 `match_hash`.
+fn confirm_order_batch(
+    primary_exe: &str,
+    created_links: &[LinkedEntry],
+    emitted_hashes: &mut HashSet<String>,
+) -> Vec<ManualTicketLink> {
+    if primary_exe.is_empty() {
+        return Vec::new();
+    }
+    let Some(primary_entry) = created_links
+        .iter()
+        .find(|e| e.exe_path.eq_ignore_ascii_case(primary_exe))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in created_links {
+        if entry.exe_path.eq_ignore_ascii_case(primary_exe) {
             continue;
         }
-        let m_base = strip_common_suffix(&m.symbol);
-        for (si, s) in slave_orders.iter().enumerate() {
-            if used_s[si] || m.ord_type != s.ord_type {
-                continue;
-            }
-            if m.comment.starts_with("AMUI:") || s.comment.starts_with("AMUI:") {
-                continue;
-            }
-            if !strip_common_suffix(&s.symbol).eq_ignore_ascii_case(&m_base) {
-                continue;
-            }
-            let dt = (m.setup_time - s.setup_time).abs();
-            let dvol = ((m.volume - s.volume).abs() * 1000.0).round() as i64;
-            cands.push((dt, dvol, m.ticket, s.ticket, mi, si));
+        let link = ManualTicketLink::new(
+            primary_exe.to_string(),
+            primary_entry.ticket,
+            entry.exe_path.clone(),
+            entry.ticket,
+            entry.symbol.clone(),
+        );
+        if emitted_hashes.insert(link.match_hash.clone()) {
+            out.push(link);
         }
     }
-    cands.sort_unstable();
-    for (_, _, _, _, mi, si) in cands {
-        if !used_m[mi] && !used_s[si] {
-            used_m[mi] = true;
-            used_s[si] = true;
-            pairs.push((mi, si));
-        }
-    }
+    out
+}
 
-    pairs
+/// Scans live positions and pending orders on Primary vs Secondary accounts and automatically
+/// confirms & hashes any `AMUI:`-tagged or `comment_links`-paired trades not yet emitted.
+fn discover_auto_matches(
+    pipes: &[ManagedPipe],
+    comment_links: &HashMap<String, Vec<LinkedEntry>>,
+    primary_exe: &str,
+    emitted_hashes: &mut HashSet<String>,
+) -> Vec<ManualTicketLink> {
+    if primary_exe.is_empty() {
+        return Vec::new();
+    }
+    let Some(primary_pipe) = pipes
+        .iter()
+        .find(|p| p.state.connected && p.info.exe_path.eq_ignore_ascii_case(primary_exe))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in pipes {
+        if !p.state.connected || p.info.exe_path.eq_ignore_ascii_case(primary_exe) {
+            continue;
+        }
+        for (mi, si) in pair_positions_for_slave(
+            primary_exe,
+            &primary_pipe.state.positions,
+            &p.info.exe_path,
+            &p.state.positions,
+            comment_links,
+        ) {
+            let mp = &primary_pipe.state.positions[mi];
+            let sp = &p.state.positions[si];
+            let link = ManualTicketLink::new(
+                primary_exe.to_string(),
+                mp.ticket,
+                p.info.exe_path.clone(),
+                sp.ticket,
+                sp.symbol.clone(),
+            );
+            if emitted_hashes.insert(link.match_hash.clone()) {
+                out.push(link);
+            }
+        }
+        for (mi, si) in pair_orders_for_slave(
+            primary_exe,
+            &primary_pipe.state.orders,
+            &p.info.exe_path,
+            &p.state.orders,
+            comment_links,
+        ) {
+            let mo = &primary_pipe.state.orders[mi];
+            let so = &p.state.orders[si];
+            let link = ManualTicketLink::new(
+                primary_exe.to_string(),
+                mo.ticket,
+                p.info.exe_path.clone(),
+                so.ticket,
+                so.symbol.clone(),
+            );
+            if emitted_hashes.insert(link.match_hash.clone()) {
+                out.push(link);
+            }
+        }
+    }
+    out
 }
 
 fn find_linked_positions(
@@ -2012,6 +2291,7 @@ mod tests {
                 active_bridge: ActiveBridge::Rust,
                 status: "Connected".into(),
                 account: None,
+                terminal_trade_allowed: true,
                 symbols: Vec::new(),
                 positions,
                 orders: Vec::new(),
@@ -2072,13 +2352,28 @@ mod tests {
             ),
         ];
 
-        let linked = find_linked_positions(&pipes, &HashMap::new(), master_exe, 1001, "EURUSD", true);
+        // Untagged same-symbol/same-direction trades are NON-matching: no fuzzy fallback.
+        assert!(find_linked_positions(&pipes, &HashMap::new(), master_exe, 1001, "EURUSD", true).is_empty());
+
+        // An explicit manual ticket link does match (symbol suffix irrelevant), and removing it unmatches.
+        let link = ManualTicketLink::new(
+            master_exe.into(),
+            1001,
+            slave_exe.into(),
+            2001,
+            "EURUSD.m".into(),
+        );
+        let manual = manual_to_comment_links(std::slice::from_ref(&link));
+        let linked = find_linked_positions(&pipes, &manual, master_exe, 1001, "EURUSD", true);
         assert_eq!(linked.len(), 1);
         assert_eq!(linked[0].ticket, 2001);
         assert_eq!(linked[0].symbol, "EURUSD.m");
+        let m = match_positions(master_exe, &pipes[0].state.positions, slave_exe, &pipes[1].state.positions, &[link]);
+        assert_eq!(m, vec![(0, 0, false)]);
+        assert!(match_positions(master_exe, &pipes[0].state.positions, slave_exe, &pipes[1].state.positions, &[]).is_empty());
 
         // Disabled when sync_linked = false
-        assert!(find_linked_positions(&pipes, &HashMap::new(), master_exe, 1001, "EURUSD", false).is_empty());
+        assert!(find_linked_positions(&pipes, &manual, master_exe, 1001, "EURUSD", false).is_empty());
 
         // 2. AMUI tag prefers exact tag match
         let mut tagged_pipes = pipes;
@@ -2155,29 +2450,117 @@ mod tests {
             ),
         ];
 
-        // Master #1 pairs 1-to-1 with Slave #642948118; Master #2 leaves Slave untouched (no loop!)
-        let l1 = find_linked_positions(&pipes, &HashMap::new(), master_exe, 642944757, "EURUSD", true);
-        assert_eq!(l1.len(), 1);
-        assert_eq!(l1[0].ticket, 642948118);
+        // Nothing is linked implicitly, and SL/TP is never synced (no pairs at all).
+        for t in [642944757, 642965156] {
+            assert!(find_linked_positions(&pipes, &HashMap::new(), master_exe, t, "EURUSD", true).is_empty());
+        }
+        let (pp, sp) = (&pipes[0].state.positions, &pipes[1].state.positions);
+        assert!(pair_positions_for_slave(master_exe, pp, slave_exe, sp, &HashMap::new()).is_empty());
 
-        let l2 = find_linked_positions(&pipes, &HashMap::new(), master_exe, 642965156, "EURUSD", true);
-        assert!(l2.is_empty());
+        // Manual links pair strictly 1-to-1 by ticket.
+        let mk = |p, t| ManualTicketLink::new(
+            master_exe.into(),
+            p,
+            slave_exe.into(),
+            t,
+            "EURUSD".into(),
+        );
+        let manual = manual_to_comment_links(&[mk(642965156, 642948118)]);
+        assert!(find_linked_positions(&pipes, &manual, master_exe, 642944757, "EURUSD", true).is_empty());
+        let l = find_linked_positions(&pipes, &manual, master_exe, 642965156, "EURUSD", true);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].ticket, 642948118);
+    }
 
-        // When Slave also has a second position, each pairs cleanly 1-to-1
-        let mut both_two = pipes;
-        both_two[1].state.positions.push(PipePosition {
-            pos_id: 642970000,
-            ticket: 642970000,
+    /// `sync_linked_positions_sltp` / `sync_linked_orders_sltp` only touch pairs returned here.
+    #[test]
+    fn sltp_sync_pairs_only_tag_or_manual_ticket_matches() {
+        let (m, s) = (r"C:\MT5_A\terminal64.exe", r"C:\MT5_B\terminal64.exe");
+        let p = |t: i64, c: &str, sl: f64| PipePosition {
+            pos_id: t,
+            ticket: t,
             symbol: "EURUSD".into(),
             pos_type: POS_TYPE_SELL,
-            volume: 0.05,
-            open_time: 1796641045,
+            comment: c.into(),
+            sl,
+            tp: sl,
             ..Default::default()
-        });
-        let p1 = find_linked_positions(&both_two, &HashMap::new(), master_exe, 642944757, "EURUSD", true);
-        let p2 = find_linked_positions(&both_two, &HashMap::new(), master_exe, 642965156, "EURUSD", true);
-        assert_eq!(p1[0].ticket, 642948118);
-        assert_eq!(p2[0].ticket, 642970000);
+        };
+        let o = |t: i64, c: &str| PipeOrder {
+            ticket: t,
+            symbol: "EURUSD".into(),
+            ord_type: ORDER_TYPE_SELL_LIMIT as i32,
+            comment: c.into(),
+            ..Default::default()
+        };
+        let pair = |a: &[PipePosition], b: &[PipePosition], l: &[ManualTicketLink]| {
+            pair_positions_for_slave(m, a, s, b, &manual_to_comment_links(l))
+        };
+        let link = ManualTicketLink::new(
+            m.into(),
+            1,
+            s.into(),
+            2,
+            "EURUSD".into(),
+        );
+
+        // Untagged same symbol/direction on both accounts: non-matching -> nothing to sync.
+        let (a, b) = ([p(1, "", 1.1)], [p(2, "", 0.0)]);
+        assert!(pair(&a, &b, &[]).is_empty());
+        // Explicit ticket match syncs; unmatching stops it again.
+        assert_eq!(pair(&a, &b, std::slice::from_ref(&link)), vec![(0, 0)]);
+        assert!(pair(&a, &b, &[]).is_empty());
+        // A link to a different ticket does not match this one.
+        let other = ManualTicketLink { target_ticket: 99, ..link.clone() };
+        assert!(pair(&a, &b, &[other]).is_empty());
+        // AMUI tag match still syncs; differing tags do not.
+        assert_eq!(pair(&[p(1, "AMUI:5", 1.1)], &[p(2, "AMUI:5", 0.0)], &[]), vec![(0, 0)]);
+        assert!(pair(&[p(1, "AMUI:5", 1.1)], &[p(2, "AMUI:6", 0.0)], &[]).is_empty());
+
+        // Orders follow the same rules.
+        let ol = manual_to_comment_links(std::slice::from_ref(&link));
+        assert!(pair_orders_for_slave(m, &[o(1, "")], s, &[o(2, "")], &HashMap::new()).is_empty());
+        assert_eq!(pair_orders_for_slave(m, &[o(1, "")], s, &[o(2, "")], &ol), vec![(0, 0)]);
+        assert_eq!(
+            pair_orders_for_slave(m, &[o(1, "AMUI:5")], s, &[o(2, "AMUI:5")], &HashMap::new()),
+            vec![(0, 0)]
+        );
+        assert_eq!(
+            match_orders(m, &[o(1, "AMUI:5")], s, &[o(2, "AMUI:5")], &[]),
+            vec![(0, 0, true)]
+        );
+        assert_eq!(
+            match_orders(m, &[o(1, "")], s, &[o(2, "")], std::slice::from_ref(&link)),
+            vec![(0, 0, false)]
+        );
+        // Copy Trader CTO:<master_ticket> and CT:<master_ticket> tags match pending orders & positions automatically.
+        assert_eq!(
+            match_orders(m, &[o(555, "")], s, &[o(777, "CTO:555")], &[]),
+            vec![(0, 0, true)]
+        );
+        assert_eq!(
+            match_positions(m, &[p(555, "", 1.1)], s, &[p(888, "CT:555", 0.0)], &[]),
+            vec![(0, 0, true)]
+        );
+
+        let h1 = ticket_match_hash(m, 1, s, 2);
+        let h2 = ticket_match_hash(m, 1, s, 2);
+        let h3 = ticket_match_hash(m, 1, s, 3);
+        assert_eq!(h1.len(), 12);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+
+        let mut seen = HashSet::new();
+        let batch = vec![
+            LinkedEntry { exe_path: m.into(), ticket: 10, symbol: "EURUSD".into() },
+            LinkedEntry { exe_path: s.into(), ticket: 20, symbol: "EURUSD.m".into() },
+        ];
+        let confirmed = confirm_order_batch(m, &batch, &mut seen);
+        assert_eq!(confirmed.len(), 1);
+        assert_eq!(confirmed[0].primary_ticket, 10);
+        assert_eq!(confirmed[0].target_ticket, 20);
+        assert_eq!(confirmed[0].match_hash, ticket_match_hash(m, 10, s, 20));
+        assert!(confirm_order_batch(m, &batch, &mut seen).is_empty());
     }
 
     #[test]

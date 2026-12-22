@@ -3,10 +3,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BridgeMode {
     /// Try Rust Native named pipe first (verified via health check); fall back to Python MT5 RPC on error.
-    #[default]
     Auto,
-    /// Require Rust Native named pipe only.
-    RustOnly,
+    /// Require the native named-pipe bridge only (default).
+    #[default]
+    #[serde(alias = "RustOnly", alias = "rust_only")]
+    NativeBridge,
     /// Force Python MetaTrader5 bridge only.
     PythonOnly,
 }
@@ -14,14 +15,14 @@ pub enum BridgeMode {
 impl BridgeMode {
     pub const ALL: [BridgeMode; 3] = [
         BridgeMode::Auto,
-        BridgeMode::RustOnly,
+        BridgeMode::NativeBridge,
         BridgeMode::PythonOnly,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            BridgeMode::Auto => "Auto (Rust -> Python Fallback)",
-            BridgeMode::RustOnly => "Rust (Native)",
+            BridgeMode::Auto => "Auto (NativeBridge -> Python Fallback)",
+            BridgeMode::NativeBridge => "NativeBridge",
             BridgeMode::PythonOnly => "Python",
         }
     }
@@ -29,7 +30,7 @@ impl BridgeMode {
     pub fn short_label(self) -> &'static str {
         match self {
             BridgeMode::Auto => "Auto",
-            BridgeMode::RustOnly => "Rust",
+            BridgeMode::NativeBridge => "NativeBridge",
             BridgeMode::PythonOnly => "Python",
         }
     }
@@ -822,6 +823,14 @@ pub enum DriverCommand {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bridge_mode_default_and_legacy_alias() {
+        use super::BridgeMode;
+        assert_eq!(BridgeMode::default(), BridgeMode::NativeBridge);
+        let m: BridgeMode = serde_json::from_str("\"RustOnly\"").unwrap();
+        assert_eq!(m, BridgeMode::NativeBridge);
+    }
+
     use super::*;
 
     #[test]

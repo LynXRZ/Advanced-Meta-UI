@@ -295,7 +295,6 @@ pub struct LogTagStrings {
     pub alert: &'static str,
     pub trade: &'static str,
     pub worker: &'static str,
-    pub drawings: &'static str,
 }
 
 const TAGS_EN: LogTagStrings = LogTagStrings {
@@ -307,7 +306,6 @@ const TAGS_EN: LogTagStrings = LogTagStrings {
     alert: "Alert",
     trade: "Trade",
     worker: "Worker",
-    drawings: "Drawings",
 };
 const TAGS_TR: LogTagStrings = LogTagStrings {
     guardian: "Guardian",
@@ -318,7 +316,6 @@ const TAGS_TR: LogTagStrings = LogTagStrings {
     alert: "Alarm",
     trade: "İşlem",
     worker: "Arka Plan",
-    drawings: "Çizimler",
 };
 
 // ---------------------------------------------------------------------------
@@ -1012,6 +1009,17 @@ pub struct SettingsStrings {
     pub privacy_heading: &'static str,
     pub hide_sensitive_info: &'static str,
     pub hide_sensitive_info_hover: &'static str,
+    pub restricted_mode: &'static str,
+    pub restricted_mode_hover: &'static str,
+    pub restricted_warning: &'static str,
+    pub restricted_open_settings: &'static str,
+    pub restricted_disclaimer_title: &'static str,
+    pub restricted_disclaimer_body: &'static str,
+    pub restricted_disclaimer_accept: &'static str,
+    pub restricted_disclaimer_decline: &'static str,
+    pub algo_trading_title: &'static str,
+    pub algo_trading_warning: &'static str,
+    pub algo_trading_ok: &'static str,
 }
 
 const SETTINGS_EN: SettingsStrings = SettingsStrings {
@@ -1067,6 +1075,17 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     privacy_heading: "Privacy",
     hide_sensitive_info: "Hide Sensitive Information",
     hide_sensitive_info_hover: "Hides account balances, equity, margin, account IDs/servers, profits, and order/position lot sizes across menus, toolbox, and charts.",
+    restricted_mode: "Restricted Mode (charting only)",
+    restricted_mode_hover: "When on, opening, placing, modifying and closing orders/positions (order ticket, Quick Order, Trade Setup, toolbox, chart lines, Copy Trader) is blocked. Turn off to trade.",
+    restricted_warning: "You are in Restricted Mode (charting only). Disable Restricted Mode in Settings to place or close orders.",
+    restricted_open_settings: "Open Settings",
+    restricted_disclaimer_title: "Trading Disclaimer & Risk Notice",
+    restricted_disclaimer_body: "By disabling Restricted Mode, you enable live order placement, modification, closing, Quick Order, Trade Setup, chart order lines, Guardian, and Copy Trader execution.\n\nAdvanced Meta UI is provided \"AS IS\" without any warranty. Trading financial instruments carries high risk, and software or connectivity issues may occur. The authors and contributors accept no responsibility or liability for any financial losses, execution errors, or damages resulting from your use of this software.\n\nDo you accept full responsibility and wish to disable Restricted Mode?",
+    restricted_disclaimer_accept: "Accept & Disable Restricted Mode",
+    restricted_disclaimer_decline: "Cancel (Keep Restricted Mode)",
+    algo_trading_title: "Algo Trading Disabled in MT5",
+    algo_trading_warning: "MetaTrader 5 rejected the order because Algo Trading (Auto-Trading) is disabled.\n\nOpen your MetaTrader 5 terminal and click \"Algo Trading\" on the top toolbar (or press Ctrl+E) until it turns green, then try again.",
+    algo_trading_ok: "OK",
 };
 
 const SETTINGS_TR: SettingsStrings = SettingsStrings {
@@ -1122,6 +1141,17 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     privacy_heading: "Gizlilik",
     hide_sensitive_info: "Hassas Bilgileri Gizle",
     hide_sensitive_info_hover: "Menüler, araç kutusu ve grafikler genelinde hesap bakiyelerini, varlığı, teminatı, hesap kimliklerini/sunucularını, kârları ve emir/pozisyon lot büyüklüklerini gizler.",
+    restricted_mode: "Kısıtlı Mod (yalnızca grafik)",
+    restricted_mode_hover: "Açıkken emir/pozisyon açma, verme, değiştirme ve kapatma (emir penceresi, Hızlı Emir, Trade Setup, araç kutusu, grafik çizgileri, Copy Trader) engellenir. İşlem yapmak için kapatın.",
+    restricted_warning: "Kısıtlı Moddasınız (yalnızca grafik). Emir vermek veya kapatmak için Ayarlar'dan Kısıtlı Modu devre dışı bırakın.",
+    restricted_open_settings: "Ayarları Aç",
+    restricted_disclaimer_title: "İşlem Sorumluluk Reddi ve Risk Bildirimi",
+    restricted_disclaimer_body: "Kısıtlı Modu devre dışı bırakarak canlı emir verme, değiştirme, kapatma, Hızlı Emir, Trade Setup, grafik emir çizgileri, Guardian ve Copy Trader işlemlerini etkinleştirmiş olursunuz.\n\nAdvanced Meta UI herhangi bir garanti olmaksızın \"OLDUĞU GİBİ\" sunulmaktadır. Finansal piyasalarda işlem yapmak yüksek risk içerir ve yazılım veya bağlantı sorunları yaşanabilir. Yazarlar ve katkıda bulunanlar, bu yazılımın kullanımından doğabilecek hiçbir mali kayıp, işlem hatası veya zarardan sorumlu tutulamaz.\n\nTüm sorumluluğu kabul ediyor ve Kısıtlı Modu kapatmak istiyor musunuz?",
+    restricted_disclaimer_accept: "Kabul Et ve Kısıtlı Modu Kapat",
+    restricted_disclaimer_decline: "İptal (Kısıtlı Modda Kal)",
+    algo_trading_title: "MT5'te Algo Trading Devre Dışı",
+    algo_trading_warning: "MetaTrader 5, Algo Trading (Otomatik İşlem) devre dışı olduğu için emri reddetti.\n\nMetaTrader 5 terminalini açıp üst araç çubuğundaki \"Algo Trading\" düğmesine tıklayın (veya Ctrl+E'ye basın) ve yeşile döndükten sonra tekrar deneyin.",
+    algo_trading_ok: "Tamam",
 };
 
 /// "Active Primary Bridge: {label}" line in Settings.
@@ -1295,23 +1325,30 @@ pub struct AccountsStrings {
     pub primary_account_hint: &'static str,
     pub broadcast_checkbox: &'static str,
     pub sync_sltp_checkbox: &'static str,
+    pub auto_copy_checkbox: &'static str,
     pub copy_switch_label: &'static str,
     pub copy_active: &'static str,
     pub copy_inactive: &'static str,
     pub lot_mode_label: &'static str,
     pub bridge_label: &'static str,
-    pub copy_trader_heading: &'static str,
-    pub copy_trader_starting: &'static str,
-    pub show_window_btn: &'static str,
-    pub start_copy_trader_btn: &'static str,
-    pub deactivate_btn: &'static str,
-    pub copy_trader_detached_hint: &'static str,
-    pub activate_copy_trader_btn: &'static str,
     pub no_terminals_hint: &'static str,
     pub offline_badge: &'static str,
     pub set_as_primary_radio: &'static str,
     pub trade_enabled: &'static str,
     pub trade_disabled: &'static str,
+    pub tm_heading: &'static str,
+    pub tm_src_tag: &'static str,
+    pub tm_src_ticket: &'static str,
+    pub tm_non_matching: &'static str,
+    pub tm_blocked: &'static str,
+    pub tm_match_btn: &'static str,
+    pub tm_unmatch_btn: &'static str,
+    pub tm_pick_primary: &'static str,
+    pub tm_pick_target: &'static str,
+    pub tm_no_primary: &'static str,
+    pub create_account_hint: &'static str,
+    pub create_account_btn: &'static str,
+    pub lock_account_order: &'static str,
 }
 
 const ACCOUNTS_EN: AccountsStrings = AccountsStrings {
@@ -1322,23 +1359,30 @@ const ACCOUNTS_EN: AccountsStrings = AccountsStrings {
     primary_account_hint: "Chart feed, single orders & Proportional Equity reference.",
     broadcast_checkbox: "Broadcast New Orders to All Checked",
     sync_sltp_checkbox: "Sync SL/TP & Close across Linked",
-    copy_switch_label: "Copy Trade (main switch)",
+    auto_copy_checkbox: "Auto-Copy Trades (Primary → Enabled)",
+    copy_switch_label: "Multi Accounts (main switch)",
     copy_active: "ACTIVE",
     copy_inactive: "INACTIVE",
     lot_mode_label: "Lot Mode:",
     bridge_label: "Bridge:",
-    copy_trader_heading: "Copy Trader",
-    copy_trader_starting: "Starting... (no status yet)",
-    show_window_btn: "Show Window",
-    start_copy_trader_btn: "Start Copy Trader",
-    deactivate_btn: "Deactivate",
-    copy_trader_detached_hint: "Runs inside Advanced Meta UI.",
-    activate_copy_trader_btn: "Activate Copy Trader",
     no_terminals_hint: "No MT5 terminals discovered yet.",
     offline_badge: "Offline",
     set_as_primary_radio: "Set as Primary",
     trade_enabled: "Enabled",
     trade_disabled: "Disabled",
+    tm_heading: "Trade Match System",
+    tm_src_tag: "Tag",
+    tm_src_ticket: "Ticket Match",
+    tm_non_matching: "Non-matching",
+    tm_blocked: "Non-matching ticket — SL/TP sync blocked",
+    tm_match_btn: "Match",
+    tm_unmatch_btn: "Unmatch",
+    tm_pick_primary: "Primary ticket…",
+    tm_pick_target: "Account ticket…",
+    tm_no_primary: "No primary account positions.",
+    create_account_hint: "New account folder (e.g. Account 2)",
+    create_account_btn: "Create MT5 Account",
+    lock_account_order: "Lock account order",
 };
 
 const ACCOUNTS_TR: AccountsStrings = AccountsStrings {
@@ -1349,23 +1393,30 @@ const ACCOUNTS_TR: AccountsStrings = AccountsStrings {
     primary_account_hint: "Grafik beslemesi, tekli emirler ve Orantılı Varlık referansı.",
     broadcast_checkbox: "Yeni Emirleri Seçili Tümüne Yayınla",
     sync_sltp_checkbox: "Bağlı Hesaplar Arasında SL/TP ve Kapatmayı Eşzamanla",
-    copy_switch_label: "Kopyalama (ana anahtar)",
+    auto_copy_checkbox: "İşlemleri Otomatik Kopyala (Birincil → Etkin)",
+    copy_switch_label: "Çoklu Hesaplar (ana anahtar)",
     copy_active: "AKTİF",
     copy_inactive: "PASİF",
     lot_mode_label: "Lot Modu:",
     bridge_label: "Bağlantı:",
-    copy_trader_heading: "Copy Trader",
-    copy_trader_starting: "Başlatılıyor... (henüz durum yok)",
-    show_window_btn: "Pencereyi Göster",
-    start_copy_trader_btn: "Copy Trader'ı Başlat",
-    deactivate_btn: "Devre Dışı Bırak",
-    copy_trader_detached_hint: "Advanced Meta UI içinde çalışır.",
-    activate_copy_trader_btn: "Copy Trader'ı Etkinleştir",
     no_terminals_hint: "Henüz MT5 terminali bulunamadı.",
     offline_badge: "Çevrimdışı",
     set_as_primary_radio: "Birincil Yap",
     trade_enabled: "Etkin",
     trade_disabled: "Devre Dışı",
+    tm_heading: "İşlem Eşleştirme Sistemi",
+    tm_src_tag: "Etiket",
+    tm_src_ticket: "Bilet Eşleşmesi",
+    tm_non_matching: "Eşleşmeyen",
+    tm_blocked: "Eşleşmeyen bilet — SL/TP eşzamanlama engellendi",
+    tm_match_btn: "Eşleştir",
+    tm_unmatch_btn: "Eşleşmeyi Kaldır",
+    tm_pick_primary: "Birincil bilet…",
+    tm_pick_target: "Hesap bileti…",
+    tm_no_primary: "Birincil hesapta pozisyon yok.",
+    create_account_hint: "Yeni hesap klasörü (örn. Hesap 2)",
+    create_account_btn: "MT5 Hesabı Oluştur",
+    lock_account_order: "Hesap sıralamasını kilitle",
 };
 
 /// "Auto ({label})" entry in the primary-account combo.
@@ -1548,39 +1599,10 @@ pub fn account_pos_pending_trade(lang: Language, positions: usize, pending: usiz
     }
 }
 
-/// Copy Trader "Bridge: {type}" line.
-pub fn copy_trader_bridge_line(lang: Language, bridge_type: &str) -> String {
+pub fn trade_match_summary(lang: Language, matched: usize, non: usize) -> String {
     match lang {
-        Language::English => format!("Bridge: {bridge_type}"),
-        Language::Turkish => format!("Bağlantı: {bridge_type}"),
-    }
-}
-
-/// Copy Trader master account summary line.
-pub fn copy_trader_master_line(lang: Language, login: i64, balance: f64, equity: f64, currency: &str) -> String {
-    match lang {
-        Language::English => format!("Master #{login} : {balance:.2} / {equity:.2} {currency}"),
-        Language::Turkish => format!("Ana Hesap #{login} : {balance:.2} / {equity:.2} {currency}"),
-    }
-}
-
-/// Copy Trader copier account summary line.
-pub fn copy_trader_copier_line(lang: Language, login: i64, balance: f64, equity: f64, currency: &str) -> String {
-    match lang {
-        Language::English => format!("Copier #{login} : {balance:.2} / {equity:.2} {currency}"),
-        Language::Turkish => format!("Kopyalayıcı #{login} : {balance:.2} / {equity:.2} {currency}"),
-    }
-}
-
-/// Copy Trader "{N} master pos / {M} orders — {K} actively copied" line.
-pub fn copy_trader_counts_line(lang: Language, master_positions: usize, master_orders: usize, active_copied: usize) -> String {
-    match lang {
-        Language::English => format!(
-            "{master_positions} master pos / {master_orders} orders — {active_copied} actively copied"
-        ),
-        Language::Turkish => format!(
-            "{master_positions} ana pozisyon / {master_orders} emir — {active_copied} aktif kopyalanıyor"
-        ),
+        Language::English => format!("Matched: {matched} · Non-matching: {non}"),
+        Language::Turkish => format!("Eşleşen: {matched} · Eşleşmeyen: {non}"),
     }
 }
 
@@ -1920,11 +1942,11 @@ pub fn realized_today_line(lang: Language, current: f64, limit: f64) -> String {
     }
 }
 
-/// "Floating drawdown: ${current:.2}  (limit ${limit:.2})" line.
+/// "Daily floating drawdown: ${current:.2}  (limit ${limit:.2})" line.
 pub fn floating_drawdown_line(lang: Language, current: f64, limit: f64) -> String {
     match lang {
-        Language::English => format!("Floating drawdown: ${current:.2}  (limit ${limit:.2})"),
-        Language::Turkish => format!("Değişken düşüş: ${current:.2}  (limit ${limit:.2})"),
+        Language::English => format!("Daily floating drawdown: ${current:.2}  (limit ${limit:.2})"),
+        Language::Turkish => format!("Günlük değişken düşüş: ${current:.2}  (limit ${limit:.2})"),
     }
 }
 
@@ -1939,8 +1961,8 @@ pub fn realized_today_line_masked(lang: Language) -> &'static str {
 /// Masked [`floating_drawdown_line`] for hide-sensitive-info mode.
 pub fn floating_drawdown_line_masked(lang: Language) -> &'static str {
     match lang {
-        Language::English => "Floating drawdown: ••••  (limit ••••)",
-        Language::Turkish => "Değişken düşüş: ••••  (limit ••••)",
+        Language::English => "Daily floating drawdown: ••••  (limit ••••)",
+        Language::Turkish => "Günlük değişken düşüş: ••••  (limit ••••)",
     }
 }
 
@@ -2856,33 +2878,6 @@ pub fn transparency_menu_labels(lang: Language) -> [&'static str; 3] {
 }
 
 // ---------------------------------------------------------------------------
-// Copy Trader plugin lifecycle (src/app/copy_trader.rs)
-// ---------------------------------------------------------------------------
-
-/// "Copy Trader activated — launched minimized to tray."
-pub fn copy_trader_activated_msg(lang: Language) -> &'static str {
-    match lang {
-        Language::English => "Copy Trader activated.",
-        Language::Turkish => "Copy Trader etkinleştirildi.",
-    }
-}
-
-/// "Copy Trader deactivated — asked the running instance to exit."
-pub fn copy_trader_deactivated_msg(lang: Language) -> &'static str {
-    match lang {
-        Language::English => "Copy Trader deactivated.",
-        Language::Turkish => "Copy Trader devre dışı bırakıldı.",
-    }
-}
-
-/// "Synced {n} drawing(s) on {symbol} to {m} pane(s)" log message.
-pub fn drawings_synced_msg(lang: Language, n: usize, symbol: &str, panes: u32) -> String {
-    match lang {
-        Language::English => format!("Synced {n} drawing(s) on {symbol} to {panes} pane(s)"),
-        Language::Turkish => format!("{symbol} üzerindeki {n} çizim {panes} panoya senkronize edildi"),
-    }
-}
-
 /// "Search ticker..." hint text in a pane's symbol-switch combo box.
 pub fn chart_search_ticker_hint(lang: Language) -> &'static str {
     match lang {
@@ -3001,30 +2996,6 @@ pub fn chart_auto_pill_label(lang: Language) -> &'static str {
     match lang {
         Language::English => "AUTO",
         Language::Turkish => "OTO",
-    }
-}
-
-/// Dragged-alarm-preview label: "Alarm -> {price}".
-pub fn chart_alarm_drag_label(lang: Language, price: &str) -> String {
-    match lang {
-        Language::English => format!("Alarm -> {price}"),
-        Language::Turkish => format!("Alarm -> {price}"),
-    }
-}
-
-/// Armed-alarm label: "Alarm {condition} {price}".
-pub fn chart_alarm_armed_label(lang: Language, condition: &str, price: &str) -> String {
-    match lang {
-        Language::English => format!("Alarm {condition} {price}"),
-        Language::Turkish => format!("Alarm {condition} {price}"),
-    }
-}
-
-/// Paused-alarm label: "Alarm (Paused) {price}".
-pub fn chart_alarm_paused_label(lang: Language, price: &str) -> String {
-    match lang {
-        Language::English => format!("Alarm (Paused) {price}"),
-        Language::Turkish => format!("Alarm (Duraklatıldı) {price}"),
     }
 }
 

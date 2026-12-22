@@ -39,24 +39,25 @@ impl Language {
 #[serde(rename_all = "snake_case")]
 pub enum BridgeMode {
     Auto,
-    RustOnly,
+    #[serde(alias = "RustOnly", alias = "rust_only")]
+    NativeBridge,
     PythonOnly,
 }
 
 impl Default for BridgeMode {
     fn default() -> Self {
-        Self::Auto
+        Self::NativeBridge
     }
 }
 
 impl BridgeMode {
     pub fn label_lang(self, lang: Language) -> &'static str {
         match (self, lang) {
-            (Self::Auto, Language::English) => "Auto (Rust -> Python)",
-            (Self::RustOnly, Language::English) => "Rust (Native)",
+            (Self::Auto, Language::English) => "Auto (NativeBridge -> Python)",
+            (Self::NativeBridge, Language::English) => "NativeBridge",
             (Self::PythonOnly, Language::English) => "Python",
-            (Self::Auto, Language::Turkish) => "Otomatik (Rust -> Python)",
-            (Self::RustOnly, Language::Turkish) => "Rust (Yerel)",
+            (Self::Auto, Language::Turkish) => "Otomatik (NativeBridge -> Python)",
+            (Self::NativeBridge, Language::Turkish) => "NativeBridge",
             (Self::PythonOnly, Language::Turkish) => "Python",
         }
     }
@@ -210,7 +211,7 @@ impl Default for CopierConfig {
             state_dir: ".".to_string(),
             verbose: true,
             language: Language::English,
-            bridge_mode: BridgeMode::Auto,
+            bridge_mode: BridgeMode::NativeBridge,
         }
     }
 }
@@ -356,4 +357,18 @@ pub struct CopierSnapshotView {
     pub master_orders_count: usize,
     pub active_copied_count: usize,
     pub rows: Vec<PositionViewRow>,
+}
+
+#[cfg(test)]
+mod bridge_mode_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_native_bridge_and_legacy_loads() {
+        assert_eq!(BridgeMode::default(), BridgeMode::NativeBridge);
+        assert_eq!(CopierConfig::default().bridge_mode, BridgeMode::NativeBridge);
+        for legacy in ["\"RustOnly\"", "\"rust_only\""] {
+            assert_eq!(serde_json::from_str::<BridgeMode>(legacy).unwrap(), BridgeMode::NativeBridge);
+        }
+    }
 }

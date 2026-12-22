@@ -209,7 +209,7 @@ impl AdvancedMetaApp {
         egui::Image::new(egui::include_image!("../../assets/icons/drawings/transparency.svg"))
             .tint(fg)
             .paint_at(ui, egui::Rect::from_center_size(resp.rect.center(), egui::vec2(19.0, 19.0)));
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, tip));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, tip));
         if resp.clicked() {
             overlay = overlay.toggled();
         }
@@ -479,6 +479,33 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if !egui::Popup::is_any_open(ctx)
+            && self.symbol_search.is_none()
+            && self.timeframe_search.is_none()
+            && (self.show_restricted_disclaimer
+                || self.show_algo_trading_warning
+                || self.show_restricted_warning
+                || self.show_order_window
+                || self.show_settings_modal
+                || self.show_about_modal)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.show_restricted_disclaimer {
+                self.show_restricted_disclaimer = false;
+                self.restricted_mode = true;
+            } else if self.show_algo_trading_warning {
+                self.show_algo_trading_warning = false;
+            } else if self.show_restricted_warning {
+                self.show_restricted_warning = false;
+            } else if self.show_order_window {
+                self.show_order_window = false;
+            } else if self.show_settings_modal {
+                self.show_settings_modal = false;
+            } else if self.show_about_modal {
+                self.show_about_modal = false;
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() || self.open_symbol_search_on_type(ctx) {
             return;
         }

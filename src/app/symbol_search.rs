@@ -150,7 +150,6 @@ impl AdvancedMetaApp {
             || self.show_about_modal
             || self.show_settings_modal
             || self.show_order_window
-            || self.show_copy_trader_window
             || egui::Popup::is_any_open(ctx)
         {
             return self.symbol_search.is_some() || self.timeframe_search.is_some();

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -14,7 +14,7 @@ use eframe::egui;
 
 use crate::indicators::bar_bucket_time;
 use crate::mt5_pipe::{
-    pipe_exists_in_namespace, resolve_mt5_pipe_name, resolve_symbol_for_account, round_to_digits,
+    pipe_exists_in_namespace, resolve_symbol_for_account, round_to_digits,
     timeframe_to_mt5_code, DirectMt5Client, MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT,
     ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT, ORDER_TYPE_SELL_STOP, POS_TYPE_BUY, POS_TYPE_SELL,
 };
@@ -28,7 +28,7 @@ const EMBEDDED_WORKER_PY: &str = include_str!("../python/mt5_worker.py");
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Mt5TerminalInfo {
     pub terminal_id: String,
     pub exe_path: String,
@@ -94,7 +94,125 @@ pub fn discover_mt5_terminals() -> Vec<Mt5TerminalInfo> {
         }
     }
 
+    if let Some(custom_root) = appdata_terminals_root() {
+        if let Ok(entries) = fs::read_dir(&custom_root) {
+            for entry in entries.flatten() {
+                let dir = entry.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let exe = dir.join("terminal64.exe");
+                if exe.is_file() {
+                    let exe_str = exe.display().to_string();
+                    let key = exe_str.to_lowercase();
+                    if seen_exes.insert(key) {
+                        let label = entry.file_name().to_string_lossy().to_string();
+                        found.push(Mt5TerminalInfo {
+                            terminal_id: format!("appdata:{label}"),
+                            exe_path: exe_str,
+                            label,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     found
+}
+
+/// Root folder in `%APPDATA%` where user-created multi-account MT5 copies live.
+pub fn appdata_terminals_root() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|appdata| PathBuf::from(appdata).join("AdvancedMetaUI").join("Terminals"))
+}
+
+/// Picks the default MetaTrader 5 installation directory containing `terminal64.exe`.
+pub fn default_mt5_source_dir(terminals: &[Mt5TerminalInfo], selected: &str) -> Option<PathBuf> {
+    let custom_root = appdata_terminals_root().map(|p| p.to_string_lossy().to_lowercase());
+    let is_custom = |dir: &Path| {
+        custom_root
+            .as_ref()
+            .is_some_and(|r| dir.to_string_lossy().to_lowercase().starts_with(r))
+    };
+    for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env_var) {
+            let candidate = PathBuf::from(base).join("MetaTrader 5");
+            if candidate.join("terminal64.exe").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if !selected.trim().is_empty() {
+        if let Some(parent) = Path::new(selected.trim()).parent() {
+            if parent.join("terminal64.exe").is_file() && !is_custom(parent) {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(t) = terminals.iter().find(|t| {
+        Path::new(&t.exe_path)
+            .parent()
+            .is_some_and(|p| p.join("terminal64.exe").is_file() && !is_custom(p))
+    }) {
+        return Path::new(&t.exe_path).parent().map(Path::to_path_buf);
+    }
+    terminals
+        .iter()
+        .find_map(|t| Path::new(&t.exe_path).parent().filter(|p| p.join("terminal64.exe").is_file()).map(Path::to_path_buf))
+}
+
+/// Copies `terminal64.exe`, `MetaEditor64.exe`, and `metatester64.exe` from `source_dir`
+/// into `dest_root/<folder_name>`.
+pub fn create_mt5_account_copy_in(
+    source_dir: &Path,
+    dest_root: &Path,
+    folder_name: &str,
+) -> Result<Mt5TerminalInfo, String> {
+    let clean: String = folder_name
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') && !c.is_control())
+        .collect();
+    let clean = clean.trim().trim_end_matches('.').to_string();
+    if clean.is_empty() {
+        return Err("Enter a valid account folder name.".to_string());
+    }
+    let src_term = source_dir.join("terminal64.exe");
+    if !src_term.is_file() {
+        return Err(format!("terminal64.exe not found in {}", source_dir.display()));
+    }
+    let dest_dir = dest_root.join(&clean);
+    let dest_term = dest_dir.join("terminal64.exe");
+    if dest_term.exists() {
+        return Err(format!("Account folder already exists: {}", dest_dir.display()));
+    }
+    fs::create_dir_all(&dest_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dest_dir.display()))?;
+    fs::copy(&src_term, &dest_term)
+        .map_err(|e| format!("Failed to copy terminal64.exe: {e}"))?;
+    for extra in ["MetaEditor64.exe", "metatester64.exe"] {
+        let src_extra = source_dir.join(extra);
+        if src_extra.is_file() {
+            fs::copy(&src_extra, dest_dir.join(extra))
+                .map_err(|e| format!("Failed to copy {extra}: {e}"))?;
+        }
+    }
+    Ok(Mt5TerminalInfo {
+        terminal_id: format!("appdata:{clean}"),
+        exe_path: dest_term.display().to_string(),
+        label: clean,
+    })
+}
+
+/// Creates a new multi-account MT5 copy inside `%APPDATA%\AdvancedMetaUI\Terminals\<folder_name>`.
+pub fn create_mt5_account_copy(
+    source_dir: &Path,
+    folder_name: &str,
+) -> Result<Mt5TerminalInfo, String> {
+    let root = appdata_terminals_root()
+        .ok_or_else(|| "APPDATA environment variable is not set.".to_string())?;
+    create_mt5_account_copy_in(source_dir, &root, folder_name)
 }
 
 pub fn resolve_worker_script_path() -> Result<PathBuf, std::io::Error> {
@@ -209,6 +327,74 @@ fn send_cmd_to_python(stdin: &mut std::process::ChildStdin, cmd: &DriverCommand)
     stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
 }
 
+/// True once per terminal path (and only if the exe exists): the launch-once guard.
+fn should_launch_terminal(launched: &mut HashSet<PathBuf>, exe: &std::path::Path) -> bool {
+    exe.is_file() && launched.insert(exe.to_path_buf())
+}
+
+static LAUNCHED_TERMINALS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+/// Starts `terminal64.exe` (normal GUI window) if its pipe is not open and we have not
+/// launched it yet this session; the 2s probe loop then connects once MT5 has booted.
+/// Returns true if this call just spawned the terminal (it is still booting).
+/// Terminals to auto-launch alongside the main one: non-empty, de-duplicated (case-insensitive),
+/// and only for bridges that talk to MT5 over its named pipe.
+pub(crate) fn startup_launch_exes<S: AsRef<str>>(
+    mode: BridgeMode,
+    main_exe: &str,
+    extras: &[S],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if !matches!(mode, BridgeMode::NativeBridge | BridgeMode::Auto) {
+        return out;
+    }
+    for e in std::iter::once(main_exe).chain(extras.iter().map(|s| s.as_ref())) {
+        let e = e.trim();
+        if !e.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(e)) {
+            out.push(e.to_string());
+        }
+    }
+    out
+}
+
+/// Launches every enabled extra terminal (the main one is handled by the worker probe loop).
+pub(crate) fn launch_extra_terminals<S: AsRef<str>>(mode: BridgeMode, extras: &[S]) {
+    for exe in startup_launch_exes(mode, "", extras) {
+        ensure_mt5_launched(&exe);
+    }
+}
+
+pub(crate) fn ensure_mt5_launched(exe: &str) -> bool {
+    let exe = exe.trim();
+    if exe.is_empty() || pipe_exists_in_namespace(exe) {
+        return false;
+    }
+    let path = PathBuf::from(exe);
+    let mut guard = LAUNCHED_TERMINALS.lock().unwrap_or_else(|e| e.into_inner());
+    if !should_launch_terminal(guard.get_or_insert_with(HashSet::new), &path) {
+        return false;
+    }
+    eprintln!("Launching MetaTrader 5: {exe}");
+    let mut cmd = Command::new(&path);
+    if let Some(dir) = path.parent() {
+        cmd.current_dir(dir);
+    }
+    match cmd.spawn() {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("Failed to launch MetaTrader 5 ({exe}): {e}");
+            false
+        }
+    }
+}
+
+fn terminal_ready_for_data(acct_login: i64, term_connected: bool) -> Result<(), String> {
+    if !term_connected || acct_login <= 0 {
+        return Err("MetaTrader 5 is still connecting to the trade server...".to_string());
+    }
+    Ok(())
+}
+
 fn try_connect_rust_primary(
     target_exe: &str,
     terminals: &[Mt5TerminalInfo],
@@ -233,6 +419,7 @@ fn try_connect_rust_primary(
                 Ok(()) => {
                     let acct = client.fetch_account_info()?;
                     let term = client.fetch_terminal_info()?;
+                    terminal_ready_for_data(acct.login, term.connected)?;
                     let all_syms = client.list_symbols().unwrap_or_default();
                     let visible: Vec<String> = all_syms.iter().take(250).cloned().collect();
                     let data_path = term.data_path.clone();
@@ -952,7 +1139,8 @@ impl WorkerBridge {
                         ctx.request_repaint();
                         ActiveBridge::Python
                     }
-                    BridgeMode::RustOnly | BridgeMode::Auto => {
+                    BridgeMode::NativeBridge | BridgeMode::Auto => {
+                        let just_launched = ensure_mt5_launched(target_exe);
                         match try_connect_rust_primary(target_exe, &terminals) {
                             Ok((mut c, connected_exe, dpath, hello, all_syms)) => {
                                 *fb_reported = false;
@@ -979,8 +1167,10 @@ impl WorkerBridge {
                                 ActiveBridge::Rust
                             }
                             Err(err) => {
-                                if mode_now == BridgeMode::Auto {
-                                    if !*fb_reported {
+                                let still_booting = just_launched
+                                    || err.starts_with("MetaTrader 5 is still connecting");
+                                if mode_now == BridgeMode::Auto && !still_booting {
+                                    if !*fb_reported && !just_launched {
                                         *fb_reported = true;
                                         let _ = event_tx.send(DriverEvent::Error {
                                             request_id: String::new(),
@@ -1029,10 +1219,13 @@ impl WorkerBridge {
                                         terminal_path: target_exe.to_string(),
                                         active_bridge: ActiveBridge::None,
                                     });
-                                    let _ = event_tx.send(DriverEvent::Error {
-                                        request_id: String::new(),
-                                        message: format!("RustOnly pipe failed: {err}"),
-                                    });
+                                    // MT5 was just spawned or is still connecting: stay quiet.
+                                    if !still_booting {
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id: String::new(),
+                                            message: format!("NativeBridge pipe failed: {err}"),
+                                        });
+                                    }
                                     ctx.request_repaint();
                                     ActiveBridge::None
                                 }
@@ -1129,23 +1322,22 @@ impl WorkerBridge {
                     }
                 }
 
-                if (bridge_mode == BridgeMode::RustOnly || bridge_mode == BridgeMode::Auto)
+                if (bridge_mode == BridgeMode::NativeBridge || bridge_mode == BridgeMode::Auto)
                     && rust_client.is_none()
-                    && last_rust_probe.elapsed() >= Duration::from_secs(2)
+                    && last_rust_probe.elapsed() >= Duration::from_secs(1)
                 {
                     last_rust_probe = Instant::now();
                     let resolved_exe = resolve_rust_target_exe(&target_terminal, &terminals);
                     let pipe_ready = if !resolved_exe.is_empty() {
-                        resolve_mt5_pipe_name(&resolved_exe)
-                            .map(|p| pipe_exists_in_namespace(&p))
-                            .unwrap_or(false)
+                        pipe_exists_in_namespace(&resolved_exe)
                     } else {
-                        terminals.iter().any(|t| {
-                            resolve_mt5_pipe_name(&t.exe_path)
-                                .map(|p| pipe_exists_in_namespace(&p))
-                                .unwrap_or(false)
-                        })
+                        terminals
+                            .iter()
+                            .any(|t| pipe_exists_in_namespace(&t.exe_path))
                     };
+                    if !pipe_ready {
+                        ensure_mt5_launched(&resolved_exe);
+                    }
                     if pipe_ready {
                         let _ = activate_bridge(
                             bridge_mode,
@@ -1373,7 +1565,9 @@ impl WorkerBridge {
                                     .and_local_timezone(chrono::Local)
                                     .single()
                                     .unwrap_or(now_dt);
-                                midnight.timestamp()
+                                // MT5 filters on server-clock stamps; pad a day either side of the
+                                // offset and let the caller keep only deals of its local day.
+                                midnight.timestamp() - 86_400
                             } else {
                                 (now_dt - chrono::Duration::days(i64::from(days.max(1)))).timestamp()
                             };
@@ -1705,6 +1899,24 @@ impl WorkerBridge {
                                             items: Vec::new(),
                                         });
                                     }
+                                    DriverCommand::PlaceOrder {
+                                        request_id,
+                                        price,
+                                        volume,
+                                        ..
+                                    } => {
+                                        let _ = event_tx.send(DriverEvent::TradeResult {
+                                            request_id,
+                                            ok: false,
+                                            retcode: 0,
+                                            deal: 0,
+                                            order: 0,
+                                            price,
+                                            volume,
+                                            comment: "MT5 IPC pipe is not connected.".into(),
+                                        });
+                                        ctx.request_repaint();
+                                    }
                                     _ => {}
                                 }
                             }
@@ -1980,6 +2192,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_once_guard_and_target_resolution() {
+        let exe = std::env::temp_dir().join(format!("amui_fake_{}.exe", std::process::id()));
+        fs::write(&exe, b"x").unwrap();
+        let mut set = HashSet::new();
+        assert!(should_launch_terminal(&mut set, &exe));
+        assert!(!should_launch_terminal(&mut set, &exe));
+        let _ = fs::remove_file(&exe);
+        assert!(!should_launch_terminal(&mut set, &exe.with_extension("missing")));
+
+        let t = Mt5TerminalInfo { exe_path: "C:/a/terminal64.exe".into(), ..Default::default() };
+        assert_eq!(resolve_rust_target_exe("  C:/b/terminal64.exe ", &[t.clone()]), "C:/b/terminal64.exe");
+        assert_eq!(resolve_rust_target_exe("", &[t]), "C:/a/terminal64.exe");
+        assert_eq!(resolve_rust_target_exe("", &[]), "");
+    }
+
+    #[test]
+    fn startup_launch_exes_dedupes_and_respects_mode() {
+        let extras = ["C:/b/terminal64.exe", " c:/A/terminal64.exe ", "", "C:/b/TERMINAL64.exe"];
+        let got = startup_launch_exes(BridgeMode::Auto, "C:/a/terminal64.exe", &extras);
+        assert_eq!(got, vec!["C:/a/terminal64.exe", "C:/b/terminal64.exe"]);
+        assert_eq!(startup_launch_exes(BridgeMode::NativeBridge, "", &extras).len(), 2);
+        assert!(startup_launch_exes(BridgeMode::PythonOnly, "C:/a/terminal64.exe", &extras).is_empty());
+    }
+
+    #[test]
+    fn create_mt5_account_copy_copies_executables_and_rejects_duplicates() {
+        let base = std::env::temp_dir().join(format!("amui_mt5_copy_test_{}", std::process::id()));
+        let src = base.join("src_mt5");
+        let dest_root = base.join("appdata_terminals");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&src).unwrap();
+        for f in ["terminal64.exe", "MetaEditor64.exe", "metatester64.exe"] {
+            fs::write(src.join(f), b"stub").unwrap();
+        }
+
+        let info = create_mt5_account_copy_in(&src, &dest_root, "Account 2").unwrap();
+        assert_eq!(info.label, "Account 2");
+        assert!(dest_root.join("Account 2").join("terminal64.exe").is_file());
+        assert!(dest_root.join("Account 2").join("MetaEditor64.exe").is_file());
+        assert!(dest_root.join("Account 2").join("metatester64.exe").is_file());
+        assert!(create_mt5_account_copy_in(&src, &dest_root, "Account 2").is_err());
+        assert!(create_mt5_account_copy_in(&src, &dest_root, "   ").is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn aggregate_bars_to_timeframe_handles_custom_buckets() {
         let bar = |time: i64, price: f64| BarItem {
             time,
@@ -2060,5 +2319,13 @@ mod tests {
         assert_eq!(bars.len(), 10);
         assert_eq!(bars[0].time, base);
         assert_eq!(bars[9].time, base + 9 * 2700);
+    }
+
+    #[test]
+    fn terminal_ready_requires_connected_and_login() {
+        assert!(terminal_ready_for_data(0, true).is_err());
+        assert!(terminal_ready_for_data(12345, false).is_err());
+        assert!(terminal_ready_for_data(0, false).is_err());
+        assert!(terminal_ready_for_data(12345, true).is_ok());
     }
 }

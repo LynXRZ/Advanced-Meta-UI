@@ -100,6 +100,38 @@ fn net(d: &HistoryDealItem) -> f64 {
     d.profit + d.commission + d.swap
 }
 
+/// Combines same-day entry (`IN`) commission deals into their matching closing trade (`position_id > 0`)
+/// so the day-details list shows net PnL per trade instead of a separate commission line.
+fn day_trade_rows<'a>(deals: &[&'a HistoryDealItem]) -> Vec<(&'a HistoryDealItem, f64)> {
+    let mut entry_by_pos: HashMap<u64, f64> = HashMap::new();
+    let mut has_closing: HashSet<u64> = HashSet::new();
+    for &d in deals {
+        if d.position_id == 0 {
+            continue;
+        }
+        if d.entry == "IN" {
+            *entry_by_pos.entry(d.position_id).or_insert(0.0) += net(d);
+        } else {
+            has_closing.insert(d.position_id);
+        }
+    }
+    let mut sorted: Vec<&'a HistoryDealItem> = deals.to_vec();
+    sorted.sort_by_key(|d| d.time);
+    let mut rows = Vec::with_capacity(sorted.len());
+    for d in sorted {
+        if d.entry == "IN" && d.position_id > 0 && has_closing.contains(&d.position_id) {
+            continue;
+        }
+        let extra = if d.entry != "IN" && d.position_id > 0 {
+            entry_by_pos.remove(&d.position_id).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        rows.push((d, net(d) + extra));
+    }
+    rows
+}
+
 #[derive(Default)]
 struct Day<'a> {
     net: f64,
@@ -343,9 +375,9 @@ fn card(ui: &mut egui::Ui, color: Color32, label: &str, value: String, note: Str
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(label).size(10.0).color(pal.muted_fg));
+            ui.label(RichText::new(label).size(12.0).color(pal.muted_fg));
             ui.label(RichText::new(value).size(18.0).strong().color(color));
-            ui.label(RichText::new(note).size(10.0).color(pal.muted_fg));
+            ui.label(RichText::new(note).size(12.0).color(pal.muted_fg));
         });
 }
 
@@ -381,6 +413,29 @@ impl AdvancedMetaApp {
             from_ts: from - 2 * 86_400,
             to_ts: to + 2 * 86_400,
         });
+    }
+
+    pub(super) fn current_month_live_net(&self) -> Option<f64> {
+        let today = Local::now().date_naive();
+        let current = (today.year(), today.month());
+        let month = self.agenda.month.unwrap_or(current);
+        let cached = self
+            .agenda
+            .cache
+            .get(&month)
+            .map(|c| c.deals.as_slice())
+            .unwrap_or(&[]);
+        let (_, sum) = aggregate(
+            self.history_deals.iter().chain(cached),
+            month,
+            self.news_state.server_offset,
+        );
+        let floating = live_floating(&self.positions, month, today);
+        if sum.trades == 0 && floating.is_none() {
+            None
+        } else {
+            Some(sum.live_net(floating))
+        }
     }
 
     pub(super) fn render_right_agenda(&mut self, ui: &mut egui::Ui) {
@@ -449,7 +504,7 @@ impl AdvancedMetaApp {
             });
             ui.label(
                 RichText::new(format!("{}: {} / {}: {}", s.win_days, sum.win_days, s.loss_days, sum.loss_days))
-                    .size(10.0)
+                    .size(12.0)
                     .color(pal.muted_fg),
             );
             ui.add_space(6.0);
@@ -458,7 +513,7 @@ impl AdvancedMetaApp {
             const GAP: f32 = 3.0;
             let cell_w = ((ui.available_width() - 6.0 * GAP) / 7.0).floor().max(10.0);
             let cell = egui::vec2(cell_w, (cell_w * 0.95).clamp(30.0, 48.0));
-            let font = FontId::proportional((cell_w * 0.24).clamp(8.0, 11.0));
+            let font = FontId::proportional((cell_w * 0.24).clamp(10.0, 12.5));
             ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
             ui.horizontal(|ui| {
                 for name in s.weekdays {
@@ -521,7 +576,7 @@ impl AdvancedMetaApp {
                             }
                             None => date.to_string(),
                         };
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
                         if resp.on_hover_text(tip).clicked() {
                             selected = Some(date);
                         }
@@ -543,24 +598,28 @@ impl AdvancedMetaApp {
                     let realized = money(day.map_or(0.0, |d| d.net), hidden);
                     ui.label(
                         RichText::new(format!("{}: {realized} · {}: {}", s.realized, s.floating, money(f, hidden)))
-                            .size(10.0)
+                            .size(11.5)
                             .color(pal.muted_fg),
                     );
                 }
                 ui.separator();
-                let mut deals = day.map(|d| d.deals.clone()).unwrap_or_default();
-                deals.sort_by_key(|d| d.time);
-                if deals.is_empty() {
+                let deals = day.map(|d| d.deals.as_slice()).unwrap_or(&[]);
+                let rows = day_trade_rows(deals);
+                if rows.is_empty() {
                     ui.colored_label(pal.muted_fg, s.no_trades);
                 }
-                for d in deals {
+                for (d, trade_pnl) in rows {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&d.symbol).strong().size(11.0));
                         ui.label(
-                            RichText::new(format!("{} {}", d.deal_type, d.entry)).size(10.0).color(pal.muted_fg),
+                            RichText::new(format!("{} {}", d.deal_type, d.entry)).size(11.5).color(pal.muted_fg),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(money(net(d), hidden)).size(11.0).color(pnl_color(net(d), &pal)));
+                            ui.label(
+                                RichText::new(money(trade_pnl, hidden))
+                                    .size(11.0)
+                                    .color(pnl_color(trade_pnl, &pal)),
+                            );
                         });
                     });
                 }
@@ -683,6 +742,29 @@ mod tests {
         // Open positions with nothing closed today still show on today's cell.
         let tomorrow = today.succ_opt().unwrap();
         assert_eq!(day_pnl(&days, tomorrow, tomorrow, Some(-4.0)), Some(-4.0));
+    }
+
+    #[test]
+    fn day_trade_rows_merges_entry_commission_into_closing_trade() {
+        let mut entry = deal(1, (2026, 3, 10), "BUY", "IN", 0.0);
+        entry.position_id = 777;
+        entry.commission = -3.5;
+        entry.swap = 0.0;
+        let mut exit = deal(2, (2026, 3, 10), "SELL", "OUT", 50.0);
+        exit.position_id = 777;
+        exit.commission = 0.0;
+        exit.swap = 0.0;
+        let mut orphan_in = deal(3, (2026, 3, 10), "BUY", "IN", 0.0);
+        orphan_in.position_id = 888;
+        orphan_in.commission = -2.0;
+        orphan_in.swap = 0.0;
+
+        let rows = day_trade_rows(&[&entry, &exit, &orphan_in]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0.ticket, 2);
+        assert!((rows[0].1 - 46.5).abs() < 1e-9);
+        assert_eq!(rows[1].0.ticket, 3);
+        assert!((rows[1].1 - (-2.0)).abs() < 1e-9);
     }
 
     #[test]
