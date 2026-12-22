@@ -370,6 +370,7 @@ pub struct ChartParams<'a> {
     pub bars: &'a [BarItem],
     pub latest_tick: Option<&'a TickItem>,
     pub server_now_sec: i64,
+    pub server_offset: i64,
     pub positions: &'a [PositionItem],
     pub orders: &'a [OrderItem],
     pub history_deals: &'a [HistoryDealItem],

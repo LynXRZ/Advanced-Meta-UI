@@ -16,7 +16,7 @@ use crate::toolbox::{AlarmDisplay, PriceAlert};
 
 use super::geometry::{
     bar_time_signed, bar_x_signed, draw_dashed_hline, draw_dashed_segment, draw_styled_hline,
-    fmt_axis_time, fmt_price, nice_step,
+    fmt_axis_time_local, fmt_price, nice_step,
 };
 use super::{AlarmDragState, ChartStyle, TradeDragKind, TradeDragState};
 
@@ -92,6 +92,7 @@ pub(crate) fn draw_time_grid(
     left_idx_f: f32,
     bars: &[BarItem],
     timeframe: Timeframe,
+    server_offset: i64,
     show_grid: bool,
     pal: &ThemePalette,
     lang: Language,
@@ -117,7 +118,7 @@ pub(crate) fn draw_time_grid(
                     painter.text(
                         Pos2::new(x, plot_rect.max.y + 12.0),
                         Align2::CENTER_CENTER,
-                        fmt_axis_time(ts, timeframe, lang),
+                        fmt_axis_time_local(ts, timeframe, lang, server_offset),
                         FontId::monospace(10.0),
                         text_muted,
                     );

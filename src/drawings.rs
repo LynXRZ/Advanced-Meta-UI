@@ -2699,6 +2699,7 @@ pub struct TradeSetupDisplaySpec {
     pub volume_max: f64,
     pub volume_step: f64,
     pub hide_sensitive: bool,
+    pub server_offset: i64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3086,12 +3087,24 @@ fn render_geometry(
                     ls,
                 );
                 if show_axis_badges {
-                    if let Some(dt) = chrono::DateTime::from_timestamp(*time, 0) {
-                        let lbl = if xf.timeframe.seconds() >= 86400 {
-                            dt.format("%Y-%m-%d").to_string()
+                    let utc_ts = *time - setup_spec.map_or(0, |s| s.server_offset);
+                    let dt_fmt = {
+                        use chrono::TimeZone;
+                        let fmt_str = if xf.timeframe.seconds() >= 86400 {
+                            "%Y-%m-%d"
                         } else {
-                            dt.format("%m-%d %H:%M").to_string()
+                            "%m-%d %H:%M"
                         };
+                        chrono::Local
+                            .timestamp_opt(utc_ts, 0)
+                            .single()
+                            .map(|dt| dt.format(fmt_str).to_string())
+                            .or_else(|| {
+                                chrono::DateTime::from_timestamp(utc_ts, 0)
+                                    .map(|dt| dt.format(fmt_str).to_string())
+                            })
+                    };
+                    if let Some(lbl) = dt_fmt {
                         let badge = Rect::from_min_max(
                             Pos2::new(x - 42.0, xf.plot_rect.max.y + 2.0),
                             Pos2::new(x + 42.0, full_rect.max.y - 2.0),
