@@ -1,6 +1,6 @@
 # Advanced Meta UI
 
-![version](https://img.shields.io/badge/version-v0.1.2--Alpha-orange)
+![version](https://img.shields.io/badge/version-v0.1.2.2--Alpha-orange)
 ![platform](https://img.shields.io/badge/platform-Windows-blue)
 ![rust](https://img.shields.io/badge/Rust-eframe%20%2F%20egui-b7410e)
 ![license](https://img.shields.io/badge/license-Apache--2.0-green)
