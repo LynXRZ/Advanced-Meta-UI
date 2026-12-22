@@ -474,6 +474,7 @@ fn run_multi_loop(
     let mut sym_meta: HashMap<(String, String), (i32, f64)> = HashMap::new();
     let mut sltp_retry: HashMap<(String, i64), SltpRetryState> = HashMap::new();
     let mut ord_retry: HashMap<(String, i64), OrdRetryState> = HashMap::new();
+    let mut tracked_linked_pos: HashMap<(String, i64), TrackedLinkedPosition> = HashMap::new();
     let mut skip_auto_sltp_until = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(5);
     let mut last_fast_sync = Instant::now() - Duration::from_secs(1);
@@ -1241,6 +1242,13 @@ fn run_multi_loop(
                     &mut sltp_retry,
                     &event_tx,
                 );
+                let any_pos_closed = sync_linked_positions_close(
+                    &mut pipes,
+                    &comment_links,
+                    &sync_cfg,
+                    &mut tracked_linked_pos,
+                    &event_tx,
+                );
                 let any_ord_synced = sync_linked_orders_sltp(
                     &mut pipes,
                     &comment_links,
@@ -1249,7 +1257,7 @@ fn run_multi_loop(
                     &mut ord_retry,
                     &event_tx,
                 );
-                if any_pos_synced || any_ord_synced {
+                if any_pos_synced || any_pos_closed || any_ord_synced {
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
                 }
             }
@@ -1329,6 +1337,13 @@ fn run_multi_loop(
                     &mut sltp_retry,
                     &event_tx,
                 );
+                let any_pos_closed = sync_linked_positions_close(
+                    &mut pipes,
+                    &comment_links,
+                    &sync_cfg,
+                    &mut tracked_linked_pos,
+                    &event_tx,
+                );
                 let any_ord_synced = sync_linked_orders_sltp(
                     &mut pipes,
                     &comment_links,
@@ -1337,7 +1352,7 @@ fn run_multi_loop(
                     &mut ord_retry,
                     &event_tx,
                 );
-                if any_changed || any_pos_synced || any_ord_synced {
+                if any_changed || any_pos_synced || any_pos_closed || any_ord_synced {
                     let auto_confirmed = discover_auto_matches(
                         &pipes,
                         &comment_links,
@@ -1384,6 +1399,15 @@ struct OrdRetryState {
     last_live_price: f64,
     last_live_sl: f64,
     last_live_tp: f64,
+    fail_count: u8,
+    last_attempt: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedLinkedPosition {
+    primary_exe_lower: String,
+    primary_ticket: i64,
+    primary_pos_id: i64,
     fail_count: u8,
     last_attempt: Instant,
 }
@@ -1652,6 +1676,176 @@ fn sync_linked_positions_sltp(
     if !logs.is_empty() {
         let _ = event_tx.send(MultiEvent::BatchLog {
             title: "Auto SL/TP Sync".to_string(),
+            results: logs,
+        });
+    }
+    any_ok
+}
+
+fn sync_linked_positions_close(
+    pipes: &mut [ManagedPipe],
+    comment_links: &HashMap<String, Vec<LinkedEntry>>,
+    sync_cfg: &SyncConfigState,
+    tracked: &mut HashMap<(String, i64), TrackedLinkedPosition>,
+    event_tx: &mpsc::Sender<MultiEvent>,
+) -> bool {
+    let Some(primary_pipe) = pipes
+        .iter()
+        .find(|p| p.state.connected && p.info.exe_path.eq_ignore_ascii_case(&sync_cfg.primary_exe))
+    else {
+        return false;
+    };
+    let primary_exe_lower = sync_cfg.primary_exe.to_lowercase();
+    let primary_positions = primary_pipe.state.positions.clone();
+
+    let mut live_slave_keys: HashSet<(String, i64)> = HashSet::new();
+    let enabled_slave_indices: Vec<usize> = pipes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.state.connected && slot_is_sync_enabled(sync_cfg, &p.info.exe_path))
+        .map(|(i, _)| i)
+        .collect();
+
+    for &slave_idx in &enabled_slave_indices {
+        let exe_l = pipes[slave_idx].info.exe_path.to_lowercase();
+        for sp in &pipes[slave_idx].state.positions {
+            live_slave_keys.insert((exe_l.clone(), sp.ticket));
+        }
+    }
+    tracked.retain(|k, v| v.primary_exe_lower == primary_exe_lower && live_slave_keys.contains(k));
+
+    // Record currently paired positions so an external close on primary (e.g. mobile MT5)
+    // is detected on the next poll and mirrored to the linked slave position(s).
+    for &slave_idx in &enabled_slave_indices {
+        let slave_exe = pipes[slave_idx].info.exe_path.clone();
+        let slave_exe_l = slave_exe.to_lowercase();
+        let slave_positions = &pipes[slave_idx].state.positions;
+        for (mi, si) in pair_positions_for_slave(
+            &sync_cfg.primary_exe,
+            &primary_positions,
+            &slave_exe,
+            slave_positions,
+            comment_links,
+        ) {
+            let mpos = &primary_positions[mi];
+            let spos = &slave_positions[si];
+            tracked
+                .entry((slave_exe_l.clone(), spos.ticket))
+                .and_modify(|e| {
+                    e.primary_ticket = mpos.ticket;
+                    e.primary_pos_id = mpos.pos_id;
+                })
+                .or_insert_with(|| TrackedLinkedPosition {
+                    primary_exe_lower: primary_exe_lower.clone(),
+                    primary_ticket: mpos.ticket,
+                    primary_pos_id: mpos.pos_id,
+                    fail_count: 0,
+                    last_attempt: Instant::now() - Duration::from_secs(10),
+                });
+        }
+    }
+
+    struct PendingClose {
+        slave_idx: usize,
+        exe_lower: String,
+        ticket: i64,
+        symbol: String,
+        pos_type: i32,
+        volume: f64,
+        primary_ticket: i64,
+    }
+
+    let mut pending: Vec<PendingClose> = Vec::new();
+    for &slave_idx in &enabled_slave_indices {
+        let exe_l = pipes[slave_idx].info.exe_path.to_lowercase();
+        for sp in &pipes[slave_idx].state.positions {
+            let key = (exe_l.clone(), sp.ticket);
+            let Some(t) = tracked.get(&key) else {
+                continue;
+            };
+            let still_open_on_primary = primary_positions.iter().any(|p| {
+                p.ticket == t.primary_ticket || (t.primary_pos_id > 0 && p.pos_id == t.primary_pos_id)
+            });
+            if still_open_on_primary {
+                continue;
+            }
+            if t.fail_count >= 3 || (t.fail_count > 0 && t.last_attempt.elapsed() < Duration::from_secs(2)) {
+                continue;
+            }
+            pending.push(PendingClose {
+                slave_idx,
+                exe_lower: exe_l.clone(),
+                ticket: sp.ticket,
+                symbol: sp.symbol.clone(),
+                pos_type: sp.pos_type,
+                volume: sp.volume,
+                primary_ticket: t.primary_ticket,
+            });
+        }
+    }
+
+    if pending.is_empty() {
+        return false;
+    }
+
+    let mut work: Vec<(PendingClose, AnyMt5Client, String)> = Vec::new();
+    for item in pending {
+        if let Some(client) = pipes[item.slave_idx].client.take() {
+            let lbl = pipes[item.slave_idx].state.label.clone();
+            work.push((item, client, lbl));
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+
+    let results: Vec<(PendingClose, AnyMt5Client, String, PipeTradeResult)> = thread::scope(|s| {
+        let mut handles = Vec::with_capacity(work.len());
+        for (item, mut client, lbl) in work {
+            handles.push(s.spawn(move || {
+                let res = client.close_position(
+                    item.ticket,
+                    &item.symbol,
+                    item.pos_type,
+                    item.volume,
+                    30,
+                    MAGIC_MULTI_TRADER,
+                );
+                (item, client, lbl, res)
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    let mut logs = Vec::new();
+    let mut any_ok = false;
+    for (item, client, lbl, res) in results {
+        let idx = item.slave_idx;
+        let key = (item.exe_lower, item.ticket);
+        if res.ok {
+            any_ok = true;
+            pipes[idx].state.positions.retain(|p| p.ticket != item.ticket);
+            tracked.remove(&key);
+        } else if let Some(t) = tracked.get_mut(&key) {
+            t.fail_count = t.fail_count.saturating_add(1);
+            t.last_attempt = Instant::now();
+        }
+        pipes[idx].client = Some(client);
+        logs.push(AccountExecLog {
+            label: lbl,
+            ok: res.ok,
+            message: format_trade_msg(
+                &format!("Sync Close #{}", item.primary_ticket),
+                &item.symbol,
+                None,
+                &res,
+            ),
+        });
+    }
+
+    if !logs.is_empty() {
+        let _ = event_tx.send(MultiEvent::BatchLog {
+            title: "Auto Sync Close".to_string(),
             results: logs,
         });
     }
