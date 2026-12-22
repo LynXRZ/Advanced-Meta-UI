@@ -495,8 +495,12 @@ impl AdvancedMetaApp {
             })
             .collect();
 
-        self.copy_trader_panel
-            .sync_terminals(&self.terminals, &primary_exe, &self.multi_enabled);
+        self.copy_trader_panel.sync_terminals(
+            &self.terminals,
+            &primary_exe,
+            slaves.first().map(String::as_str),
+            &self.multi_enabled,
+        );
         self.copy_trader_panel.restricted = self
             .restricted_mode
             .then(|| self.s().settings.restricted_warning.to_string());
@@ -505,6 +509,7 @@ impl AdvancedMetaApp {
             && self.auto_copy_enabled
             && !self.restricted_mode
             && self.copy_trader_panel.has_valid_pair();
+        self.copy_trader_panel.set_enabled(should_run);
 
         if should_run {
             if !self.copy_trader_panel.is_running() {
@@ -618,6 +623,7 @@ impl AdvancedMetaApp {
                                 self.copy_trader_panel.sync_terminals(
                                     &self.terminals,
                                     &primary_exe,
+                                    None,
                                     &self.multi_enabled,
                                 );
                                 self.multi_bridge.send(MultiCommand::RefreshNow);

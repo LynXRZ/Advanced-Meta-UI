@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.2.2-Alpha-Quick-fix] - 2026-12-22
+
+### Fixed
+- Multi Accounts not copied from metatrader trades.
+- Multi Accounts close sync when closing trades externally (e.g. from mobile).
+
 ## [v0.1.2.2-Alpha] - 2026-12-22
 
 ### Added

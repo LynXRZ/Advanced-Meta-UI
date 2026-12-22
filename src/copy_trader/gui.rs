@@ -250,8 +250,11 @@ impl CopyTraderPanel {
         &mut self,
         terminals: &[crate::worker::Mt5TerminalInfo],
         primary_exe: &str,
+        preferred_slave: Option<&str>,
         multi_enabled: &HashMap<String, bool>,
     ) {
+        let prev_master = self.cfg.master_terminal_path.clone();
+        let prev_copier = self.cfg.copier_terminal_path.clone();
         self.discovered = terminals
             .iter()
             .map(|t| DiscoveredTerminal {
@@ -278,7 +281,9 @@ impl CopyTraderPanel {
             }
         }
 
-        if !has_exe(&self.cfg.copier_terminal_path)
+        if let Some(slave) = preferred_slave.filter(|s| has_exe(s)) {
+            self.cfg.copier_terminal_path = slave.to_string();
+        } else if !has_exe(&self.cfg.copier_terminal_path)
             || self
                 .cfg
                 .copier_terminal_path
@@ -297,6 +302,16 @@ impl CopyTraderPanel {
                 self.cfg.copier_terminal_path.clear();
             }
         }
+
+        let pair_changed = !prev_master.eq_ignore_ascii_case(&self.cfg.master_terminal_path)
+            || !prev_copier.eq_ignore_ascii_case(&self.cfg.copier_terminal_path);
+        if pair_changed && self.is_running() {
+            self.stop();
+        }
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.cfg.enabled = enabled;
     }
 
     pub fn has_valid_pair(&self) -> bool {
@@ -322,6 +337,14 @@ impl CopyTraderPanel {
 
         self.discovered = template.discovered.clone();
         self.restricted = template.restricted.clone();
+        self.cfg.enabled = true;
+        // Give each extra slave its own channel name so state files never collide.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in slave_exe.to_lowercase().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.cfg.channel_name = format!("slave_{h:016x}");
         self.cfg.master_terminal_path = master_exe.to_string();
         self.cfg.copier_terminal_path = slave_exe.to_string();
         self.cfg.lot_mode = template.cfg.lot_mode;
