@@ -57,7 +57,6 @@ const ORDER_FILLING_IOC: u32 = 1;
 const ORDER_FILLING_RETURN: u32 = 2;
 
 const ORDER_TIME_GTC: u32 = 0;
-const ORDER_TIME_SPECIFIED: u32 = 2;
 
 const TRADE_RETCODE_PLACED: i32 = 10008;
 const TRADE_RETCODE_DONE: i32 = 10009;
@@ -126,13 +125,16 @@ pub struct PipeOrder {
     pub sl: f64,
     pub tp: f64,
     pub setup_time: i64,
+    #[allow(dead_code)]
     pub expiration: i64,
+    #[allow(dead_code)]
     pub magic: i64,
     pub comment: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct PipeSymbolInfo {
+    #[allow(dead_code)]
     pub name: String,
     pub digits: i32,
     pub point: f64,
@@ -144,6 +146,7 @@ pub struct PipeSymbolInfo {
     pub filling_mode: i32,
     pub bid: f64,
     pub ask: f64,
+    #[allow(dead_code)]
     pub tick_time: i64,
 }
 
@@ -1947,17 +1950,18 @@ pub enum AnyMt5Client {
 impl AnyMt5Client {
     pub fn fetch_snapshot(
         &mut self,
-    ) -> Result<(PipeAccountInfo, Vec<PipePosition>, Vec<PipeOrder>), String> {
+    ) -> Result<(PipeAccountInfo, bool, Vec<PipePosition>, Vec<PipeOrder>), String> {
         match self {
             AnyMt5Client::Rust(c) => {
                 let a = c.fetch_account_info()?;
+                let term = c.fetch_terminal_info()?;
                 let pos = c.fetch_positions_all()?;
                 let ord = c.fetch_orders_all()?;
-                Ok((a, pos, ord))
+                Ok((a, term.trade_allowed, pos, ord))
             }
             AnyMt5Client::Python(p) => {
-                let (a, _, pos, ord) = p.snapshot()?;
-                Ok((a, pos, ord))
+                let (a, term, pos, ord) = p.snapshot()?;
+                Ok((a, term.trade_allowed, pos, ord))
             }
         }
     }
@@ -2186,8 +2190,8 @@ where
     L: FnMut(String),
 {
     match mode {
-        BridgeMode::RustOnly => {
-            log("Bridge mode RustOnly: connecting native Rust named pipe...".to_string());
+        BridgeMode::NativeBridge => {
+            log("Bridge mode NativeBridge: connecting native Rust named pipe...".to_string());
             let v = try_rust()?;
             Ok((v, ActiveBridge::Rust))
         }
@@ -2295,9 +2299,9 @@ mod tests {
         assert!(logs.iter().any(|l| l.contains("falling back to Python")));
 
         assert!(select_bridge::<&str, _, _, _>(
-            BridgeMode::RustOnly,
+            BridgeMode::NativeBridge,
             || Err("no pipe".to_string()),
-            || panic!("Python must not be called in RustOnly"),
+            || panic!("Python must not be called in NativeBridge"),
             |_| {},
         )
         .is_err());

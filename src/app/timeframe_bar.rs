@@ -46,7 +46,7 @@ impl AdvancedMetaApp {
         // One popup with a fixed id, so it survives removing the button it was opened from.
         if let Some(anchor) = anchor {
             Popup::context_menu(&anchor)
-                .id(egui::Id::new("timeframe_bar_menu"))
+                .id(ui.make_persistent_id("timeframe_bar_menu"))
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| self.render_timeframe_bar_menu(ui));
         }

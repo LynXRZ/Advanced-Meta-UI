@@ -4,8 +4,8 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stro
 
 use crate::drawings::{clip_segment_to_circle, render_all_drawings_in_circle, ChartTransform, DrawingManager};
 use crate::i18n::{
-    chart_alarm_armed_label, chart_alarm_drag_label, chart_alarm_paused_label, chart_auto_pill_label,
-    chart_magnifier_loading, chart_magnifier_no_data, chart_market_closed_label, Language,
+    chart_auto_pill_label, chart_magnifier_loading, chart_magnifier_no_data,
+    chart_market_closed_label, Language,
 };
 use crate::protocol::{
     candle_countdown_seconds, format_candle_countdown, is_market_closed, BarItem, HistoryDealItem,
@@ -18,7 +18,6 @@ use super::geometry::{
     bar_time_signed, bar_x_signed, draw_dashed_hline, draw_dashed_segment, draw_styled_hline,
     fmt_axis_time, fmt_price, nice_step,
 };
-use super::trade_lines::draw_side_pill;
 use super::{AlarmDragState, ChartStyle, TradeDragKind, TradeDragState};
 
 pub(crate) fn draw_axis_borders(painter: &egui::Painter, full_rect: Rect, plot_rect: Rect, pal: &ThemePalette) {
@@ -449,11 +448,6 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     digits: usize,
     price_to_y: FY,
     pal: &ThemePalette,
-    lang: Language,
-    side_t: f32,
-    candle_shapes: &[(Rect, f32)],
-    placed_right: &mut Vec<Rect>,
-    placed_left: &mut Vec<Rect>,
     display: AlarmDisplay,
 ) {
     let line_col = display.line_color.map_or(pal.alarm_line, rgba_to_c32);

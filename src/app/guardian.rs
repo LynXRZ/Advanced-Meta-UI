@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDate, TimeZone};
 use eframe::egui::{self, RichText};
 
 use crate::config::{GuardianConfig, GuardianLimitMode, GuardianMode};
@@ -118,16 +118,34 @@ fn resolve_limit_dollar(mode: GuardianLimitMode, reference_balance: f64) -> f64 
     }
 }
 
-/// Sums the net realized P&L (`profit + commission + swap`) of every closing
-/// deal in `deals`. Treats anything that isn't a pure opening ("IN") entry as
-/// closing (covers MT5's "IN/OUT" partial-close entry too), since only
-/// closing deals carry realized P&L -- opening deals have `profit == 0.0`
-/// anyway, but this stays defensive about it.
-fn sum_net_realized_pnl(deals: &[HistoryDealItem]) -> f64 {
+/// Whether a deal falls on local day `today`. MT5 stamps deals with the broker's
+/// wall clock (`server_offset` seconds ahead of UTC), same as agenda's `local_day`.
+fn deal_is_today(d: &HistoryDealItem, server_offset: i64, today: NaiveDate) -> bool {
+    Local
+        .timestamp_opt(d.time - server_offset, 0)
+        .single()
+        .is_some_and(|t| t.date_naive() == today)
+}
+
+/// Net P&L (`profit + commission + swap`) of the BUY/SELL deals in `deals`,
+/// opening ones included: brokers charge commission on entry, which already
+/// left the balance, so skipping it makes `balance - realized` (the day-start
+/// balance) too high and shows a phantom drawdown. Balance/credit ops are excluded.
+fn sum_net_realized_pnl<'a>(deals: impl IntoIterator<Item = &'a HistoryDealItem>) -> f64 {
     deals
-        .iter()
-        .filter(|d| d.entry != "IN")
+        .into_iter()
+        .filter(|d| matches!(d.deal_type.as_str(), "BUY" | "SELL"))
         .map(|d| d.profit + d.commission + d.swap)
+        .sum()
+}
+
+/// Deposits/withdrawals/credit etc. (everything that isn't BUY/SELL); they move
+/// the balance without being trading P&L, so the day-start balance must back them out.
+fn sum_balance_ops<'a>(deals: impl IntoIterator<Item = &'a HistoryDealItem>) -> f64 {
+    deals
+        .into_iter()
+        .filter(|d| !matches!(d.deal_type.as_str(), "BUY" | "SELL"))
+        .map(|d| d.profit)
         .sum()
 }
 
@@ -353,12 +371,8 @@ impl AdvancedMetaApp {
             self.worker.send(&DriverCommand::GetHistory { request_id, days: 0 });
         }
 
-        if self.guardian_state.day_start_balance.is_none() {
-            self.guardian_state.day_start_balance = self
-                .account
-                .as_ref()
-                .map(|a| a.balance - self.guardian_state.realized_pnl_today);
-        }
+        // day_start_balance is only latched once today's history arrives (handle_guardian_history);
+        // until then readers fall back to the current balance.
 
         self.recompute_guardian_breaches();
         if self.mt5_connected && !self.terminal_switching && self.account.is_some() {
@@ -582,10 +596,13 @@ impl AdvancedMetaApp {
     /// -- those stay owned by the Toolbox's History tab poll.
     pub(super) fn handle_guardian_history(&mut self, deals: Vec<HistoryDealItem>) {
         self.guardian_state.pending_guardian_req_id = None;
-        self.guardian_state.realized_pnl_today = sum_net_realized_pnl(&deals);
+        let offset = self.news_state.server_offset;
+        let today = Local::now().date_naive();
+        let todays = || deals.iter().filter(|d| deal_is_today(d, offset, today));
+        self.guardian_state.realized_pnl_today = sum_net_realized_pnl(todays());
         if let Some(acct) = &self.account {
             self.guardian_state.day_start_balance =
-                Some(acct.balance - self.guardian_state.realized_pnl_today);
+                Some(acct.balance - self.guardian_state.realized_pnl_today - sum_balance_ops(todays()));
         }
         let cooldown_minutes = self.guardian_config.cooldown_minutes.max(1) as u64;
         let now_instant = Instant::now();
@@ -694,7 +711,19 @@ impl AdvancedMetaApp {
         let lang = self.language;
         let s = self.s();
 
-        ui.checkbox(&mut self.guardian_config.enabled, s.guardian.enable_guardian);
+        self.render_trade_match_panel(ui, "tm_guardian", true);
+        let g_status = if self.guardian_config.enabled {
+            Some((s.accounts.copy_active, pal.ok_fg))
+        } else {
+            Some((s.accounts.copy_inactive, pal.muted_fg))
+        };
+        super::main_toggle_switch(
+            ui,
+            &mut self.guardian_config.enabled,
+            s.guardian.enable_guardian,
+            g_status,
+            &pal,
+        );
         ui.horizontal(|ui| {
             ui.label(s.guardian.mode_label);
             if ui
@@ -982,15 +1011,60 @@ mod tests {
     }
 
     #[test]
-    fn sum_net_realized_pnl_mixed_and_excludes_in_entries() {
+    fn sum_net_realized_pnl_includes_entry_commission() {
         let deals = vec![
-            deal(1, "IN", 0.0, -1.0, 0.0),  // opening deal: excluded even though it has a fee
+            deal(1, "IN", 0.0, -1.0, 0.0), // entry fee already left the balance
             deal(2, "OUT", 100.0, -2.0, 0.0),
             deal(3, "OUT", -40.0, -2.0, -0.3),
         ];
-        // IN deal excluded: only -1.0 commission would otherwise count.
-        let expected = (100.0 - 2.0) + (-40.0 - 2.0 - 0.3);
+        let expected = -1.0 + (100.0 - 2.0) + (-40.0 - 2.0 - 0.3);
         assert!((sum_net_realized_pnl(&deals) - expected).abs() < 1e-9);
+    }
+
+    /// Profitable day, open position in profit: drawdown must not be positive.
+    /// Before the fix IN commissions (-$11) were skipped, so day_start was $11 too high.
+    #[test]
+    fn profitable_day_has_no_phantom_drawdown() {
+        let deals = vec![
+            deal(1, "IN", 0.0, -5.0, 0.0),
+            deal(2, "OUT", 30.0, -1.0, 0.0),
+            deal(3, "IN", 0.0, -5.0, 0.0), // position still open
+        ];
+        let realized = sum_net_realized_pnl(&deals); // 19
+        let floating = 8.0;
+        let day_start = 1000.0;
+        let balance = day_start + realized;
+        let equity = balance + floating;
+        let start = balance - realized - sum_balance_ops(&deals);
+        assert!(start - equity <= 0.0);
+        assert!((start - day_start).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deposit_is_excluded_from_pnl_and_backed_out_of_day_start() {
+        let mut dep = deal(9, "IN", 500.0, 0.0, 0.0);
+        dep.deal_type = "BALANCE".into();
+        let deals = vec![dep, deal(2, "OUT", 10.0, 0.0, 0.0)];
+        assert!((sum_net_realized_pnl(&deals) - 10.0).abs() < 1e-9);
+        assert!((sum_balance_ops(&deals) - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn deal_is_today_applies_server_offset() {
+        let today = Local::now().date_naive();
+        let noon = Local
+            .from_local_datetime(&today.and_hms_opt(12, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .timestamp();
+        let offset = 3 * 3600;
+        let mut d = deal(1, "OUT", 1.0, 0.0, 0.0);
+        d.time = noon + offset; // server-stamped noon today
+        assert!(deal_is_today(&d, offset, today));
+        // Yesterday 23:30 local, server-stamped, is already "today" if the offset is ignored.
+        d.time = noon - 12 * 3600 - 1800 + offset;
+        assert!(!deal_is_today(&d, offset, today));
+        assert!(deal_is_today(&d, 0, today) == (Local.timestamp_opt(d.time, 0).unwrap().date_naive() == today));
     }
 
     #[test]

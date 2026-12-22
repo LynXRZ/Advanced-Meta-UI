@@ -8,7 +8,7 @@ use crate::chart::{normalize_split_weights, ChartLayout, ChartStyle, MAX_BAR_SPA
 use crate::drawings::{
     DrawingGeometry, DrawingStyle, DrawingTool, TimeframeVisibility, ToolDrawingDefaults,
 };
-use crate::multi_account::BroadcastLotMode;
+use crate::multi_account::{BroadcastLotMode, ManualTicketLink};
 use crate::protocol::{BridgeMode, Timeframe};
 use crate::theme::{load_theme, AppTheme, CustomThemeConfig};
 use crate::toolbox::ToolboxTab;
@@ -182,6 +182,10 @@ pub enum ChartHoverStyle {
 impl ChartHoverStyle {
     pub const ALL: [ChartHoverStyle; 2] = [ChartHoverStyle::Classic, ChartHoverStyle::Popup];
 
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_chart_hover_deadzone_px() -> f32 {
@@ -391,6 +395,9 @@ pub struct WorkspaceConfig {
     #[serde(default = "default_chart_hover_deadzone_px")]
     pub chart_hover_deadzone_px: f32,
     pub hide_sensitive_info: bool,
+    /// Charting-only mode: blocks every user-initiated open/place/modify/close.
+    #[serde(default = "default_true")]
+    pub restricted_mode: bool,
 
     pub selected_terminal: String,
     pub bridge_mode: BridgeMode,
@@ -399,6 +406,8 @@ pub struct WorkspaceConfig {
     pub multi_copy_enabled: bool,
     pub broadcast_all_accounts: bool,
     pub sync_linked_sltp_close: bool,
+    /// Trade Match System: explicit primary-ticket <-> account-ticket links.
+    pub manual_ticket_links: Vec<ManualTicketLink>,
     pub broadcast_lot_mode: BroadcastLotMode,
 
     pub order_kind: OrderKind,
@@ -460,9 +469,13 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub favorites_bar_vertical: bool,
 
-    /// Whether the detached Copy Trader plugin process should be running; when true,
-    /// it's relaunched minimized-to-tray every time Advanced Meta UI starts.
-    pub copy_trader_activated: bool,
+    /// Whether Multi Accounts automatically copies trades from Primary to enabled secondary accounts.
+    #[serde(default, alias = "copy_trader_activated")]
+    pub auto_copy_enabled: bool,
+    #[serde(default)]
+    pub multi_account_order: Vec<String>,
+    #[serde(default)]
+    pub lock_account_order: bool,
 
     /// Guardian account loss-protection settings (daily loss/drawdown limits, cooldown).
     pub guardian_config: GuardianConfig,
@@ -511,12 +524,14 @@ impl Default for WorkspaceConfig {
             chart_hover_style: ChartHoverStyle::Classic,
             chart_hover_deadzone_px: default_chart_hover_deadzone_px(),
             hide_sensitive_info: false,
+            restricted_mode: true,
             selected_terminal: String::new(),
-            bridge_mode: BridgeMode::Auto,
+            bridge_mode: BridgeMode::NativeBridge,
             multi_enabled: HashMap::new(),
             multi_copy_enabled: true,
             broadcast_all_accounts: true,
             sync_linked_sltp_close: true,
+            manual_ticket_links: Vec::new(),
             broadcast_lot_mode: BroadcastLotMode::SameLot,
             order_kind: OrderKind::Market,
             order_volume: "0.10".into(),
@@ -553,7 +568,9 @@ impl Default for WorkspaceConfig {
             tool_defaults: Default::default(),
             show_favorites_bar: false,
             favorites_bar_vertical: false,
-            copy_trader_activated: false,
+            auto_copy_enabled: false,
+            multi_account_order: Vec::new(),
+            lock_account_order: false,
             guardian_config: GuardianConfig::default(),
             guardian_accounts: HashMap::new(),
             news_source: NewsSource::default(),
@@ -849,6 +866,11 @@ impl WorkspaceConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_default_bridge_is_native() {
+        assert_eq!(WorkspaceConfig::default().bridge_mode, BridgeMode::NativeBridge);
+    }
+
     use super::*;
     use crate::drawings::ChartPoint;
 
@@ -967,12 +989,14 @@ mod tests {
             chart_hover_style: ChartHoverStyle::Popup,
             chart_hover_deadzone_px: 14.0,
             hide_sensitive_info: true,
+            restricted_mode: false,
             selected_terminal: r"C:\MT5_A\terminal64.exe".into(),
-            bridge_mode: BridgeMode::RustOnly,
+            bridge_mode: BridgeMode::NativeBridge,
             multi_enabled,
             multi_copy_enabled: false,
             broadcast_all_accounts: false,
             sync_linked_sltp_close: false,
+            manual_ticket_links: Vec::new(),
             broadcast_lot_mode: BroadcastLotMode::ProportionalEquity,
             order_kind: OrderKind::Limit,
             order_volume: "0.25".into(),
@@ -1015,7 +1039,9 @@ mod tests {
             tool_defaults: Default::default(),
             show_favorites_bar: false,
             favorites_bar_vertical: false,
-            copy_trader_activated: true,
+            auto_copy_enabled: true,
+            multi_account_order: Vec::new(),
+            lock_account_order: false,
             guardian_config: GuardianConfig {
                 enabled: true,
                 mode: GuardianMode::Block,
@@ -1078,7 +1104,7 @@ mod tests {
             Some(1)
         );
         assert_eq!(loaded.selected_terminal, r"C:\MT5_A\terminal64.exe");
-        assert_eq!(loaded.bridge_mode, BridgeMode::RustOnly);
+        assert_eq!(loaded.bridge_mode, BridgeMode::NativeBridge);
         assert_eq!(
             loaded.multi_enabled.get(r"C:\MT5_B\terminal64.exe"),
             Some(&false)
@@ -1109,8 +1135,9 @@ mod tests {
         assert!(loaded.chart_hover_mode);
         assert_eq!(loaded.chart_hover_style, ChartHoverStyle::Popup);
         assert!(loaded.hide_sensitive_info);
+        assert!(!loaded.restricted_mode);
         assert_eq!(loaded.history_days, 90);
-        assert!(loaded.copy_trader_activated);
+        assert!(loaded.auto_copy_enabled);
         assert!(loaded.guardian_config.enabled);
         assert_eq!(loaded.guardian_config.mode, GuardianMode::Block);
         assert!(loaded.guardian_config.daily_loss_enabled);
@@ -1139,6 +1166,19 @@ mod tests {
             let json = serde_json::to_string(&cfg).unwrap();
             let loaded: WorkspaceConfig = serde_json::from_str(&json).unwrap();
             assert_eq!(loaded.news_show_on_chart, value);
+        }
+    }
+
+    #[test]
+    fn restricted_mode_defaults_on_and_roundtrips() {
+        assert!(WorkspaceConfig::default().restricted_mode);
+        let old: WorkspaceConfig = serde_json::from_str("{}").unwrap();
+        assert!(old.restricted_mode);
+        for value in [true, false] {
+            let cfg = WorkspaceConfig { restricted_mode: value, ..Default::default() };
+            let json = serde_json::to_string(&cfg).unwrap();
+            let loaded: WorkspaceConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(loaded.restricted_mode, value);
         }
     }
 

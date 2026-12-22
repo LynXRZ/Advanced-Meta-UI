@@ -253,6 +253,8 @@ fn render_setup_editor(
     };
     let mut place = false;
     let mut delete = false;
+    let mut risk_changed_to: Option<RiskMode> = None;
+    let mut order_type_changed_to: Option<SetupOrderType> = None;
 
     {
         let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) else {
@@ -316,7 +318,10 @@ fn render_setup_editor(
                         (SetupOrderType::Stop, "Stop"),
                     ] {
                         if ui.selectable_label(*order_type == kind, lbl).clicked() {
-                            *order_type = kind;
+                            if *order_type != kind {
+                                *order_type = kind;
+                                order_type_changed_to = Some(kind);
+                            }
                             if kind == SetupOrderType::Market {
                                 if let Some(p) = params
                                     .latest_tick
@@ -338,37 +343,165 @@ fn render_setup_editor(
             .spacing([10.0, 6.0])
             .show(ui, |ui| {
                 ui.label(m.risk_label);
-                ui.horizontal(|ui| {
-                    // Switching units converts the value, so 1% never turns into 1 lot.
-                    let is_pct = risk_mode.is_percent();
-                    if ui.selectable_label(is_pct, "%").clicked() && !is_pct {
-                        let pct = before
-                            .as_ref()
-                            .filter(|_| params.account_equity > 0.0)
-                            .map_or(1.0, |s| s.risk_amount / params.account_equity * 100.0);
-                        *risk_mode = RiskMode::Percent(pct);
+                let prev_risk = *risk_mode;
+                let risk_usd = before
+                    .as_ref()
+                    .map(|s| s.risk_amount)
+                    .or_else(|| risk_mode.resolve_dollar(params.account_equity));
+                let mut pct_val = if let RiskMode::Percent(p) = *risk_mode {
+                    p
+                } else if params.account_equity > 0.0 {
+                    risk_usd.map_or(1.0, |u| u / params.account_equity * 100.0)
+                } else {
+                    1.0
+                };
+                let mut usd_val = if let RiskMode::Dollar(u) = *risk_mode {
+                    u
+                } else {
+                    risk_usd.unwrap_or(10.0)
+                };
+                let mut lot_val = if let RiskMode::Lots(l) = *risk_mode {
+                    l
+                } else {
+                    before.as_ref().map_or(min_lot, |s| s.total_volume)
+                };
+
+                let wheel_delta = |ui: &egui::Ui, resp: &egui::Response| -> f64 {
+                    if !resp.hovered() {
+                        return 0.0;
                     }
-                    let is_usd = matches!(risk_mode, RiskMode::Dollar(_));
-                    if ui.selectable_label(is_usd, "$").clicked() && !is_usd {
-                        *risk_mode =
-                            RiskMode::Dollar(before.as_ref().map_or(10.0, |s| s.risk_amount));
-                    }
-                    let is_lots = matches!(risk_mode, RiskMode::Lots(_));
-                    if ui.selectable_label(is_lots, m.lot).clicked() && !is_lots {
-                        *risk_mode =
-                            RiskMode::Lots(before.as_ref().map_or(min_lot, |s| s.total_volume));
-                    }
-                    let mut val = risk_mode.value();
-                    let drag = egui::DragValue::new(&mut val);
-                    let drag = if matches!(risk_mode, RiskMode::Lots(_)) {
-                        drag.speed(0.01).range(min_lot..=1_000_000.0).fixed_decimals(2)
-                    } else {
-                        drag.speed(0.1).range(0.0..=1_000_000.0).max_decimals(3)
-                    };
-                    if ui.add(drag).changed() {
-                        *risk_mode = risk_mode.with_value(val);
-                    }
+                    let wy: f32 = ui.input(|i| {
+                        i.events
+                            .iter()
+                            .filter_map(|e| match e {
+                                egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                                _ => None,
+                            })
+                            .sum()
+                    });
+                    if wy.abs() > 0.0 { wy.signum() as f64 } else { 0.0 }
+                };
+
+                ui.vertical(|ui| {
+                    egui::Grid::new(("risk_subgrid", setup_id))
+                        .num_columns(3)
+                        .spacing([8.0, 4.0])
+                        .show(ui, |ui| {
+                            let is_pct = risk_mode.is_percent();
+                            if ui.selectable_label(is_pct, "%").clicked() && !is_pct {
+                                *risk_mode = RiskMode::Percent(pct_val);
+                            }
+                            let is_usd = matches!(risk_mode, RiskMode::Dollar(_));
+                            if ui.selectable_label(is_usd, "$").clicked() && !is_usd {
+                                *risk_mode = RiskMode::Dollar(usd_val);
+                            }
+                            let is_lots = matches!(risk_mode, RiskMode::Lots(_));
+                            if ui.selectable_label(is_lots, m.lot).clicked() && !is_lots {
+                                *risk_mode = RiskMode::Lots(lot_val);
+                            }
+                            ui.end_row();
+
+                            // Column 1: %
+                            let fast_drag = ui.input(|i| i.pointer.velocity().x.abs() > 250.0);
+                            let resp_pct = ui.add(
+                                egui::DragValue::new(&mut pct_val)
+                                    .speed(if fast_drag { 0.1 } else { 0.01 })
+                                    .range(0.0..=100.0)
+                                    .fixed_decimals(2)
+                                    .suffix("%"),
+                            );
+                            if resp_pct.hovered() {
+                                let (wy, fast_unit) = ui.input(|i| {
+                                    let mut sum = 0.0_f32;
+                                    let mut fast = false;
+                                    for e in &i.events {
+                                        if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                                            sum += delta.y;
+                                            match unit {
+                                                egui::MouseWheelUnit::Line
+                                                    if delta.y.abs() >= 2.0 =>
+                                                {
+                                                    fast = true;
+                                                }
+                                                egui::MouseWheelUnit::Point
+                                                    if delta.y.abs() >= 80.0 =>
+                                                {
+                                                    fast = true;
+                                                }
+                                                egui::MouseWheelUnit::Page => fast = true,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    (sum, fast)
+                                });
+                                if wy.abs() > 0.0 {
+                                    let now = ui.input(|i| i.time);
+                                    let prev_t_id = resp_pct.id.with("wheel_t");
+                                    let last_t: f64 =
+                                        ui.data(|d| d.get_temp(prev_t_id).unwrap_or(-1.0));
+                                    ui.data_mut(|d| d.insert_temp(prev_t_id, now));
+                                    let fast =
+                                        fast_unit || (last_t >= 0.0 && (now - last_t) < 0.12);
+                                    let step = if fast { 0.1 } else { 0.01 };
+                                    let dir = wy.signum() as f64;
+                                    pct_val = (((pct_val + step * dir) * 100.0).round() / 100.0)
+                                        .clamp(0.0, 100.0);
+                                    *risk_mode = RiskMode::Percent(pct_val);
+                                } else if resp_pct.changed() {
+                                    *risk_mode = RiskMode::Percent(pct_val);
+                                }
+                            } else if resp_pct.changed() {
+                                *risk_mode = RiskMode::Percent(pct_val);
+                            }
+
+                            // Column 2: $
+                            if params.hide_sensitive_info {
+                                ui.label(RichText::new("$•••").color(pal.muted_fg));
+                            } else {
+                                let resp_usd = ui.add(
+                                    egui::DragValue::new(&mut usd_val)
+                                        .speed(0.5)
+                                        .range(0.0..=1_000_000.0)
+                                        .max_decimals(2)
+                                        .prefix("$"),
+                                );
+                                let dir_usd = wheel_delta(ui, &resp_usd);
+                                if dir_usd != 0.0 {
+                                    usd_val = (((usd_val + 1.0 * dir_usd) * 100.0).round() / 100.0)
+                                        .clamp(0.0, 1_000_000.0);
+                                    *risk_mode = RiskMode::Dollar(usd_val);
+                                } else if resp_usd.changed() {
+                                    *risk_mode = RiskMode::Dollar(usd_val);
+                                }
+                            }
+
+                            // Column 3: Lot
+                            if params.hide_sensitive_info {
+                                ui.label(RichText::new("•••").color(pal.muted_fg));
+                            } else {
+                                let resp_lot = ui.add(
+                                    egui::DragValue::new(&mut lot_val)
+                                        .speed(0.01)
+                                        .range(min_lot..=1_000_000.0)
+                                        .fixed_decimals(2),
+                                );
+                                let dir_lot = wheel_delta(ui, &resp_lot);
+                                if dir_lot != 0.0 {
+                                    lot_val = (((lot_val + 0.01 * dir_lot) * 100.0).round() / 100.0)
+                                        .clamp(min_lot, 1_000_000.0);
+                                    *risk_mode = RiskMode::Lots(lot_val);
+                                } else if resp_lot.changed() {
+                                    *risk_mode = RiskMode::Lots(lot_val);
+                                }
+                            }
+                            ui.end_row();
+                        });
+                    ui.add_space(2.0);
                 });
+                if *risk_mode != prev_risk {
+                    risk_changed_to = Some(*risk_mode);
+                }
                 ui.end_row();
 
                 ui.label(m.entry_label);
@@ -485,6 +618,12 @@ fn render_setup_editor(
                 delete = true;
             }
         });
+    }
+    if let Some(mode) = risk_changed_to {
+        state.drawings.save_setup_risk_mode(mode);
+    }
+    if let Some(ot) = order_type_changed_to {
+        state.drawings.save_setup_order_type(ot);
     }
 
     if place {

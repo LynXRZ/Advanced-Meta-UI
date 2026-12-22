@@ -392,16 +392,17 @@ impl AdvancedMetaApp {
                 && ui.input(|i| i.pointer.primary_down())
             {
                 if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                    self.right_drawer_width = (right_edge_x - pos.x).clamp(110.0, max_drawer_w);
+                    self.right_drawer_width = (right_edge_x - pos.x).clamp(220.0, max_drawer_w);
                 }
                 ui.ctx().request_repaint();
             } else {
-                self.right_drawer_width = self.right_drawer_width.clamp(110.0, max_drawer_w);
+                self.right_drawer_width = self.right_drawer_width.clamp(220.0, max_drawer_w);
             }
 
             let panel_resp = egui::Panel::right("right_drawer")
                 .resizable(false)
                 .exact_size(self.right_drawer_width)
+                .max_size(self.right_drawer_width)
                 .show_separator_line(true)
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
@@ -469,7 +470,7 @@ impl AdvancedMetaApp {
             }
             if split_resp.dragged() {
                 if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                    self.right_drawer_width = (right_edge_x - pos.x).clamp(110.0, max_drawer_w);
+                    self.right_drawer_width = (right_edge_x - pos.x).clamp(220.0, max_drawer_w);
                 }
                 ui.ctx().request_repaint();
             } else if split_resp.double_clicked() {
@@ -554,12 +555,13 @@ impl AdvancedMetaApp {
 
             let al_active =
                 self.right_drawer == RightDrawerTab::Alarms || self.right_overlay_tab == Some(RightDrawerTab::Alarms);
+            let has_active_alarm = self.alerts.iter().any(|a| a.enabled);
             let al_resp = draw_right_rail_button(
                 ui,
                 al_active,
                 pal,
                 egui::include_image!("../../assets/icons/alarms.svg"),
-                None,
+                has_active_alarm.then_some(Color32::from_rgb(249, 115, 22)),
             )
                 .on_hover_text(s.shell.rail_alarms_hover);
             if al_resp.hovered() {
@@ -578,7 +580,7 @@ impl AdvancedMetaApp {
                 acc_active,
                 pal,
                 egui::include_image!("../../assets/icons/accounts.svg"),
-                None,
+                self.multi_copy_enabled.then_some(pal.ok_fg),
             )
                 .on_hover_text(s.shell.rail_accounts_hover);
             if acc_resp.hovered() {
@@ -611,12 +613,21 @@ impl AdvancedMetaApp {
 
             let agenda_active =
                 self.right_drawer == RightDrawerTab::Agenda || self.right_overlay_tab == Some(RightDrawerTab::Agenda);
+            let agenda_tint = self.current_month_live_net().and_then(|net| {
+                if net > 0.0 {
+                    Some(pal.ok_fg)
+                } else if net < 0.0 {
+                    Some(pal.err_fg)
+                } else {
+                    None
+                }
+            });
             let agenda_resp = draw_right_rail_button(
                 ui,
                 agenda_active,
                 pal,
                 egui::include_image!("../../assets/icons/agenda.svg"),
-                None,
+                agenda_tint,
             )
             .on_hover_text(s.shell.rail_agenda_hover);
             if agenda_resp.hovered() {
@@ -630,12 +641,18 @@ impl AdvancedMetaApp {
 
             let news_active =
                 self.right_drawer == RightDrawerTab::News || self.right_overlay_tab == Some(RightDrawerTab::News);
+            let today = chrono::Local::now().date_naive();
+            let has_high_news_today = self.news_state.items.iter().any(|item| {
+                item.impact == crate::config::NewsImpact::High
+                    && chrono::DateTime::from_timestamp(item.time, 0)
+                        .is_some_and(|dt| dt.with_timezone(&chrono::Local).date_naive() == today)
+            });
             let news_resp = draw_right_rail_button(
                 ui,
                 news_active,
                 pal,
                 egui::include_image!("../../assets/icons/news.svg"),
-                None,
+                has_high_news_today.then_some(pal.err_fg),
             )
             .on_hover_text(s.shell.rail_news_hover);
             if news_resp.hovered() {
@@ -994,10 +1011,11 @@ impl AdvancedMetaApp {
         let lang = self.language;
         egui::Window::new(s.about.window_title)
             .id(egui::Id::NULL.with("about_modal"))
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
+                super::modal_title_bar(ui, s.about.window_title, &mut open);
                 ui.heading(s.about.heading_version);
                 ui.label(s.about.subtitle);
                 ui.separator();
@@ -1056,11 +1074,12 @@ impl AdvancedMetaApp {
         let s = self.s();
         egui::Window::new(s.settings.window_title)
             .id(egui::Id::NULL.with("settings_modal"))
-            .open(&mut open)
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
             .show(ctx, |ui| {
+                super::modal_title_bar(ui, s.settings.window_title, &mut open);
                 ui.horizontal(|ui| {
                     for tab in SettingsTab::ALL {
                         let lbl = match tab {
@@ -1145,6 +1164,21 @@ impl AdvancedMetaApp {
                         ui.add_space(4.0);
                         ui.checkbox(&mut self.hide_sensitive_info, s.settings.hide_sensitive_info)
                             .on_hover_text(s.settings.hide_sensitive_info_hover);
+                        let mut restricted = self.restricted_mode;
+                        if ui
+                            .checkbox(&mut restricted, s.settings.restricted_mode)
+                            .on_hover_text(s.settings.restricted_mode_hover)
+                            .changed()
+                        {
+                            if !restricted && self.restricted_mode {
+                                self.show_restricted_disclaimer = true;
+                            } else {
+                                self.restricted_mode = restricted;
+                                if restricted {
+                                    self.show_restricted_disclaimer = false;
+                                }
+                            }
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();

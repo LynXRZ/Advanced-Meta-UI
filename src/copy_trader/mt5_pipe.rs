@@ -1548,7 +1548,7 @@ where
             let (m, c) = try_python()?;
             Ok((m, c, ActiveBridge::Python))
         }
-        BridgeMode::RustOnly => {
+        BridgeMode::NativeBridge => {
             log("[UI] Checking & connecting via Rust Native bridge...".to_string());
             let (m, c) = try_rust()?;
             Ok((m, c, ActiveBridge::Rust))
@@ -1586,6 +1586,10 @@ pub fn connect_pair_with_fallback(
     log: impl FnMut(String),
 ) -> Result<(AnyMt5Worker, AnyMt5Worker, ActiveBridge), String> {
     let try_rust = || -> Result<(AnyMt5Worker, AnyMt5Worker), String> {
+        crate::worker::launch_extra_terminals(
+            crate::protocol::BridgeMode::NativeBridge,
+            &[&cfg.master_terminal_path, &cfg.copier_terminal_path],
+        );
         let mut master = DirectMt5Worker::connect(
             &cfg.master_terminal_path,
             cfg.master_portable,
@@ -1858,13 +1862,13 @@ mod tests {
         .unwrap();
         assert_eq!(res_ok, (1, 2, ActiveBridge::Rust));
 
-        let res_rust_only = select_bridge_pair::<i32, _, _, _>(
-            BridgeMode::RustOnly,
+        let res_native_bridge = select_bridge_pair::<i32, _, _, _>(
+            BridgeMode::NativeBridge,
             || Err("no pipe".to_string()),
             || Ok((10, 20)),
             |_| {},
         );
-        assert!(res_rust_only.is_err());
+        assert!(res_native_bridge.is_err());
 
         let res_py_only = select_bridge_pair(
             BridgeMode::PythonOnly,

@@ -37,13 +37,6 @@ pub fn compute_ema(bars: &[BarItem], period: usize) -> Vec<Option<f64>> {
     out
 }
 
-fn month_start(sec: i64, months_ahead: u32) -> Option<i64> {
-    use chrono::Datelike;
-    let date = chrono::DateTime::from_timestamp(sec, 0)?.date_naive();
-    let first = date.with_day(1)?.checked_add_months(chrono::Months::new(months_ahead))?;
-    Some(first.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
-}
-
 /// Start of the month bucket containing `sec`, `buckets_ahead` buckets later. Buckets are
 /// `months` wide, counted as `year * 12 + month0`.
 fn month_bucket(sec: i64, months: u32, buckets_ahead: i64) -> Option<i64> {

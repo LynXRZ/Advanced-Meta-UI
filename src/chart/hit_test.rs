@@ -1,5 +1,6 @@
 use eframe::egui::{Pos2, Rect};
 
+#[cfg(test)]
 use crate::protocol::{OrderItem, PositionItem};
 use crate::toolbox::PriceAlert;
 
@@ -49,6 +50,7 @@ pub(crate) fn find_hovered_alarm_line(
     best.map(|(_, st)| st)
 }
 
+#[cfg(test)]
 pub(crate) fn find_hovered_trade_line(
     pos: Pos2,
     plot_rect: Rect,

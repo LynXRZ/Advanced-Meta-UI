@@ -12,6 +12,20 @@ use crate::protocol::{BarItem, DriverCommand, Timeframe};
 use super::side_panels::DEFAULT_WATCHLIST;
 use super::AdvancedMetaApp;
 
+pub(super) const MAX_EMPTY_RETRIES: u32 = 15;
+const EMPTY_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Schedules a retry when an initial chart bar fetch returns empty/errors while MT5 is still
+/// finishing startup sync, bounded by `MAX_EMPTY_RETRIES`.
+pub(super) fn schedule_empty_retry(retry: &mut Option<Instant>, count: &mut u32, now: Instant) -> bool {
+    if retry.is_some() || *count >= MAX_EMPTY_RETRIES {
+        return false;
+    }
+    *retry = Some(now + EMPTY_RETRY_DELAY);
+    *count += 1;
+    true
+}
+
 pub(super) struct ChartPane {
     pub(super) id: u64,
     pub(super) symbol: String,
@@ -34,6 +48,8 @@ pub(super) struct ChartPane {
     /// genuine gap/closure/end-of-history doesn't get retried forever.
     pub(super) gap_retry: Option<(Instant, bool)>,
     pub(super) gap_retry_count: u32,
+    pub(super) empty_retry: Option<Instant>,
+    pub(super) empty_retry_count: u32,
     pub(super) last_verified_bucket: Option<i64>,
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,
@@ -62,6 +78,8 @@ impl ChartPane {
             bars_error: None,
             gap_retry: None,
             gap_retry_count: 0,
+            empty_retry: None,
+            empty_retry_count: 0,
             last_verified_bucket: None,
             symbol_filter: String::new(),
             chart_state: ChartState::default(),
@@ -178,6 +196,7 @@ impl AdvancedMetaApp {
         if start_pos == 0 {
             self.panes[pane_idx].pending_bars_req = Some((req_id.clone(), Instant::now()));
             self.panes[pane_idx].bars_error = None;
+            self.panes[pane_idx].empty_retry = None;
         }
         self.worker.send(&DriverCommand::GetBars {
             request_id: req_id,
@@ -352,6 +371,8 @@ impl AdvancedMetaApp {
             pane.bars_error = None;
             pane.gap_retry = None;
             pane.gap_retry_count = 0;
+            pane.empty_retry = None;
+            pane.empty_retry_count = 0;
             pane.last_verified_bucket = None;
             pane.bars.clear();
             pane.magnifier_bars.clear();
@@ -698,5 +719,23 @@ mod tab_tests {
     fn new_tab_is_named_after_its_pair() {
         let pane = ChartPane::new(1, "XAUUSD".into(), crate::protocol::Timeframe::H1);
         assert_eq!(new_tab_state(pane).name, "XAUUSD");
+    }
+
+    #[test]
+    fn empty_retry_bounds_retries_and_sets_delay() {
+        let mut retry = None;
+        let mut count = 0;
+        let t0 = Instant::now();
+        assert!(schedule_empty_retry(&mut retry, &mut count, t0));
+        assert_eq!(count, 1);
+        assert_eq!(retry, Some(t0 + EMPTY_RETRY_DELAY));
+        // Already scheduled -> no duplicate increment
+        assert!(!schedule_empty_retry(&mut retry, &mut count, t0));
+        assert_eq!(count, 1);
+        //Exhausting MAX_EMPTY_RETRIES stops scheduling
+        count = MAX_EMPTY_RETRIES;
+        retry = None;
+        assert!(!schedule_empty_retry(&mut retry, &mut count, t0));
+        assert!(retry.is_none());
     }
 }

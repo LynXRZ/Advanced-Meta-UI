@@ -3,7 +3,6 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2
 use crate::drawings::{
     apply_drawing_drag, build_geometry, freehand_geometry,hit_test_drawings, render_all_drawings, ChartDrawing,
     ChartTransform, DrawingDragState, DrawingGeometry, DrawingTool, MeasureOverlay, PendingDrawing,
-    RiskMode,
 };
 use crate::indicators::compute_ema;
 use crate::protocol::{estimate_price_pnl, format_pnl_badge};
@@ -543,18 +542,24 @@ pub fn render_chart(
                     DrawingTool::LongSetup | DrawingTool::ShortSetup => {
                         let is_long = tool == DrawingTool::LongSetup;
                         let price_span = (xf.max_p - xf.min_p).abs().max(1e-6);
-                        let default_dist = price_span * 0.08;
-                        let (sl_price, tp_price) = if is_long {
-                            (pt.price - default_dist, pt.price + default_dist * 2.0)
-                        } else {
-                            (pt.price + default_dist, pt.price - default_dist * 2.0)
-                        };
+                        let order_type = state.drawings.saved_setup_order_type();
                         let ladder_from_price = params
                             .latest_tick
                             .map(|t| if is_long { t.ask } else { t.bid })
                             .filter(|p| *p > 0.0)
                             .or_else(|| params.bars.last().map(|b| b.close))
                             .unwrap_or(pt.price);
+                        let entry_price = if order_type == crate::drawings::SetupOrderType::Market {
+                            ladder_from_price
+                        } else {
+                            pt.price
+                        };
+                        let default_dist = price_span * 0.08;
+                        let (sl_price, tp_price) = if is_long {
+                            (entry_price - default_dist, entry_price + default_dist * 2.0)
+                        } else {
+                            (entry_price + default_dist, entry_price - default_dist * 2.0)
+                        };
                         let id = state.drawings.alloc_id();
                         state.drawings.add_drawing(
                             params.symbol,
@@ -565,14 +570,14 @@ pub fn render_chart(
                                     is_long,
                                     entry_time: pt.time,
                                     end_time: pt.time + 20 * params.timeframe.seconds().max(1),
-                                    entry_price: pt.price,
+                                    entry_price,
                                     sl_price: sl_price.max(1e-8),
                                     tp_price: tp_price.max(1e-8),
                                     extra_tps: Vec::new(),
-                                    risk_mode: RiskMode::Percent(1.0),
+                                    risk_mode: state.drawings.saved_setup_risk_mode(),
                                     split_entries: 1,
                                     ladder_from_price,
-                                    order_type: crate::drawings::SetupOrderType::Auto,
+                                    order_type,
                                 },
                             ),
                         );
@@ -1291,6 +1296,15 @@ pub fn render_chart(
         params.digits,
         &cur_xf,
         params.theme,
+        Some(crate::drawings::TradeSetupDisplaySpec {
+            account_equity: params.account_equity,
+            tick_value: params.setup_tick_value,
+            tick_size: params.setup_tick_size,
+            volume_min: params.setup_volume_min,
+            volume_max: params.setup_volume_max,
+            volume_step: params.setup_volume_step,
+            hide_sensitive: params.hide_sensitive_info,
+        }),
     );
 
     if magnet_mode
@@ -1626,11 +1640,6 @@ pub fn render_chart(
         params.digits,
         price_to_y,
         &pal,
-        params.lang,
-        side_t,
-        &candle_shapes,
-        &mut placed_right_rects.borrow_mut(),
-        &mut placed_left_rects.borrow_mut(),
         params.alarm_display,
     );
 

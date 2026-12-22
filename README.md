@@ -31,11 +31,11 @@ MetaTrader 5 terminal (terminal64.exe)
    │ named pipe              │ official MetaTrader5 Python IPC
    │ (src/mt5_pipe.rs)       │ (python/mt5_worker.py, stdin/stdout JSON lines)
    ▲                         ▲
-   └──── advanced-meta-ui (bridge: Auto, Rust or Python) ────┘
+   └──── advanced-meta-ui (bridge: NativeBridge, Auto or Python) ────┘
               └── src/copy_trader (engine and panel, in the same process)
 ```
 
-The default `Auto` bridge tries the native Rust pipe first and falls back to Python.
+The default `NativeBridge` mode uses the native Rust pipe only; choose `Auto` to fall back to Python.
 
 | Path | Contents |
 |------|----------|

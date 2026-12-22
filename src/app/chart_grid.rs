@@ -441,7 +441,7 @@ impl AdvancedMetaApp {
                     let ed = row_ui.add_sized(
                         [96.0 * dims.scale, dims.height],
                         egui::TextEdit::singleline(draft)
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .font(egui::FontId::proportional(dims.font)),
                     );
                     ed.request_focus();
@@ -706,7 +706,13 @@ impl AdvancedMetaApp {
                 .is_some_and(|lid| lid.order >= egui::Order::Middle && lid.id != popup_area_id)
         });
         let grid_pointer_pos = if over_other_window { None } else { pointer_pos };
-        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let modal_open = self.show_about_modal
+            || self.show_settings_modal
+            || self.show_order_window
+            || self.show_restricted_warning
+            || self.show_restricted_disclaimer
+            || self.show_algo_trading_warning;
+        let popup_open = egui::Popup::is_any_open(ui.ctx()) || modal_open;
         let dragging_any = ui.ctx().dragged_id().is_some();
         let hover_target_pane = resolve_hovered_pane(
             self.chart_hover_mode,
@@ -1200,6 +1206,10 @@ impl AdvancedMetaApp {
         if let Some(idx) = refresh_pane {
             self.active_pane = idx.min(self.panes.len().saturating_sub(1));
             if self.mt5_connected {
+                if let Some(pane) = self.panes.get_mut(self.active_pane) {
+                    pane.empty_retry = None;
+                    pane.empty_retry_count = 0;
+                }
                 self.worker.send(&crate::protocol::DriverCommand::SyncState);
                 self.multi_bridge.send(crate::multi_account::MultiCommand::RefreshNow);
                 self.request_pane_bars(self.active_pane, 0);
@@ -1246,26 +1256,21 @@ impl AdvancedMetaApp {
             let kind = crate::config::OrderKind::Market;
             self.route_order(symbol, side, kind, lots, 0.0, 0.0, 0.0);
         }
-        if !place_setup_orders.is_empty() {
-            if let Some(reason) = self.guardian_block_reason() {
-                let tag = self.s().tags.guardian;
-                self.push_log(tag, reason, false, true);
-            } else {
-                for planned in place_setup_orders {
-                    let req_id = self.next_req_id("setup");
-                    self.worker.send(&crate::protocol::DriverCommand::PlaceOrder {
-                        request_id: req_id,
-                        symbol: planned.symbol,
-                        side: planned.side.to_string(),
-                        order_kind: planned.order_kind.to_string(),
-                        volume: planned.volume,
-                        price: planned.price,
-                        sl: planned.sl,
-                        tp: planned.tp,
-                        comment: "Setup Tool".into(),
-                    });
-                }
-            }
+        for planned in place_setup_orders {
+            let kind = match planned.order_kind.to_uppercase().as_str() {
+                "LIMIT" => crate::config::OrderKind::Limit,
+                "STOP" => crate::config::OrderKind::Stop,
+                _ => crate::config::OrderKind::Market,
+            };
+            self.route_order(
+                planned.symbol,
+                planned.side,
+                kind,
+                planned.volume,
+                planned.price,
+                planned.sl,
+                planned.tp,
+            );
         }
         for idx in need_more_panes {
             if let Some(pane) = self.panes.get_mut(idx) {
@@ -1336,6 +1341,38 @@ impl AdvancedMetaApp {
                 pane.loading_history = true;
             }
             self.request_pane_bars(idx, start_pos);
+        }
+
+        // Auto-retry empty panes after MT5 startup until initial bars arrive.
+        if self.mt5_connected {
+            let mut empty_retries_due = Vec::new();
+            let mut waiting_empty_retry = false;
+            for (idx, pane) in self.panes.iter_mut().enumerate() {
+                if !pane.bars.is_empty() {
+                    pane.empty_retry = None;
+                    pane.empty_retry_count = 0;
+                    continue;
+                }
+                if let Some(deadline) = pane.empty_retry {
+                    if now >= deadline {
+                        pane.empty_retry = None;
+                        empty_retries_due.push(idx);
+                    } else {
+                        waiting_empty_retry = true;
+                    }
+                } else if pane.pending_bars_req.is_none()
+                    && pane.empty_retry_count < super::pane::MAX_EMPTY_RETRIES
+                {
+                    pane.empty_retry_count += 1;
+                    empty_retries_due.push(idx);
+                }
+            }
+            for idx in empty_retries_due {
+                self.request_pane_bars(idx, 0);
+            }
+            if waiting_empty_retry {
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+            }
         }
 
         if let Some((idx, sym)) = sym_change {
@@ -1955,7 +1992,7 @@ mod hover_tests {
     #[test]
     fn drawing_added_on_one_pane_propagates_to_other_pane_same_symbol() {
         let mut pane_a = ChartPane::new(1, "EURUSD".to_string(), Timeframe::M15);
-        let mut pane_b = ChartPane::new(2, "EURUSD".to_string(), Timeframe::H1);
+        let pane_b = ChartPane::new(2, "EURUSD".to_string(), Timeframe::H1);
 
         // Nothing drawn yet on either pane.
         assert!(pane_a.chart_state.drawings.drawings_for("EURUSD").is_empty());
