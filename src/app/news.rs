@@ -24,6 +24,7 @@ pub(super) struct NewsState {
     pub(super) filter: NewsFilter,
     pub(super) show_on_chart: bool,
     pub(super) sound_alert: bool,
+    pub(super) pulse_high_impact: bool,
     /// Broker server time minus UTC, to place events on the chart's time axis.
     pub(super) server_offset: i64,
     pub(super) items: Vec<NewsItem>,
@@ -57,6 +58,7 @@ impl NewsState {
             },
             show_on_chart: cfg.news_show_on_chart,
             sound_alert: cfg.news_sound_alert,
+            pulse_high_impact: cfg.news_pulse_high_impact,
             server_offset: cfg.news_server_offset_sec,
             items: Vec::new(),
             search: String::new(),
@@ -156,6 +158,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn high_impact_pulse_tiers_match_schedule() {
+        assert_eq!(high_impact_pulse_half_period_secs(-1), None);
+        assert_eq!(high_impact_pulse_half_period_secs(0), Some(2.0));
+        assert_eq!(high_impact_pulse_half_period_secs(30 * 60), Some(2.0));
+        assert_eq!(high_impact_pulse_half_period_secs(30 * 60 + 1), Some(3.0));
+        assert_eq!(high_impact_pulse_half_period_secs(60 * 60), Some(3.0));
+        assert_eq!(high_impact_pulse_half_period_secs(60 * 60 + 1), Some(5.0));
+        assert_eq!(high_impact_pulse_half_period_secs(2 * 60 * 60), Some(5.0));
+        assert_eq!(high_impact_pulse_half_period_secs(2 * 60 * 60 + 1), Some(10.0));
+        assert_eq!(high_impact_pulse_half_period_secs(5 * 60 * 60), Some(10.0));
+        assert_eq!(high_impact_pulse_half_period_secs(5 * 60 * 60 + 1), None);
+    }
+
+    #[test]
+    fn future_news_icon_picks_highest_enabled_future_impact_today() {
+        let today = Local::now().date_naive();
+        let now = Utc::now().timestamp();
+        let mk = |offset_sec: i64, impact: NewsImpact| NewsItem {
+            time: now + offset_sec,
+            currency: "USD".into(),
+            title: "Evt".into(),
+            impact,
+            actual: String::new(),
+            forecast: String::new(),
+            previous: String::new(),
+        };
+        let mut filter = NewsFilter {
+            high: true,
+            medium: true,
+            low: false,
+            symbol_only: false,
+            show_past: false,
+        };
+        // Past high impact does not keep icon red
+        let items = vec![mk(-60, NewsImpact::High), mk(600, NewsImpact::Medium)];
+        assert_eq!(
+            future_news_icon_state(&items, &filter, now, today),
+            Some((NewsImpact::Medium, 600))
+        );
+        // If medium is unchecked and low is checked
+        filter.medium = false;
+        filter.low = true;
+        let items2 = vec![mk(600, NewsImpact::Medium), mk(900, NewsImpact::Low)];
+        assert_eq!(
+            future_news_icon_state(&items2, &filter, now, today),
+            Some((NewsImpact::Low, 900))
+        );
+        // No future matching news -> None
+        assert_eq!(
+            future_news_icon_state(&[mk(-60, NewsImpact::High)], &filter, now, today),
+            None
+        );
+    }
+
+    #[test]
     fn cache_skips_fetch_until_stale_and_survives_failures() {
         let path = std::env::temp_dir().join(format!("amui_news_state_{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -220,8 +277,25 @@ impl AdvancedMetaApp {
         let now = Utc::now().timestamp();
         self.news_state.learn_server_offset(base, server_now, now);
         self.news_state.poll(ctx);
-        if self.news_state.sound_alert && !due_alerts(&self.news_state.items, now, &mut self.news_state.alerted).is_empty() {
-            crate::sound::play_alarm_sound();
+        let due: Vec<(String, String)> = due_alerts(&self.news_state.items, now, &mut self.news_state.alerted)
+            .into_iter()
+            .map(|item| (item.currency.clone(), item.title.clone()))
+            .collect();
+        if !due.is_empty() {
+            for (currency, title) in due {
+                self.notify(
+                    super::notifications::NotificationKind::News,
+                    super::notifications::NotificationSeverity::Warning,
+                    format!("{currency} — High Impact News"),
+                    title,
+                    "",
+                    None,
+                    12,
+                );
+            }
+            if self.news_state.sound_alert {
+                crate::sound::play_alarm_sound();
+            }
         }
     }
 
@@ -241,7 +315,19 @@ impl AdvancedMetaApp {
                 }
             }
             let idle = !news.pending.contains_key(&news.source);
-            if ui.add_enabled(idle, egui::Button::new("⟳")).on_hover_text(s.refresh).clicked() {
+            let tint = ui.visuals().text_color();
+            if ui
+                .add_enabled(
+                    idle,
+                    egui::Button::image(crate::ui_icons::svg_image(
+                        crate::ui_icons::UiIcon::Refresh,
+                        14.0,
+                        tint,
+                    )),
+                )
+                .on_hover_text(s.refresh)
+                .clicked()
+            {
                 news.refresh(&ctx);
             }
         });
@@ -265,12 +351,21 @@ impl AdvancedMetaApp {
         ui.add(egui::TextEdit::singleline(&mut news.search).hint_text(s.search).desired_width(f32::INFINITY));
         ui.checkbox(&mut news.filter.show_past, s.show_past);
         ui.checkbox(&mut news.sound_alert, s.sound_alert);
+        let pulse_lbl = match self.language {
+            crate::i18n::Language::English => "Pulse news icon before high impact",
+            crate::i18n::Language::Turkish => "Yüksek etkiden önce haber ikonunu yakıp söndür",
+        };
+        ui.checkbox(&mut news.pulse_high_impact, pulse_lbl);
         ui.separator();
 
         for item in news.items.iter().filter(|i| i.imminent_high(now)) {
+            let fg = contrast_text(pal.err_fg);
             egui::Frame::NONE.fill(pal.err_fg).inner_margin(4).corner_radius(4).show(ui, |ui| {
-                let text = format!("⚠ {} {}  {}", item.currency, item.title, fmt_countdown(item.time - now));
-                ui.add(egui::Label::new(RichText::new(text).strong().color(contrast_text(pal.err_fg))).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::Warning, 14.0, fg);
+                    let text = format!("{} {}  {}", item.currency, item.title, fmt_countdown(item.time - now));
+                    ui.add(egui::Label::new(RichText::new(text).strong().color(fg)).wrap());
+                });
             });
         }
 
@@ -308,15 +403,26 @@ impl AdvancedMetaApp {
                 frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
-                        let dots = match item.impact {
-                            NewsImpact::High => "●●●",
-                            NewsImpact::Medium => "●●",
-                            NewsImpact::Low => "●",
-                            NewsImpact::Holiday => "○",
-                        };
                         ui.label(RichText::new(local.format("%H:%M").to_string()).monospace());
                         ui.strong(&item.currency);
-                        ui.label(RichText::new(dots).color(color));
+                        match item.impact {
+                            NewsImpact::High => {
+                                for _ in 0..3 {
+                                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                                }
+                            }
+                            NewsImpact::Medium => {
+                                for _ in 0..2 {
+                                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                                }
+                            }
+                            NewsImpact::Low => {
+                                crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                            }
+                            NewsImpact::Holiday => {
+                                crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotEmpty, 8.0, color);
+                            }
+                        }
                         if left > 0 {
                             let text = s.countdown.replace("{}", &fmt_countdown(left));
                             ui.label(RichText::new(text).small().color(color));
@@ -337,5 +443,75 @@ impl AdvancedMetaApp {
                 });
             }
         });
+    }
+}
+
+/// Returns `(highest_impact, secs_until_nearest)` for today's future news
+/// matching the user's enabled impact filters (`High` > `Medium` > `Low`).
+pub(super) fn future_news_icon_state(
+    items: &[NewsItem],
+    filter: &crate::news::NewsFilter,
+    now_utc: i64,
+    today: chrono::NaiveDate,
+) -> Option<(NewsImpact, i64)> {
+    let mut best: Option<(NewsImpact, i64)> = None;
+    let rank = |imp: NewsImpact| -> u8 {
+        match imp {
+            NewsImpact::High => 3,
+            NewsImpact::Medium => 2,
+            NewsImpact::Low => 1,
+            NewsImpact::Holiday => 0,
+        }
+    };
+    for item in items {
+        let enabled = match item.impact {
+            NewsImpact::High => filter.high,
+            NewsImpact::Medium => filter.medium,
+            NewsImpact::Low => filter.low,
+            NewsImpact::Holiday => false,
+        };
+        if !enabled {
+            continue;
+        }
+        let rem = item.time - now_utc;
+        if rem < 0 {
+            continue;
+        }
+        let is_today = chrono::DateTime::from_timestamp(item.time, 0)
+            .is_some_and(|dt| dt.with_timezone(&Local).date_naive() == today);
+        if !is_today {
+            continue;
+        }
+        let r = rank(item.impact);
+        best = match best {
+            None => Some((item.impact, rem)),
+            Some((cur_imp, cur_rem)) => {
+                let cur_r = rank(cur_imp);
+                if r > cur_r || (r == cur_r && rem < cur_rem) {
+                    Some((item.impact, rem))
+                } else {
+                    Some((cur_imp, cur_rem))
+                }
+            }
+        };
+    }
+    best
+}
+
+/// Half-period (seconds) for fading/unfading the red high-impact news icon:
+/// <=30m -> 2s, <=1h -> 3s, <=2h -> 5s, <=5h -> 10s.
+pub(super) fn high_impact_pulse_half_period_secs(secs_until: i64) -> Option<f32> {
+    if secs_until < 0 {
+        None
+    } else if secs_until <= 30 * 60 {
+        Some(2.0)
+    } else if secs_until <= 60 * 60 {
+        Some(3.0)
+    } else if secs_until <= 2 * 60 * 60 {
+        Some(5.0)
+    } else if secs_until <= 5 * 60 * 60 {
+        Some(10.0)
+    } else {
+        None
     }
 }

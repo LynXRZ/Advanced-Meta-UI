@@ -476,18 +476,26 @@ pub fn build_visuals(theme: AppTheme) -> egui::Visuals {
     visuals
 }
 
-/// Puts the preset's Windows font first; egui's built-ins stay behind it for missing glyphs.
+/// Puts the preset's font first in both Proportional and Monospace; egui's
+/// built-ins stay behind it as glyph fallback.
 pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset, font_size: f32) {
     let mut fonts = egui::FontDefinitions::default();
-    if let Some(file) = preset.file() {
+    let mut insert_font = |name: String, data: egui::FontData| {
+        fonts.font_data.insert(name.clone(), Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, name.clone());
+        }
+    };
+    if let Some((name, bytes)) = preset.bundled_bytes() {
+        insert_font(name.to_owned(), egui::FontData::from_static(bytes));
+    } else if let Some(file) = preset.file() {
         // An unreadable file just leaves egui's default in charge.
         if let Ok(bytes) = fs::read(PathBuf::from(r"C:\Windows\Fonts").join(file)) {
-            fonts
-                .font_data
-                .insert(file.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().insert(0, file.to_owned());
-            }
+            insert_font(file.to_owned(), egui::FontData::from_owned(bytes));
         }
     }
     // Multiplied, not assigned: some egui fallback fonts carry their own scale tweak.

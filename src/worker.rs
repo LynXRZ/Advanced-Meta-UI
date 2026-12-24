@@ -279,12 +279,272 @@ fn spawn_python_child(script_path: &PathBuf) -> std::io::Result<Child> {
     spawn_python_script(script_path, &[])
 }
 
+pub(crate) struct BgRingingAlarm {
+    pub alert_id: u64,
+    pub sound: crate::sound::AlarmSoundKind,
+    pub repeat_mode: crate::toolbox::AlarmRepeatMode,
+    pub remaining_plays: Option<u32>,
+    pub next_play_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BgFiredAlarm {
+    pub alert_id: u64,
+    pub symbol: String,
+    pub condition: crate::toolbox::AlertCondition,
+    pub value: f64,
+    pub note: String,
+    pub priority: u8,
+    pub sound: crate::sound::AlarmSoundKind,
+    pub repeat_mode: crate::toolbox::AlarmRepeatMode,
+    pub repeat_times: u32,
+    pub focus_chart: bool,
+    pub bid: f64,
+    pub ask: f64,
+    pub triggered_at: String,
+}
+
+#[derive(Default)]
+pub(crate) struct BackgroundAlarmState {
+    pub alerts: Vec<crate::toolbox::PriceAlert>,
+    pub alarm_sound: bool,
+    pub ringing: Vec<BgRingingAlarm>,
+    pub fired_events: Vec<BgFiredAlarm>,
+    pub last_positions: Vec<crate::protocol::PositionItem>,
+    pub positions_initialized: bool,
+    pub last_ticks: HashMap<String, (f64, f64)>,
+    pub notified_closed_tickets: HashSet<u64>,
+}
+
+pub(crate) fn detect_tp_sl_hit(
+    pos: &crate::protocol::PositionItem,
+    live_bid_ask: Option<(f64, f64)>,
+) -> Option<crate::sound::TradeHitSoundKind> {
+    let is_buy = pos.side.eq_ignore_ascii_case("BUY");
+    let close_px = live_bid_ask
+        .map(|(b, a)| if is_buy { b } else { a })
+        .filter(|p| *p > 0.0 && p.is_finite())
+        .unwrap_or(pos.current_price);
+    if close_px <= 0.0 || !close_px.is_finite() {
+        return None;
+    }
+    let tick_tol = if pos.tick_size > 0.0 && pos.tick_size.is_finite() {
+        pos.tick_size * 25.0
+    } else {
+        (pos.open_price * 0.0005).max(1e-5)
+    };
+    let tp_tol = tick_tol
+        .max((pos.open_price - pos.tp).abs() * 0.05)
+        .min((pos.open_price * 0.002).max(tick_tol));
+    let sl_tol = tick_tol
+        .max((pos.open_price - pos.sl).abs() * 0.05)
+        .min((pos.open_price * 0.002).max(tick_tol));
+    if is_buy {
+        if pos.tp > 0.0 && close_px >= pos.tp - tp_tol {
+            Some(crate::sound::TradeHitSoundKind::TakeProfit)
+        } else if pos.sl > 0.0 && close_px <= pos.sl + sl_tol {
+            Some(crate::sound::TradeHitSoundKind::StopLoss)
+        } else {
+            None
+        }
+    } else if pos.tp > 0.0 && close_px <= pos.tp + tp_tol {
+        Some(crate::sound::TradeHitSoundKind::TakeProfit)
+    } else if pos.sl > 0.0 && close_px >= pos.sl - sl_tol {
+        Some(crate::sound::TradeHitSoundKind::StopLoss)
+    } else {
+        None
+    }
+}
+
+fn evaluate_bg_tp_sl_hits(
+    bg: &Arc<Mutex<BackgroundAlarmState>>,
+    items: &[crate::protocol::PositionItem],
+) {
+    let mut hit_tp = false;
+    let mut hit_sl = false;
+    let play_sound;
+    {
+        let mut st = bg.lock().unwrap_or_else(|e| e.into_inner());
+        play_sound = st.alarm_sound;
+        if !st.positions_initialized {
+            st.last_positions = items.to_vec();
+            st.positions_initialized = true;
+            return;
+        }
+        let open_tickets: HashSet<u64> = items.iter().map(|p| p.ticket).collect();
+        let mut newly_notified = Vec::new();
+        for prev in &st.last_positions {
+            if open_tickets.contains(&prev.ticket) || st.notified_closed_tickets.contains(&prev.ticket) {
+                continue;
+            }
+            if let Some(kind) = detect_tp_sl_hit(prev, st.last_ticks.get(&prev.symbol).copied()) {
+                match kind {
+                    crate::sound::TradeHitSoundKind::TakeProfit => hit_tp = true,
+                    crate::sound::TradeHitSoundKind::StopLoss => hit_sl = true,
+                    crate::sound::TradeHitSoundKind::OrderExecuted => {}
+                }
+                newly_notified.push(prev.ticket);
+            }
+        }
+        for t in newly_notified {
+            st.notified_closed_tickets.insert(t);
+        }
+        st.last_positions = items.to_vec();
+    }
+    if play_sound {
+        if hit_tp {
+            crate::sound::play_tp_hit_sound();
+        } else if hit_sl {
+            crate::sound::play_sl_hit_sound();
+        }
+    }
+}
+
+fn evaluate_bg_alarms(
+    bg: &Arc<Mutex<BackgroundAlarmState>>,
+    tick: &crate::protocol::TickItem,
+    ctx: &egui::Context,
+) {
+    if !tick.bid.is_finite() || !tick.ask.is_finite() || tick.bid <= 0.0 || tick.ask <= 0.0 {
+        return;
+    }
+    let mut st = bg.lock().unwrap_or_else(|e| e.into_inner());
+    st.last_ticks
+        .insert(tick.symbol.clone(), (tick.bid, tick.ask));
+    let mut any_changed = false;
+    let mut any_fired = false;
+    let mut focus_win = false;
+    let now = Instant::now();
+    let triggered_at = chrono::Local::now().format("%H:%M:%S").to_string();
+    let play_sound = st.alarm_sound;
+    let mut newly_fired: Vec<BgFiredAlarm> = Vec::new();
+
+    for alert in &mut st.alerts {
+        if !alert.symbol.eq_ignore_ascii_case(&tick.symbol) {
+            continue;
+        }
+        let before = alert.condition;
+        let fired = alert.on_quote(tick.bid, tick.ask);
+        if alert.condition != before {
+            any_changed = true;
+        }
+        if fired {
+            any_changed = true;
+            any_fired = true;
+            alert.last_triggered = triggered_at.clone();
+            if play_sound {
+                crate::sound::play_alarm_sound_kind(alert.sound);
+            }
+            if alert.focus_chart {
+                focus_win = true;
+            }
+            newly_fired.push(BgFiredAlarm {
+                alert_id: alert.id,
+                symbol: alert.symbol.clone(),
+                condition: alert.condition,
+                value: alert.value,
+                note: alert.note.clone(),
+                priority: alert.priority,
+                sound: alert.sound,
+                repeat_mode: alert.repeat_mode,
+                repeat_times: alert.repeat_times,
+                focus_chart: alert.focus_chart,
+                bid: tick.bid,
+                ask: tick.ask,
+                triggered_at: triggered_at.clone(),
+            });
+        }
+    }
+
+    for f in &newly_fired {
+        match f.repeat_mode {
+            crate::toolbox::AlarmRepeatMode::Once => {
+                if f.repeat_times > 1 {
+                    st.ringing.retain(|r| r.alert_id != f.alert_id);
+                    st.ringing.push(BgRingingAlarm {
+                        alert_id: f.alert_id,
+                        sound: f.sound,
+                        repeat_mode: crate::toolbox::AlarmRepeatMode::Constant,
+                        remaining_plays: Some(f.repeat_times - 1),
+                        next_play_at: now + Duration::from_secs(2),
+                    });
+                }
+            }
+            crate::toolbox::AlarmRepeatMode::EveryMinutes(mins) => {
+                let mins = mins.max(1) as u64;
+                st.ringing.retain(|r| r.alert_id != f.alert_id);
+                st.ringing.push(BgRingingAlarm {
+                    alert_id: f.alert_id,
+                    sound: f.sound,
+                    repeat_mode: f.repeat_mode,
+                    remaining_plays: None,
+                    next_play_at: now + Duration::from_secs(mins * 60),
+                });
+            }
+            crate::toolbox::AlarmRepeatMode::Constant => {
+                st.ringing.retain(|r| r.alert_id != f.alert_id);
+                st.ringing.push(BgRingingAlarm {
+                    alert_id: f.alert_id,
+                    sound: f.sound,
+                    repeat_mode: f.repeat_mode,
+                    remaining_plays: None,
+                    next_play_at: now + Duration::from_secs(2),
+                });
+            }
+        }
+    }
+    if !newly_fired.is_empty() {
+        st.fired_events.extend(newly_fired);
+    }
+    if any_changed {
+        crate::app::side_panels::save_alerts(&st.alerts);
+    }
+    drop(st);
+
+    if focus_win {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+    if any_fired {
+        ctx.request_repaint();
+    }
+}
+
+fn tick_bg_ringing(bg: &Arc<Mutex<BackgroundAlarmState>>) {
+    let mut st = bg.lock().unwrap_or_else(|e| e.into_inner());
+    if st.ringing.is_empty() {
+        return;
+    }
+    let play_sound = st.alarm_sound;
+    let now = Instant::now();
+    for r in &mut st.ringing {
+        if now >= r.next_play_at {
+            if play_sound {
+                crate::sound::play_alarm_sound_kind(r.sound);
+            }
+            if let Some(ref mut rem) = r.remaining_plays {
+                *rem = rem.saturating_sub(1);
+            }
+            r.next_play_at = match r.repeat_mode {
+                crate::toolbox::AlarmRepeatMode::Constant => now + Duration::from_secs(2),
+                crate::toolbox::AlarmRepeatMode::EveryMinutes(m) => {
+                    now + Duration::from_secs(m.max(1) as u64 * 60)
+                }
+                crate::toolbox::AlarmRepeatMode::Once => now + Duration::from_secs(3600),
+            };
+        }
+    }
+    st.ringing
+        .retain(|r| r.remaining_plays.is_none_or(|rem| rem > 0));
+}
+
 pub struct WorkerBridge {
     cmd_tx: mpsc::Sender<DriverCommand>,
     pub event_rx: mpsc::Receiver<DriverEvent>,
     shutdown: Arc<AtomicBool>,
     restart_req: Arc<AtomicBool>,
     last_selected_terminal: Arc<Mutex<Option<String>>>,
+    bg_alarms: Arc<Mutex<BackgroundAlarmState>>,
 }
 
 fn pipe_order_type_name(t: i32) -> &'static str {
@@ -370,9 +630,11 @@ pub(crate) fn ensure_mt5_launched(exe: &str) -> bool {
         return false;
     }
     let path = PathBuf::from(exe);
-    let mut guard = LAUNCHED_TERMINALS.lock().unwrap_or_else(|e| e.into_inner());
-    if !should_launch_terminal(guard.get_or_insert_with(HashSet::new), &path) {
-        return false;
+    {
+        let guard = LAUNCHED_TERMINALS.lock().unwrap_or_else(|e| e.into_inner());
+        if !path.is_file() || guard.as_ref().is_some_and(|s| s.contains(&path)) {
+            return false;
+        }
     }
     eprintln!("Launching MetaTrader 5: {exe}");
     let mut cmd = Command::new(&path);
@@ -380,7 +642,11 @@ pub(crate) fn ensure_mt5_launched(exe: &str) -> bool {
         cmd.current_dir(dir);
     }
     match cmd.spawn() {
-        Ok(_) => true,
+        Ok(_) => {
+            let mut guard = LAUNCHED_TERMINALS.lock().unwrap_or_else(|e| e.into_inner());
+            should_launch_terminal(guard.get_or_insert_with(HashSet::new), &path);
+            true
+        }
         Err(e) => {
             eprintln!("Failed to launch MetaTrader 5 ({exe}): {e}");
             false
@@ -700,6 +966,7 @@ fn sync_rust_primary_state(
     rust_orders: &mut Vec<crate::mt5_pipe::PipeOrder>,
     rust_sym_specs: &mut HashMap<String, (f64, f64)>,
     event_tx: &mpsc::Sender<DriverEvent>,
+    bg_alarms: &Arc<Mutex<BackgroundAlarmState>>,
 ) -> Result<(), String> {
     let acct = client.fetch_account_info()?;
     let positions = client.fetch_positions_all()?;
@@ -758,6 +1025,7 @@ fn sync_rust_primary_state(
             }
         })
         .collect();
+    evaluate_bg_tp_sl_hits(bg_alarms, &pos_items);
     let _ = event_tx.send(DriverEvent::Positions { items: pos_items });
 
     let ord_items: Vec<OrderItem> = orders
@@ -809,6 +1077,7 @@ impl PySidecar {
         is_fallback: bool,
         target_terminal: &str,
         subscribed_symbols: &[String],
+        bg_alarms: &Arc<Mutex<BackgroundAlarmState>>,
     ) -> Result<Self, String> {
         let mut child = spawn_python_child(script_path).map_err(|e| {
             format!("Failed to start Python worker: {e}. Install Python 3.12 + MetaTrader5.")
@@ -856,6 +1125,7 @@ impl PySidecar {
 
         let ev_tx = event_tx.clone();
         let ctx_out = ctx.clone();
+        let bg_alarms_py = Arc::clone(bg_alarms);
         let reader_handle = std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 let trimmed = line.trim();
@@ -888,9 +1158,19 @@ impl PySidecar {
                                 continue;
                             }
                         }
+                        DriverEvent::Tick(ref t) => {
+                            if rust_owns_r.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            evaluate_bg_alarms(&bg_alarms_py, t, &ctx_out);
+                        }
+                        DriverEvent::Positions { ref items } => {
+                            if rust_owns_r.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            evaluate_bg_tp_sl_hits(&bg_alarms_py, items);
+                        }
                         DriverEvent::Account(_)
-                        | DriverEvent::Tick(_)
-                        | DriverEvent::Positions { .. }
                         | DriverEvent::Orders { .. }
                         | DriverEvent::Exposure { .. } => {
                             if rust_owns_r.load(Ordering::Acquire) {
@@ -1002,6 +1282,8 @@ impl WorkerBridge {
                 Some(initial_terminal.clone())
             },
         ));
+        let bg_alarms = Arc::new(Mutex::new(BackgroundAlarmState::default()));
+        let bg_alarms_thread = Arc::clone(&bg_alarms);
         let shutdown_flag = Arc::clone(&shutdown);
         let restart_flag = Arc::clone(&restart_req);
         let term_state = Arc::clone(&last_selected_terminal);
@@ -1065,7 +1347,16 @@ impl WorkerBridge {
                     }
                     return false;
                 };
-                match PySidecar::spawn(path, &ctx, &event_tx, rust_owns, is_fallback, target_exe, subs) {
+                match PySidecar::spawn(
+                    path,
+                    &ctx,
+                    &event_tx,
+                    rust_owns,
+                    is_fallback,
+                    target_exe,
+                    subs,
+                    &bg_alarms_thread,
+                ) {
                     Ok(sidecar) => {
                         *err_reported = false;
                         *py_opt = Some(sidecar);
@@ -1161,6 +1452,7 @@ impl WorkerBridge {
                                     rust_ord,
                                     rust_specs,
                                     &event_tx,
+                                    &bg_alarms_thread,
                                 );
                                 *rust_c = Some(c);
                                 ctx.request_repaint();
@@ -1255,6 +1547,7 @@ impl WorkerBridge {
             );
 
             while !shutdown_flag.load(Ordering::Relaxed) {
+                tick_bg_ringing(&bg_alarms_thread);
                 if restart_flag.swap(false, Ordering::AcqRel) {
                     rust_client = None;
                     if let Some(py) = py_sidecar.take() {
@@ -1435,6 +1728,7 @@ impl WorkerBridge {
                                     &mut rust_orders,
                                     &mut rust_sym_specs,
                                     &event_tx,
+                                    &bg_alarms_thread,
                                 ) {
                                     trigger_pipe_err = Some(err);
                                 } else {
@@ -1953,7 +2247,7 @@ impl WorkerBridge {
                             Ok((bars, digits, has_more)) => {
                                 if task.prev_sig.is_none() {
                                     if bars.is_empty() {
-                                        if task.attempt < 3 {
+                                        if task.attempt < 8 {
                                             task.attempt += 1;
                                             task.due = now + Duration::from_secs(1);
                                             next_tasks.push(task);
@@ -2029,6 +2323,7 @@ impl WorkerBridge {
                                     if last_ticks.get(req_sym).copied() != Some(key) {
                                         last_ticks.insert(req_sym.clone(), key);
                                         t.symbol = req_sym.clone();
+                                        evaluate_bg_alarms(&bg_alarms_thread, &t, &ctx);
                                         let _ = event_tx.send(DriverEvent::Tick(t));
                                         ctx.request_repaint();
                                     }
@@ -2107,6 +2402,7 @@ impl WorkerBridge {
                                 &mut rust_orders,
                                 &mut rust_sym_specs,
                                 &event_tx,
+                                &bg_alarms_thread,
                             ) {
                                 trigger_pipe_err = Some(e);
                             } else {
@@ -2164,7 +2460,45 @@ impl WorkerBridge {
             shutdown,
             restart_req,
             last_selected_terminal,
+            bg_alarms,
         }
+    }
+
+    pub(crate) fn sync_alarms(&self, alerts: &[crate::toolbox::PriceAlert], alarm_sound: bool) {
+        if let Ok(mut guard) = self.bg_alarms.lock() {
+            guard.alerts = alerts.to_vec();
+            guard.alarm_sound = alarm_sound;
+            guard.ringing.retain(|r| {
+                alerts.iter().any(|a| a.id == r.alert_id && !a.enabled)
+            });
+        }
+    }
+
+    pub(crate) fn stop_ringing_alarm(&self, alert_id: u64) {
+        if let Ok(mut guard) = self.bg_alarms.lock() {
+            guard.ringing.retain(|r| r.alert_id != alert_id);
+        }
+    }
+
+    pub(crate) fn clear_ringing_alarms(&self) {
+        if let Ok(mut guard) = self.bg_alarms.lock() {
+            guard.ringing.clear();
+        }
+    }
+
+    pub(crate) fn take_fired_alarms(&self) -> Vec<BgFiredAlarm> {
+        if let Ok(mut guard) = self.bg_alarms.lock() {
+            std::mem::take(&mut guard.fired_events)
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn has_ringing_alarms(&self) -> bool {
+        self.bg_alarms
+            .lock()
+            .map(|g| !g.ringing.is_empty())
+            .unwrap_or(false)
     }
 
     pub fn request_restart(&self) {
@@ -2175,6 +2509,11 @@ impl WorkerBridge {
         if let DriverCommand::SelectTerminal { path } = cmd {
             if let Ok(mut guard) = self.last_selected_terminal.lock() {
                 *guard = Some(path.clone());
+            }
+            if let Ok(mut guard) = self.bg_alarms.lock() {
+                guard.positions_initialized = false;
+                guard.last_positions.clear();
+                guard.notified_closed_tickets.clear();
             }
         }
         let _ = self.cmd_tx.send(cmd.clone());
@@ -2327,5 +2666,58 @@ mod tests {
         assert!(terminal_ready_for_data(12345, false).is_err());
         assert!(terminal_ready_for_data(0, false).is_err());
         assert!(terminal_ready_for_data(12345, true).is_ok());
+    }
+
+    #[test]
+    fn detect_tp_sl_hit_identifies_buy_and_sell_exits() {
+        let mut buy = crate::protocol::PositionItem {
+            ticket: 1,
+            symbol: "EURUSD".into(),
+            side: "BUY".into(),
+            volume: 0.1,
+            open_price: 1.1000,
+            current_price: 1.1020,
+            sl: 1.0950,
+            tp: 1.1100,
+            profit: 20.0,
+            swap: 0.0,
+            open_time: 0,
+            comment: String::new(),
+            tick_value: 1.0,
+            tick_size: 1e-5,
+        };
+        assert_eq!(detect_tp_sl_hit(&buy, Some((1.1100, 1.1102))), Some(crate::sound::TradeHitSoundKind::TakeProfit));
+        assert_eq!(detect_tp_sl_hit(&buy, Some((1.0950, 1.0952))), Some(crate::sound::TradeHitSoundKind::StopLoss));
+        assert_eq!(detect_tp_sl_hit(&buy, Some((1.1020, 1.1022))), None);
+
+        buy.side = "SELL".into();
+        buy.tp = 1.0950;
+        buy.sl = 1.1050;
+        assert_eq!(detect_tp_sl_hit(&buy, Some((1.0948, 1.0950))), Some(crate::sound::TradeHitSoundKind::TakeProfit));
+        assert_eq!(detect_tp_sl_hit(&buy, Some((1.1048, 1.1050))), Some(crate::sound::TradeHitSoundKind::StopLoss));
+        assert_eq!(detect_tp_sl_hit(&buy, Some((1.0998, 1.1000))), None);
+    }
+
+    #[test]
+    fn bg_ringing_alarm_respects_repeat_times_limit() {
+        let bg = Arc::new(Mutex::new(BackgroundAlarmState::default()));
+        {
+            let mut st = bg.lock().unwrap();
+            st.alarm_sound = false;
+            st.ringing.push(BgRingingAlarm {
+                alert_id: 7,
+                sound: crate::sound::AlarmSoundKind::Chime,
+                repeat_mode: crate::toolbox::AlarmRepeatMode::Constant,
+                remaining_plays: Some(2),
+                next_play_at: Instant::now() - Duration::from_secs(1),
+            });
+        }
+        tick_bg_ringing(&bg);
+        assert_eq!(bg.lock().unwrap().ringing.len(), 1);
+        assert_eq!(bg.lock().unwrap().ringing[0].remaining_plays, Some(1));
+
+        bg.lock().unwrap().ringing[0].next_play_at = Instant::now() - Duration::from_secs(1);
+        tick_bg_ringing(&bg);
+        assert!(bg.lock().unwrap().ringing.is_empty());
     }
 }

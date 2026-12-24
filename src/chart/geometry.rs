@@ -271,9 +271,9 @@ pub fn sync_chart_dataset_state(
     if is_switch && bar_count > 0 {
         state.last_dataset_key = dataset_key;
         state.last_dataset_symbol = symbol.to_string();
-        state.right_offset_bars = default_shift;
-        state.bar_spacing = 9.0;
         if is_symbol_switch {
+            state.right_offset_bars = default_shift;
+            state.bar_spacing = 9.0;
             state.auto_price_scale = true;
         }
         state.drag_mode = DragMode::None;

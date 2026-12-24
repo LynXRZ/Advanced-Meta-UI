@@ -120,10 +120,16 @@ fn result_row(
 
     let mut right = rect.right() - 12.0;
     if selected {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(right - 6.0, rect.center().y),
+            egui::vec2(11.0, 11.0),
+        );
+        crate::ui_icons::svg_image(crate::ui_icons::UiIcon::ArrowReturn, 11.0, pal.muted_fg)
+            .paint_at(ui, icon_rect);
         let used = painter.text(
-            egui::pos2(right, rect.center().y),
+            egui::pos2(icon_rect.left() - 4.0, rect.center().y),
             Align2::RIGHT_CENTER,
-            "Enter ↵",
+            "Enter",
             FontId::monospace(11.0),
             pal.muted_fg,
         );
@@ -268,8 +274,12 @@ impl AdvancedMetaApp {
                                 state.selected = 0;
                             }
                             if clear_w > 0.0 {
-                                let clear =
-                                    egui::Button::new(RichText::new("×").size(18.0)).frame(false);
+                                let clear = egui::Button::image(crate::ui_icons::svg_image(
+                                    crate::ui_icons::UiIcon::Close,
+                                    13.0,
+                                    pal.muted_fg,
+                                ))
+                                .frame(false);
                                 if ui.add_sized([22.0, 22.0], clear).clicked() {
                                     state.query.clear();
                                     state.selected = 0;
@@ -326,8 +336,12 @@ impl AdvancedMetaApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
+                    let fg = ui.visuals().text_color();
+                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::ArrowUp, 11.0, fg);
+                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::ArrowDown, 11.0, fg);
+                    ui.label(RichText::new(s.symbol_search.navigate).size(11.0).color(pal.muted_fg));
+                    ui.add_space(10.0);
                     for (key, label) in [
-                        ("↑↓", s.symbol_search.navigate),
                         ("Enter", s.symbol_search.switch),
                         ("Esc", s.symbol_search.close),
                     ] {

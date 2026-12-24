@@ -93,7 +93,10 @@ fn month_range(month: Month) -> (i64, i64) {
 // shortcut: today's offset is applied to all deals, so across a broker DST change a deal within
 // an hour of midnight can land a day off; store offsets per date if that ever matters.
 fn local_day(ts: i64, server_offset: i64) -> Option<NaiveDate> {
-    Local.timestamp_opt(ts - server_offset, 0).single().map(|t| t.date_naive())
+    Local
+        .timestamp_opt(ts - server_offset, 0)
+        .earliest()
+        .map(|t| t.date_naive())
 }
 
 fn net(d: &HistoryDealItem) -> f64 {

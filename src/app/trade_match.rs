@@ -199,14 +199,16 @@ impl AdvancedMetaApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.monospace(&r.text);
                         if r.targets.is_empty() && has_others {
-                            ui.colored_label(pal.warn_fg, format!("⚠ {}", s.accounts.tm_non_matching))
+                            crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::Warning, 13.0, pal.warn_fg);
+                            ui.colored_label(pal.warn_fg, s.accounts.tm_non_matching)
                                 .on_hover_text(s.accounts.tm_blocked);
                         }
                         for t in &r.targets {
                             let src = if t.by_tag { s.accounts.tm_src_tag } else { s.accounts.tm_src_ticket };
+                            crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::ArrowRight, 13.0, pal.ok_fg);
                             ui.colored_label(
                                 pal.ok_fg,
-                                format!("→ {} #{} [{} · #{}]", t.label, t.ticket, src, &t.hash[..6.min(t.hash.len())]),
+                                format!("{} #{} [{} · #{}]", t.label, t.ticket, src, &t.hash[..6.min(t.hash.len())]),
                             );
                             if !t.by_tag && ui.small_button(s.accounts.tm_unmatch_btn).clicked() {
                                 unmatch = Some((r.ticket, t.exe.clone(), t.ticket));
@@ -217,7 +219,8 @@ impl AdvancedMetaApp {
                 for (label, ticket, sym, sd, _) in &orphans {
                     ui.horizontal_wrapped(|ui| {
                         ui.monospace(format!("{label} #{ticket} {sym} {sd}"));
-                        ui.colored_label(pal.warn_fg, format!("⚠ {}", s.accounts.tm_blocked));
+                        crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::Warning, 13.0, pal.warn_fg);
+                        ui.colored_label(pal.warn_fg, s.accounts.tm_blocked);
                     });
                 }
                 if rows.is_empty() || orphans.is_empty() {
@@ -273,7 +276,10 @@ impl AdvancedMetaApp {
             });
         if let Some((pt, te, tt)) = unmatch {
             self.manual_ticket_links.retain(|l| {
-                !(l.primary_ticket == pt && l.target_ticket == tt && l.target_exe.eq_ignore_ascii_case(&te))
+                !(l.primary_exe.eq_ignore_ascii_case(&primary_exe)
+                    && l.primary_ticket == pt
+                    && l.target_ticket == tt
+                    && l.target_exe.eq_ignore_ascii_case(&te))
             });
         }
         ui.separator();

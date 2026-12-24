@@ -18,6 +18,7 @@ use std::time::Duration;
 enum RunnerCmd {
     Stop,
     SetPaused(bool),
+    SetPollMs(u64),
 }
 
 struct SharedUiState {
@@ -356,6 +357,9 @@ impl CopyTraderPanel {
         self.cfg.copy_existing_on_start = template.cfg.copy_existing_on_start;
         self.cfg.bridge_mode = template.cfg.bridge_mode;
         self.cfg.language = template.cfg.language;
+        if self.cfg.poll_interval_ms != template.cfg.poll_interval_ms {
+            self.set_poll_interval_ms(template.cfg.poll_interval_ms);
+        }
         if rules_changed && self.is_running() {
             self.stop();
         }
@@ -504,7 +508,9 @@ impl CopyTraderPanel {
             return;
         }
         self.apply_text_fields();
-        self.save_config();
+        if self.show_settings {
+            self.save_config();
+        }
 
         if self.cfg.master_terminal_path.trim().is_empty()
             || self.cfg.copier_terminal_path.trim().is_empty()
@@ -572,7 +578,7 @@ impl CopyTraderPanel {
             }
             repaint_ctx.request_repaint();
 
-            let poll_ms = cfg.poll_interval_ms.max(50);
+            let mut poll_ms = cfg.poll_interval_ms.clamp(10, 5000);
             let mut engine = CopierEngine::new(cfg, master, copier);
             engine.paused_new_entries = initial_pause;
 
@@ -606,6 +612,9 @@ impl CopyTraderPanel {
                         }
                         RunnerCmd::SetPaused(p) => {
                             engine.paused_new_entries = p;
+                        }
+                        RunnerCmd::SetPollMs(ms) => {
+                            poll_ms = ms.clamp(10, 5000);
                         }
                     }
                 }
@@ -667,6 +676,26 @@ impl CopyTraderPanel {
         self.show_settings = false;
     }
 
+    pub fn set_poll_interval_ms(&mut self, ms: u64) {
+        let clamped = ms.clamp(10, 5000);
+        if self.cfg.poll_interval_ms != clamped {
+            self.cfg.poll_interval_ms = clamped;
+            if let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(RunnerCmd::SetPollMs(clamped));
+            }
+        }
+    }
+
+    pub fn set_symbol_map(&mut self, map: std::collections::HashMap<String, String>) {
+        if self.cfg.symbol_map != map {
+            let was_running = self.is_running();
+            self.cfg.symbol_map = map;
+            if was_running {
+                self.stop();
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(RunnerCmd::Stop);
@@ -700,7 +729,7 @@ impl CopyTraderPanel {
         let mut lang_changed = false;
 
         let (view, logs, last_error) = {
-            let st = self.shared.lock().unwrap();
+            let st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             (st.view.clone(), st.logs.clone(), st.last_error.clone())
         };
 

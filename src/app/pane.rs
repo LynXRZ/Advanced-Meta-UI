@@ -601,13 +601,45 @@ impl AdvancedMetaApp {
 
     pub(super) fn add_chart_tab(&mut self) {
         let sym = self.active_symbol().to_string();
+        self.add_chart_tab_with_symbol(&sym);
+    }
+
+    pub(super) fn add_chart_tab_with_symbol(&mut self, sym: &str) {
         let tf = self.active_timeframe();
         let id = self.next_id;
         self.next_id += 1;
-        let pane = ChartPane::new(id, sym, tf);
+        let pane = ChartPane::new(id, sym.to_string(), tf);
         self.chart_tabs.push(new_tab_state(pane));
         let new_idx = self.chart_tabs.len() - 1;
         self.switch_chart_tab(new_idx);
+    }
+
+    /// Focuses an open chart pane matching `symbol` (switching tabs if needed),
+    /// or opens a new chart tab for `symbol` if none exists.
+    pub(super) fn focus_or_open_chart_for_symbol(&mut self, symbol: &str) {
+        if let Some(p_idx) = self
+            .panes
+            .iter()
+            .position(|p| p.symbol.eq_ignore_ascii_case(symbol))
+        {
+            self.active_pane = p_idx;
+            return;
+        }
+        for (t_idx, tab) in self.chart_tabs.iter().enumerate() {
+            if t_idx == self.active_chart_tab {
+                continue;
+            }
+            if let Some(p_idx) = tab
+                .panes
+                .iter()
+                .position(|p| p.symbol.eq_ignore_ascii_case(symbol))
+            {
+                self.switch_chart_tab(t_idx);
+                self.active_pane = p_idx;
+                return;
+            }
+        }
+        self.add_chart_tab_with_symbol(symbol);
     }
 
     pub(super) fn close_chart_tab(&mut self, idx: usize) {

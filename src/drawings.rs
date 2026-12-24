@@ -1498,14 +1498,20 @@ pub fn render_favorites_floating_bar(
                     }
 
                     // Orientation toggle (Horizontal <-> Vertical)
-                    let orient_lbl = if *vertical { "↔" } else { "↕" };
+                    let orient_icon = if *vertical {
+                        crate::ui_icons::UiIcon::ArrowsHorizontal
+                    } else {
+                        crate::ui_icons::UiIcon::ArrowsVertical
+                    };
                     let orient_tip = match lang {
                         crate::i18n::Language::English => "Toggle Horizontal / Vertical",
                         crate::i18n::Language::Turkish => "Yatay / Dikey Değiştir",
                     };
-                    let orient_btn = egui::Button::new(
-                        egui::RichText::new(orient_lbl).size(13.0).color(pal.muted_fg),
-                    )
+                    let orient_btn = egui::Button::image(crate::ui_icons::svg_image(
+                        orient_icon,
+                        13.0,
+                        pal.muted_fg,
+                    ))
                     .frame(false);
                     let orient_size = if is_vertical { [30.0, 20.0] } else { [22.0, 26.0] };
                     if ui.add_sized(orient_size, orient_btn).on_hover_text(orient_tip).clicked() {
@@ -1514,10 +1520,18 @@ pub fn render_favorites_floating_bar(
 
                     if favorite_tools.is_empty() {
                         let empty_txt = match lang {
-                            crate::i18n::Language::English => "★ Star tools in groups",
-                            crate::i18n::Language::Turkish => "★ Gruplardan araç yıldızla",
+                            crate::i18n::Language::English => "Star tools in groups",
+                            crate::i18n::Language::Turkish => "Gruplardan araç yıldızla",
                         };
-                        ui.label(egui::RichText::new(empty_txt).size(11.5).color(pal.muted_fg));
+                        ui.horizontal(|ui| {
+                            crate::ui_icons::icon(
+                                ui,
+                                crate::ui_icons::UiIcon::StarFilled,
+                                12.0,
+                                pal.muted_fg,
+                            );
+                            ui.label(egui::RichText::new(empty_txt).size(11.5).color(pal.muted_fg));
+                        });
                     } else {
                         for &tool in favorite_tools {
                             let active = mgr.active_tool == tool;
@@ -3500,17 +3514,26 @@ pub fn trade_setup_summary(
     else {
         return None;
     };
-    if tick_value <= 0.0 || tick_size <= 0.0 {
+    if tick_value <= 0.0
+        || tick_size <= 0.0
+        || !tick_value.is_finite()
+        || !tick_size.is_finite()
+        || !entry_price.is_finite()
+        || !sl_price.is_finite()
+        || !tp_price.is_finite()
+        || extra_tps.iter().any(|(p, pct)| !p.is_finite() || !pct.is_finite())
+    {
         return None;
     }
     let entry_prices = ladder_entry_prices(*entry_price, *ladder_from_price, *split_entries);
     let entry_sizes = match risk_mode.resolve_dollar(equity) {
         // Percent of an equity we haven't received yet must not silently become min lot.
         Some(_) if risk_mode.is_percent() && equity <= 0.0 => return None,
+        Some(risk) if !risk.is_finite() || risk <= 0.0 => return None,
         Some(risk) => crate::protocol::compute_split_entry_sizes(
             &entry_prices,
             *sl_price,
-            risk.max(1e-9),
+            risk,
             tick_value,
             tick_size,
         )?,
@@ -4222,5 +4245,21 @@ mod tests {
         // Styles saved before fill colors existed still load.
         let old = r#"{"line_width":1.0,"line_style":"Solid","fill_alpha":32}"#;
         assert_eq!(serde_json::from_str::<DrawingStyle>(old).unwrap().fill_color, None);
+    }
+
+    #[test]
+    fn trade_setup_summary_rejects_invalid_or_non_finite_risk() {
+        for bad in [
+            RiskMode::Dollar(0.0),
+            RiskMode::Dollar(-10.0),
+            RiskMode::Dollar(f64::NAN),
+            RiskMode::Percent(f64::INFINITY),
+        ] {
+            let geom = sizing_setup(bad);
+            assert!(
+                trade_setup_summary(&geom, 1000.0, 1.0, 0.00001, 0.01, 50.0, 0.01).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
     }
 }

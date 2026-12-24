@@ -48,6 +48,7 @@ pub enum ToolboxTab {
     Mailbox,
     Calendar,
     Alerts,
+    Notifications,
     Articles,
     Codebase,
     Experts,
@@ -55,7 +56,7 @@ pub enum ToolboxTab {
 }
 
 impl ToolboxTab {
-    pub const ALL: [ToolboxTab; 11] = [
+    pub const ALL: [ToolboxTab; 12] = [
         ToolboxTab::Trades,
         ToolboxTab::Exposure,
         ToolboxTab::History,
@@ -63,6 +64,7 @@ impl ToolboxTab {
         ToolboxTab::Mailbox,
         ToolboxTab::Calendar,
         ToolboxTab::Alerts,
+        ToolboxTab::Notifications,
         ToolboxTab::Articles,
         ToolboxTab::Codebase,
         ToolboxTab::Experts,
@@ -79,6 +81,10 @@ impl ToolboxTab {
             ToolboxTab::Mailbox => t.tab_mailbox,
             ToolboxTab::Calendar => t.tab_calendar,
             ToolboxTab::Alerts => t.tab_alerts,
+            ToolboxTab::Notifications => match lang {
+                Language::English => "Notifications",
+                Language::Turkish => "Bildirimler",
+            },
             ToolboxTab::Articles => t.tab_articles,
             ToolboxTab::Codebase => t.tab_codebase,
             ToolboxTab::Experts => t.tab_experts,
@@ -154,6 +160,18 @@ impl Default for AlarmDisplay {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AlarmRepeatMode {
+    #[default]
+    Once,
+    EveryMinutes(u32),
+    Constant,
+}
+
+fn default_alarm_priority() -> u8 {
+    2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriceAlert {
     pub id: u64,
@@ -164,6 +182,36 @@ pub struct PriceAlert {
     pub enabled: bool,
     pub hits: u32,
     pub last_triggered: String,
+    #[serde(default = "default_alarm_priority")]
+    pub priority: u8,
+    #[serde(default)]
+    pub sound: crate::sound::AlarmSoundKind,
+    #[serde(default)]
+    pub repeat_mode: AlarmRepeatMode,
+    #[serde(default)]
+    pub repeat_times: u32,
+    #[serde(default)]
+    pub focus_chart: bool,
+}
+
+impl Default for PriceAlert {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            symbol: String::new(),
+            condition: AlertCondition::Pending,
+            value: 0.0,
+            note: String::new(),
+            enabled: true,
+            hits: 0,
+            last_triggered: String::new(),
+            priority: 2,
+            sound: crate::sound::AlarmSoundKind::Chime,
+            repeat_mode: AlarmRepeatMode::Once,
+            repeat_times: 1,
+            focus_chart: false,
+        }
+    }
 }
 
 impl PriceAlert {
@@ -241,6 +289,9 @@ pub enum ToolboxAction {
     DeleteAlert(u64),
     MarkMailRead(u64),
     ClearMailbox,
+    MarkAllNotificationsRead,
+    ClearNotifications,
+    OpenSymbolChart(String),
 }
 
 pub struct ToolboxUiState {
@@ -256,6 +307,12 @@ pub struct ToolboxUiState {
     pub alert_symbol: String,
     pub alert_value: String,
     pub alert_note: String,
+    pub alert_priority: u8,
+    pub alert_sound: crate::sound::AlarmSoundKind,
+    pub alert_repeat_mode: AlarmRepeatMode,
+    pub alert_repeat_minutes: u32,
+    pub alert_repeat_times: u32,
+    pub alert_focus_chart: bool,
     pub article_filter: String,
     pub codebase_category: String,
     pub codebase_filter: String,
@@ -278,6 +335,12 @@ impl Default for ToolboxUiState {
             alert_symbol: "EURUSD".into(),
             alert_value: String::new(),
             alert_note: String::new(),
+            alert_priority: 2,
+            alert_sound: crate::sound::AlarmSoundKind::Chime,
+            alert_repeat_mode: AlarmRepeatMode::Once,
+            alert_repeat_minutes: 5,
+            alert_repeat_times: 1,
+            alert_focus_chart: false,
             article_filter: String::new(),
             codebase_category: "ALL".into(),
             codebase_filter: String::new(),
@@ -304,18 +367,27 @@ pub struct ToolboxData<'a> {
     pub calendar_error: &'a str,
     pub calendar_loading: bool,
     pub alerts: &'a [PriceAlert],
+    pub notifications: &'a [crate::app::notifications::AppNotification],
     pub symbols: &'a [String],
     pub codebase: &'a [CodebaseItem],
     pub experts_logs: &'a [crate::protocol::TerminalLogLine],
     pub journal_logs: &'a [crate::protocol::TerminalLogLine],
     pub app_logs: &'a [LogEntry],
     pub hide_sensitive_info: bool,
+    pub server_offset: i64,
     pub lang: Language,
 }
 
-fn fmt_unix(ts: i64) -> String {
-    DateTime::from_timestamp(ts, 0)
+fn fmt_unix_local(ts: i64, server_offset: i64) -> String {
+    use chrono::TimeZone;
+    let utc_ts = ts - server_offset;
+    chrono::Local
+        .timestamp_opt(utc_ts, 0)
+        .earliest()
         .map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
+        .or_else(|| {
+            DateTime::from_timestamp(utc_ts, 0).map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
+        })
         .unwrap_or_else(|| "—".into())
 }
 
@@ -437,6 +509,11 @@ pub fn render_toolbox(
                         label = mailbox_tab_label(lang, unread_mail);
                     } else if tab == ToolboxTab::Alerts && armed_alerts > 0 {
                         label = alerts_tab_label(lang, armed_alerts);
+                    } else if tab == ToolboxTab::Notifications {
+                        let unread_notif = data.notifications.iter().filter(|n| !n.read).count();
+                        if unread_notif > 0 {
+                            label = format!("{} ({unread_notif})", tab.label(lang));
+                        }
                     }
                     let selected = !minimized && state.active_tab == tab;
                     if ui.selectable_label(selected, label).clicked() {
@@ -448,16 +525,19 @@ pub fn render_toolbox(
         },
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            let (min_lbl, min_tip) = if minimized {
-                ("↑", t.expand_panel_hover)
+            let tint = ui.visuals().text_color();
+            let (min_icon, min_tip) = if minimized {
+                (crate::ui_icons::UiIcon::ArrowUp, t.expand_panel_hover)
             } else {
-                ("↓", t.minimize_panel_hover)
+                (crate::ui_icons::UiIcon::ArrowDown, t.minimize_panel_hover)
             };
-            if ui.small_button(min_lbl).on_hover_text(min_tip).clicked() {
+            if crate::ui_icons::small_icon_button(ui, min_icon, 11.0, tint)
+                .on_hover_text(min_tip)
+                .clicked()
+            {
                 panel_action = ToolboxPanelAction::ToggleMinimize;
             }
-            if ui
-                .small_button("×")
+            if crate::ui_icons::small_icon_button(ui, crate::ui_icons::UiIcon::Close, 11.0, tint)
                 .on_hover_text(t.close_panel_hover)
                 .clicked()
             {
@@ -482,6 +562,7 @@ pub fn render_toolbox(
         ToolboxTab::Mailbox => render_mailbox(ui, state, &data, &mut actions),
         ToolboxTab::Calendar => render_calendar(ui, state, &data, &mut actions),
         ToolboxTab::Alerts => render_alerts(ui, state, &data, &mut actions),
+        ToolboxTab::Notifications => render_notifications_tab(ui, &data, &mut actions, lang),
         ToolboxTab::Articles => render_articles(ui, state, lang),
         ToolboxTab::Codebase => render_codebase(ui, state, &data, &mut actions),
         ToolboxTab::Experts => render_logs(ui, state, experts_log_title, data.experts_logs, &[], &mut actions, lang),
@@ -533,7 +614,7 @@ fn render_bordered_table(
         pal.muted_fg.r(),
         pal.muted_fg.g(),
         pal.muted_fg.b(),
-        if pal.is_dark { 75 } else { 95 },
+        if pal.is_dark { 135 } else { 150 },
     );
     let border_stroke = Stroke::new(1.0, border_col);
     let zebra_fill = ui.visuals().faint_bg_color;
@@ -679,6 +760,10 @@ fn render_bordered_table(
                     if row_i % 2 == 1 {
                         ui.painter().rect_filled(row_rect, 0.0, zebra_fill);
                     }
+                    ui.painter().line_segment(
+                        [row_rect.left_top(), row_rect.right_top()],
+                        border_stroke,
+                    );
                     ui.painter().line_segment(
                         [row_rect.left_bottom(), row_rect.right_bottom()],
                         border_stroke,
@@ -1268,7 +1353,7 @@ fn render_history(
                 let d = &trade_rows[row_i];
                 match col_i {
                     0 => {
-                        ui.monospace(fmt_unix(d.time));
+                        ui.monospace(fmt_unix_local(d.time, data.server_offset));
                     }
                     1 => {
                         ui.monospace(format!("#{}", d.ticket));
@@ -1350,7 +1435,7 @@ fn render_history(
                 let o = &data.history_orders[row_i];
                 match col_i {
                     0 => {
-                        ui.monospace(fmt_unix(o.time_setup));
+                        ui.monospace(fmt_unix_local(o.time_setup, data.server_offset));
                     }
                     1 => {
                         ui.monospace(format!("#{}", o.ticket));
@@ -1461,12 +1546,25 @@ fn render_mailbox(
     ui.columns(2, |cols| {
         egui::ScrollArea::vertical().id_salt("mail_list").show(&mut cols[0], |ui| {
             for m in data.mailbox {
-                let prefix = if m.unread { "● " } else { "" };
                 let selected = state.selected_mail_id == Some(m.id);
-                if ui
-                    .selectable_label(selected, format!("{}{} — {} ({})", prefix, m.subject, m.from, m.time))
-                    .clicked()
-                {
+                let clicked = ui
+                    .horizontal(|ui| {
+                        if m.unread {
+                            crate::ui_icons::icon(
+                                ui,
+                                crate::ui_icons::UiIcon::DotFilled,
+                                8.0,
+                                ui.visuals().hyperlink_color,
+                            );
+                        }
+                        ui.selectable_label(
+                            selected,
+                            format!("{} — {} ({})", m.subject, m.from, m.time),
+                        )
+                        .clicked()
+                    })
+                    .inner;
+                if clicked {
                     state.selected_mail_id = Some(m.id);
                     actions.push(ToolboxAction::MarkMailRead(m.id));
                 }
@@ -1601,7 +1699,7 @@ fn render_alerts(
         ui.add(egui::TextEdit::singleline(&mut state.alert_note).hint_text(a_s.note_hint).desired_width(150.0));
         if ui.button(t.create_alert_btn).clicked() {
             if let Ok(val) = state.alert_value.trim().parse::<f64>() {
-                if val > 0.0 {
+                if val.is_finite() && val > 0.0 {
                     actions.push(ToolboxAction::AddAlert {
                         symbol: state.alert_symbol.clone(),
                         value: val,
@@ -1676,6 +1774,12 @@ fn render_articles(ui: &mut egui::Ui, state: &mut ToolboxUiState, lang: Language
         ui.label(t.filter_label);
         ui.add(egui::TextEdit::singleline(&mut state.article_filter).desired_width(220.0));
         ui.hyperlink_to(t.browse_articles_link, "https://www.mql5.com/en/articles");
+        crate::ui_icons::icon(
+            ui,
+            crate::ui_icons::UiIcon::ArrowUpRight,
+            11.0,
+            ui.visuals().hyperlink_color,
+        );
     });
     ui.separator();
     let q = state.article_filter.trim().to_lowercase();
@@ -1739,6 +1843,12 @@ fn render_codebase(
             actions.push(ToolboxAction::RefreshCodebase);
         }
         ui.hyperlink_to(t.codebase_link_label, "https://www.mql5.com/en/code/mt5");
+        crate::ui_icons::icon(
+            ui,
+            crate::ui_icons::UiIcon::ArrowUpRight,
+            11.0,
+            ui.visuals().hyperlink_color,
+        );
     });
     ui.separator();
 
@@ -1786,7 +1896,7 @@ fn render_codebase(
                     ui.monospace(format!("{:.1} KB", item.size_bytes as f64 / 1024.0));
                 }
                 5 => {
-                    ui.monospace(fmt_unix(item.modified));
+                    ui.monospace(fmt_unix_local(item.modified, 0));
                 }
                 _ => {}
             }
@@ -1888,6 +1998,79 @@ fn render_logs(
     );
 }
 
+fn render_notifications_tab(
+    ui: &mut egui::Ui,
+    data: &ToolboxData<'_>,
+    actions: &mut Vec<ToolboxAction>,
+    lang: Language,
+) {
+    let pal = if ui.visuals().dark_mode {
+        ThemePalette::dark()
+    } else {
+        ThemePalette::light()
+    };
+    let tr = matches!(lang, Language::Turkish);
+    let unread = data.notifications.iter().filter(|n| !n.read).count();
+    ui.horizontal(|ui| {
+        ui.weak(if tr {
+            format!("{} bildirim ({unread} okunmamış)", data.notifications.len())
+        } else {
+            format!("{} notifications ({unread} unread)", data.notifications.len())
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let clear_lbl = if tr { "Temizle" } else { "Clear all" };
+            if ui.small_button(clear_lbl).clicked() {
+                actions.push(ToolboxAction::ClearNotifications);
+            }
+            let read_lbl = if tr { "Okundu İşaretle" } else { "Mark all read" };
+            if ui.small_button(read_lbl).clicked() {
+                actions.push(ToolboxAction::MarkAllNotificationsRead);
+            }
+        });
+    });
+    ui.separator();
+
+    if data.notifications.is_empty() {
+        ui.add_space(16.0);
+        ui.weak(if tr {
+            "Henüz bildirim geçmişi yok."
+        } else {
+            "No notification history yet."
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("toolbox_notifications_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for n in data.notifications.iter().rev() {
+                let accent = n.severity.color(&pal);
+                ui.horizontal(|ui| {
+                    ui.weak(RichText::new(&n.timestamp).monospace().size(11.5));
+                    crate::ui_icons::icon(ui, n.kind.icon(), 12.0, accent);
+                    ui.colored_label(
+                        accent,
+                        RichText::new(format!("[{}] {}", n.kind.tag_label(tr), n.title)).strong(),
+                    );
+                    if !n.message.is_empty() {
+                        ui.label(&n.message);
+                    }
+                    if !n.detail.is_empty() {
+                        ui.weak(&n.detail);
+                    }
+                    if let Some(sym) = &n.symbol {
+                        let chart_lbl = if tr { "Grafik" } else { "Chart" };
+                        if ui.small_button(chart_lbl).clicked() {
+                            actions.push(ToolboxAction::OpenSymbolChart(sym.clone()));
+                        }
+                    }
+                });
+                ui.separator();
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1951,12 +2134,14 @@ mod tests {
                                     calendar_error: "",
                                     calendar_loading: false,
                                     alerts: &[],
+                                    notifications: &[],
                                     symbols: &[],
                                     codebase: &[],
                                     experts_logs: &[],
                                     journal_logs: &[],
                                     app_logs: &[],
                                     hide_sensitive_info: false,
+                                    server_offset: 0,
                                     lang: Language::English,
                                 };
                                 let mut changed = None;

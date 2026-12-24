@@ -806,15 +806,17 @@ pub fn resolve_symbol_for_account(requested: &str, available: &[String]) -> Stri
 }
 
 pub fn strip_common_suffix(sym: &str) -> String {
-    let lower = sym.to_lowercase();
     for sep in ['.', '_', '-', '#'] {
-        if let Some(idx) = lower.find(sep) {
+        if let Some(idx) = sym.find(sep) {
             if idx >= 4 {
                 return sym[..idx].to_string();
             }
         }
     }
-    if lower.len() == 7 && (lower.ends_with('m') || lower.ends_with('c') || lower.ends_with('i')) {
+    if sym.is_ascii()
+        && sym.len() == 7
+        && matches!(sym.as_bytes()[6], b'm' | b'M' | b'c' | b'C' | b'i' | b'I')
+    {
         return sym[..6].to_string();
     }
     sym.to_string()
@@ -858,26 +860,29 @@ impl DirectMt5Client {
         let access: u32 = 0xC000_0000; // GENERIC_READ | GENERIC_WRITE
 
         let handle = unsafe {
-            let mut h = CreateFileW(
-                pipe_wide.as_ptr(),
-                access,
-                0,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
-            if h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY {
-                if WaitNamedPipeW(pipe_wide.as_ptr(), timeout_ms.clamp(100, 10_000) as u32) != 0 {
-                    h = CreateFileW(
-                        pipe_wide.as_ptr(),
-                        access,
-                        0,
-                        std::ptr::null(),
-                        OPEN_EXISTING,
-                        0,
-                        std::ptr::null_mut(),
-                    );
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(timeout_ms.clamp(100, 10_000));
+            let mut h;
+            loop {
+                h = CreateFileW(
+                    pipe_wide.as_ptr(),
+                    access,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY {
+                    break;
+                }
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let wait_ms = rem.as_millis().clamp(1, 10_000) as u32;
+                if WaitNamedPipeW(pipe_wide.as_ptr(), wait_ms) == 0 {
+                    break;
                 }
             }
             if h == INVALID_HANDLE_VALUE || h.is_null() {
@@ -1225,7 +1230,7 @@ impl DirectMt5Client {
         from_ts: i64,
         to_ts: i64,
     ) -> Result<Vec<HistoryDealItem>, String> {
-        self.fetch_history_deals_limited(from_ts, to_ts, 500)
+        self.fetch_history_deals_limited(from_ts, to_ts, 5_000)
     }
 
     /// Newest first, at most `limit` deals.
@@ -1551,11 +1556,12 @@ impl DirectMt5Client {
             Ok(i) => i,
             Err(e) => return PipeTradeResult { error: e, ..Default::default() },
         };
+        let norm_vol = normalize_lot(volume, info.volume_min, info.volume_max, info.volume_step);
         let req = WireTradeRequest {
             action: TRADE_ACTION_PENDING,
             magic,
             symbol: symbol.to_string(),
-            volume,
+            volume: norm_vol,
             price: round_to_digits(price, info.digits),
             sl: round_to_digits(sl, info.digits),
             tp: round_to_digits(tp, info.digits),
@@ -1741,6 +1747,11 @@ impl PythonPipeClient {
             .map_err(|e| format!("spawn Python RPC worker: {e}"))?;
         let stdin = child.stdin.take().ok_or("missing python rpc stdin")?;
         let stdout_raw = child.stdout.take().ok_or("missing python rpc stdout")?;
+        if let Some(mut stderr_raw) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut stderr_raw, &mut std::io::sink());
+            });
+        }
         let mut stdout = BufReader::new(stdout_raw);
 
         let mut ready_line = String::new();
@@ -1999,6 +2010,19 @@ impl AnyMt5Client {
         }
     }
 
+    pub fn copy_rates_from_pos(
+        &mut self,
+        symbol: &str,
+        tf_code: u32,
+        start_pos: u32,
+        count: u32,
+    ) -> Result<Vec<BarItem>, String> {
+        match self {
+            AnyMt5Client::Rust(c) => c.copy_rates_from_pos(symbol, tf_code, start_pos, count),
+            AnyMt5Client::Python(_) => Ok(Vec::new()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn open_market(
         &mut self,
@@ -2252,7 +2276,7 @@ pub fn pipe_exists_in_namespace(terminal_exe_path: &str) -> bool {
         return false;
     }
     let Ok(entries) = std::fs::read_dir(r"\\.\pipe\") else {
-        return true;
+        return false;
     };
     entries
         .flatten()
@@ -2424,5 +2448,13 @@ mod tests {
         assert_eq!(ord.order_type, "BUY");
         assert_eq!(ord.state, "FILLED");
         assert_eq!(ord.symbol, "EURUSD");
+    }
+
+    #[test]
+    fn strip_common_suffix_handles_non_ascii_without_panic() {
+        assert_eq!(strip_common_suffix("EURUSD.pro"), "EURUSD");
+        assert_eq!(strip_common_suffix("EURUSDm"), "EURUSD");
+        assert_eq!(strip_common_suffix("İSTANBUL"), "İSTANBUL");
+        assert_eq!(strip_common_suffix("İŞÇÖÜĞ.m"), "İŞÇÖÜĞ");
     }
 }

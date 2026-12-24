@@ -408,8 +408,28 @@ impl AdvancedMetaApp {
                 };
             }
             MenuCommand::ToggleVolume => self.show_volume = !self.show_volume,
-            MenuCommand::ToggleEma20 => self.show_ema20 = !self.show_ema20,
-            MenuCommand::ToggleEma50 => self.show_ema50 = !self.show_ema50,
+            MenuCommand::ToggleEma20 | MenuCommand::ToggleEma50 => {
+                let period = if matches!(cmd, MenuCommand::ToggleEma20) { 20 } else { 50 };
+                if let Some(ind) = self.indicators.iter_mut().find(|i| {
+                    i.kind == crate::indicators::IndicatorKind::Ema && i.period == period
+                }) {
+                    ind.enabled = !ind.enabled;
+                } else {
+                    let pal = self.palette();
+                    let color = if period == 20 { pal.ema20 } else { pal.ema50 };
+                    let id = self.next_indicator_id;
+                    self.next_indicator_id += 1;
+                    self.indicators.push(crate::indicators::ChartIndicator {
+                        id,
+                        kind: crate::indicators::IndicatorKind::Ema,
+                        enabled: true,
+                        period,
+                        color: color.to_array(),
+                        line_width: 1.5,
+                        deviations: 2.0,
+                    });
+                }
+            }
             MenuCommand::ToggleTradeLines => self.show_trade_lines = !self.show_trade_lines,
             MenuCommand::ZoomIn => {
                 let pane = self.active_pane_mut();
@@ -487,7 +507,8 @@ impl AdvancedMetaApp {
                 || self.show_restricted_warning
                 || self.show_order_window
                 || self.show_settings_modal
-                || self.show_about_modal)
+                || self.show_about_modal
+                || self.show_welcome_changelog)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             if self.show_restricted_disclaimer {
@@ -503,6 +524,8 @@ impl AdvancedMetaApp {
                 self.show_settings_modal = false;
             } else if self.show_about_modal {
                 self.show_about_modal = false;
+            } else if self.show_welcome_changelog {
+                self.dismiss_welcome_changelog();
             }
             return;
         }
@@ -551,6 +574,25 @@ impl AdvancedMetaApp {
                 cmd = Some(MenuCommand::ZoomIn);
             }
         });
+        let tab_dir = ctx.input_mut(|i| {
+            if i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Tab,
+            ) {
+                Some(-1isize)
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) {
+                Some(1isize)
+            } else {
+                None
+            }
+        });
+        if let Some(dir) = tab_dir {
+            let n = self.chart_tabs.len();
+            if n > 1 {
+                let next = (self.active_chart_tab as isize + dir).rem_euclid(n as isize) as usize;
+                self.switch_chart_tab(next);
+            }
+        }
         if let Some(c) = cmd {
             self.handle_menu_command(c, ctx);
         }

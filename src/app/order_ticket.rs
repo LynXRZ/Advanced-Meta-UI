@@ -223,14 +223,19 @@ impl AdvancedMetaApp {
         let algo_disabled = self.accounts_with_algo_trading_disabled();
         if !algo_disabled.is_empty() {
             let tag = self.s().tags.trade;
-            self.push_log(
+            let msg = format!(
+                "Order blocked — Algo Trading is disabled on: {}. Enable Algo Trading (Ctrl+E) in MT5.",
+                algo_disabled.join(", ")
+            );
+            self.push_log(tag, msg.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Trade,
+                super::notifications::NotificationSeverity::Error,
                 tag,
-                format!(
-                    "Order blocked — Algo Trading is disabled on: {}. Enable Algo Trading (Ctrl+E) in MT5.",
-                    algo_disabled.join(", ")
-                ),
-                false,
-                true,
+                msg,
+                "",
+                Some(order_sym),
+                10,
             );
             self.show_algo_trading_warning = true;
             return;
@@ -257,20 +262,59 @@ impl AdvancedMetaApp {
 
         if let Some(reason) = self.guardian_block_reason_for_targets(&target_exes) {
             let tag = self.s().tags.guardian;
-            self.push_log(tag, reason, false, true);
+            let title = match self.language {
+                crate::i18n::Language::English => "Order Cancelled — Guardian Limit",
+                crate::i18n::Language::Turkish => "Emir İptal Edildi — Guardian Limiti",
+            };
+            self.push_log(tag, reason.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Guardian,
+                super::notifications::NotificationSeverity::Error,
+                title,
+                reason,
+                "",
+                Some(order_sym),
+                10,
+            );
+            if self.alarm_sound {
+                crate::sound::play_sl_hit_sound();
+            }
             return;
         }
 
         if self.multi_copy_enabled && self.broadcast_all_accounts && target_exes.is_empty() {
             let tag = self.s().tags.trade;
-            self.push_log(tag, "No connected target accounts enabled for broadcast", false, true);
+            let msg = "No connected target accounts enabled for broadcast";
+            self.push_log(tag, msg, false, true);
+            self.notify(
+                super::notifications::NotificationKind::Trade,
+                super::notifications::NotificationSeverity::Warning,
+                tag,
+                msg,
+                "",
+                Some(order_sym),
+                8,
+            );
             return;
         }
 
         if !target_exes.is_empty() {
             let batch_id = self.next_id;
             self.next_id += 1;
-            let ref_eq = self.account.as_ref().map(|a| a.equity).unwrap_or(0.0);
+            let ref_eq = self
+                .account
+                .as_ref()
+                .map(|a| a.equity)
+                .filter(|&eq| eq > 0.0)
+                .or_else(|| {
+                    let p_exe = self.active_terminal_exe();
+                    self.multi_slots
+                        .iter()
+                        .find(|s| s.connected && s.exe_path.eq_ignore_ascii_case(&p_exe))
+                        .and_then(|s| s.account.as_ref())
+                        .map(|a| a.equity)
+                })
+                .unwrap_or(0.0);
             self.multi_bridge.send(MultiCommand::BroadcastOrder {
                 batch_id,
                 targets: target_exes,
@@ -466,12 +510,15 @@ impl AdvancedMetaApp {
                 let tk = self.ticks.get(&ord_sym);
                 let bid_str = tk.map(|t| format!("{:.d$}", t.bid)).unwrap_or_else(|| "---".into());
                 let ask_str = tk.map(|t| format!("{:.d$}", t.ask)).unwrap_or_else(|| "---".into());
+                let primary_exe = self.active_terminal_exe();
                 let has_pipe = if self.multi_copy_enabled && self.broadcast_all_accounts {
                     self.multi_slots
                         .iter()
                         .any(|s| s.connected && *self.multi_enabled.get(&s.exe_path).unwrap_or(&true))
                 } else {
-                    self.multi_slots.iter().any(|s| s.connected)
+                    self.multi_slots
+                        .iter()
+                        .any(|s| s.connected && s.exe_path.eq_ignore_ascii_case(&primary_exe))
                 };
                 let can_trade = if self.multi_copy_enabled && self.broadcast_all_accounts {
                     has_pipe

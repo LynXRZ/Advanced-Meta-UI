@@ -4,3 +4,8 @@ mql5/*.log
 mql5/*.ex5
 .DS_Store
 Thumbs.db
+*.pfx
+*.p12
+*.key
+*.pem
+*.snk

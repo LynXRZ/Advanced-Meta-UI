@@ -170,7 +170,7 @@ pub fn parse_forexfactory(json: &str) -> Result<Vec<NewsItem>, String> {
             })
         })
         .collect();
-    items.sort_by_key(|i| i.time);
+    items.sort_by_key(|i| (i.time, i.impact as u8));
     Ok(items)
 }
 
@@ -217,7 +217,7 @@ pub fn parse_tradingview(json: &str) -> Result<Vec<NewsItem>, String> {
             Some(NewsItem { time, currency: r.currency, title: r.title, impact, actual, forecast, previous })
         })
         .collect();
-    items.sort_by_key(|i| i.time);
+    items.sort_by_key(|i| (i.time, i.impact as u8));
     Ok(items)
 }
 
@@ -252,7 +252,7 @@ pub fn parse_fxstreet(json: &str) -> Result<Vec<NewsItem>, String> {
             Some(NewsItem { time, currency, title: r.name, impact, actual, forecast, previous })
         })
         .collect();
-    items.sort_by_key(|i| i.time);
+    items.sort_by_key(|i| (i.time, i.impact as u8));
     Ok(items)
 }
 

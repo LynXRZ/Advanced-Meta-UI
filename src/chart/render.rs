@@ -4,7 +4,7 @@ use crate::drawings::{
     apply_drawing_drag, build_geometry, freehand_geometry,hit_test_drawings, render_all_drawings, ChartDrawing,
     ChartTransform, DrawingDragState, DrawingGeometry, DrawingTool, MeasureOverlay, PendingDrawing,
 };
-use crate::indicators::compute_ema;
+use crate::indicators::{compute_bollinger_bands, compute_ema, compute_sma, IndicatorKind};
 use crate::protocol::{estimate_price_pnl, format_pnl_badge};
 use crate::theme::{contrast_text, LineStyle};
 
@@ -17,8 +17,8 @@ use super::geometry::{
 };
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line};
 use super::trade_lines::{
-    candles_reach_right, draw_side_pill, format_order_line_label, format_position_line_label,
-    format_stop_line_label, LabelSide, TradeLineSpec,
+    candles_reach_right, compute_r_multiple, draw_side_pill_segments, format_order_line_label,
+    format_position_line_segments, format_stop_line_label, LabelSide, TradeLineSpec,
 };
 use super::{
     ChartOutput, ChartParams, ChartState, ChartStyle, DragMode, SharedCrosshair, TradeDragKind,
@@ -66,7 +66,10 @@ pub fn render_chart(
         .filter(|&p| p > 0.0)
         .or_else(|| params.bars.last().map(|b| b.close))
         .unwrap_or(1.0);
-    let sample_price_str = fmt_price(sample_price, params.digits);
+    let sample_price_str: String = fmt_price(sample_price, params.digits)
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '8' } else { c })
+        .collect();
     let price_text_w = painter
         .layout_no_wrap(
             sample_price_str,
@@ -93,7 +96,7 @@ pub fn render_chart(
         .size()
         .x;
     let axis_right_w = (price_text_w.max(cd_text_w) + 10.0).clamp(58.0, 86.0);
-    let axis_bottom_h: f32 = 24.0;
+    let axis_bottom_h: f32 = 26.0;
     // OHLCV/spread now lives in the pane header (next to the ticker/timeframe
     // selectors, in app/chart_grid.rs), not as a strip or badge inside the plot --
     // no top space reserved here.
@@ -337,7 +340,7 @@ pub fn render_chart(
         hover_pos.and_then(|p| {
             find_hovered_alarm_line(
                 p,
-                plot_rect,
+                price_axis_rect,
                 state.last_min_price,
                 state.last_max_price,
                 params.alerts,
@@ -595,10 +598,30 @@ pub fn render_chart(
         let origin = ui.input(|i| i.pointer.press_origin()).or(hover_pos);
         if let Some(p) = origin {
             if price_axis_rect.contains(p) {
-                state.drag_mode = DragMode::PriceAxis;
-                state.trade_drag = None;
-                state.alarm_drag = None;
-                state.drawings.active_drag = None;
+                if let Some(al) = (state.last_max_price > state.last_min_price)
+                    .then(|| {
+                        find_hovered_alarm_line(
+                            p,
+                            price_axis_rect,
+                            state.last_min_price,
+                            state.last_max_price,
+                            params.alerts,
+                            params.symbol,
+                            params.alarm_display.hide_triggered,
+                        )
+                    })
+                    .flatten()
+                {
+                    state.drag_mode = DragMode::AlarmLine;
+                    state.alarm_drag = Some(al);
+                    state.trade_drag = None;
+                    state.drawings.active_drag = None;
+                } else {
+                    state.drag_mode = DragMode::PriceAxis;
+                    state.trade_drag = None;
+                    state.alarm_drag = None;
+                    state.drawings.active_drag = None;
+                }
             } else if time_axis_rect.contains(p) {
                 state.drag_mode = DragMode::TimeAxis;
                 state.trade_drag = None;
@@ -684,7 +707,7 @@ pub fn render_chart(
                     .then(|| {
                         find_hovered_alarm_line(
                             p,
-                            plot_rect,
+                            price_axis_rect,
                             state.last_min_price,
                             state.last_max_price,
                             params.alerts,
@@ -917,10 +940,12 @@ pub fn render_chart(
     }
 
     if let Some(pos) = hover_pos {
-        if plot_rect.contains(pos) {
+        let on_plot = plot_rect.contains(pos);
+        let on_time_axis = time_axis_rect.contains(pos);
+        if on_plot || on_time_axis {
             let (scroll_y, ctrl_held) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
             if scroll_y.abs() > 0.1 {
-                if state.magnifier_enabled && ctrl_held {
+                if on_plot && state.magnifier_enabled && ctrl_held {
                     state.magnifier_diameter = (state.magnifier_diameter + scroll_y * 0.4)
                         .clamp(super::MIN_MAGNIFIER_DIAMETER, super::MAX_MAGNIFIER_DIAMETER);
                 } else {
@@ -928,7 +953,7 @@ pub fn render_chart(
                     let factor = (1.0 + scroll_y * 0.0025).clamp(0.75, 1.35);
                     let new_spacing = (old_spacing * factor).clamp(MIN_BAR_SPACING, MAX_BAR_SPACING);
                     if (new_spacing - old_spacing).abs() > 0.001 {
-                        let dist_from_right_px = plot_rect.max.x - pos.x;
+                        let dist_from_right_px = (plot_rect.max.x - pos.x).clamp(0.0, plot_rect.width());
                         let bars_from_right_old = dist_from_right_px / old_spacing;
                         let bars_from_right_new = dist_from_right_px / new_spacing;
                         state.right_offset_bars += bars_from_right_old - bars_from_right_new;
@@ -968,25 +993,30 @@ pub fn render_chart(
         max_vol = max_vol.max(b.volume);
     }
 
-    let ema20 = if params.show_ema20 {
-        Some(compute_ema(series_bars, 20))
-    } else {
-        None
-    };
-    let ema50 = if params.show_ema50 {
-        Some(compute_ema(series_bars, 50))
-    } else {
-        None
-    };
-
-    if let Some(ref e20) = ema20 {
-        for v in e20[start_idx..end_idx].iter().flatten() {
-            auto_min_p = auto_min_p.min(*v);
-            auto_max_p = auto_max_p.max(*v);
+    let mut custom_indicators: Vec<(Vec<Option<f64>>, Color32, f32)> = Vec::new();
+    for ind in params.indicators.iter().filter(|ind| ind.enabled) {
+        let [r, g, b, a] = ind.color;
+        let col = Color32::from_rgba_unmultiplied(r, g, b, a);
+        match ind.kind {
+            IndicatorKind::Ema => {
+                custom_indicators.push((compute_ema(series_bars, ind.period), col, ind.line_width));
+            }
+            IndicatorKind::Sma => {
+                custom_indicators.push((compute_sma(series_bars, ind.period), col, ind.line_width));
+            }
+            IndicatorKind::BollingerBands => {
+                let (mid, upper, lower) =
+                    compute_bollinger_bands(series_bars, ind.period.max(2), ind.deviations);
+                let mid_col = Color32::from_rgba_unmultiplied(r, g, b, (a / 2).max(90));
+                custom_indicators.push((mid, mid_col, ind.line_width));
+                custom_indicators.push((upper, col, ind.line_width));
+                custom_indicators.push((lower, col, ind.line_width));
+            }
         }
     }
-    if let Some(ref e50) = ema50 {
-        for v in e50[start_idx..end_idx].iter().flatten() {
+
+    for (vals, _, _) in &custom_indicators {
+        for v in vals[start_idx..end_idx].iter().flatten() {
             auto_min_p = auto_min_p.min(*v);
             auto_max_p = auto_max_p.max(*v);
         }
@@ -996,28 +1026,48 @@ pub fn render_chart(
     auto_min_p -= raw_span * 0.12;
     auto_max_p += raw_span * 0.08;
 
-    // Apply right price-axis vertical drag scaling and unlocked vertical panning
+    let scale_price_axis = |state: &mut ChartState, scale: f64| {
+        if state.auto_price_scale {
+            state.auto_price_scale = false;
+            state.manual_min_price = auto_min_p;
+            state.manual_max_price = auto_max_p;
+        }
+        let mid = (state.manual_min_price + state.manual_max_price) * 0.5;
+        let half = ((state.manual_max_price - state.manual_min_price) * 0.5).max(1e-9);
+        let min_half = 10.0_f64.powi(-(params.digits as i32)) * 4.0;
+        let new_half = (half * scale).max(min_half);
+        state.manual_min_price = mid - new_half;
+        state.manual_max_price = mid + new_half;
+    };
+
+    // Apply right price-axis vertical drag scaling, scroll-wheel scaling, and unlocked vertical panning
     if response.dragged_by(egui::PointerButton::Primary) && !state.radial_wheel_active {
         let dy = response.drag_delta().y;
         if state.drag_mode == DragMode::PriceAxis && dy.abs() > 0.01 {
-            if state.auto_price_scale {
-                state.auto_price_scale = false;
-                state.manual_min_price = auto_min_p;
-                state.manual_max_price = auto_max_p;
-            }
-            let mid = (state.manual_min_price + state.manual_max_price) * 0.5;
-            let half = ((state.manual_max_price - state.manual_min_price) * 0.5).max(1e-9);
             let scale = (1.0 + dy as f64 * 0.008).clamp(0.5, 2.0);
-            let min_half = 10.0_f64.powi(-(params.digits as i32)) * 4.0;
-            let new_half = (half * scale).max(min_half);
-            state.manual_min_price = mid - new_half;
-            state.manual_max_price = mid + new_half;
+            scale_price_axis(state, scale);
         } else if state.drag_mode == DragMode::Plot && !state.auto_price_scale && dy.abs() > 0.01 {
             let cur_span = state.manual_max_price - state.manual_min_price;
             let shift = (dy as f64 / plot_rect.height().max(1.0) as f64) * cur_span;
             state.manual_min_price += shift;
             state.manual_max_price += shift;
         }
+    } else if hover_pos.is_some_and(|p| price_axis_rect.contains(p)) {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.1 {
+            let scale = (1.0 - scroll_y as f64 * 0.0025).clamp(0.75, 1.35);
+            scale_price_axis(state, scale);
+        }
+    }
+
+    if !state.auto_price_scale
+        && (!state.manual_min_price.is_finite()
+            || !state.manual_max_price.is_finite()
+            || state.manual_max_price <= state.manual_min_price)
+    {
+        state.auto_price_scale = true;
+        state.manual_min_price = auto_min_p;
+        state.manual_max_price = auto_max_p;
     }
 
     let (min_p, max_p) = if state.auto_price_scale {
@@ -1256,8 +1306,9 @@ pub fn render_chart(
 
     draw::draw_ema_overlays(
         &plot_painter,
-        ema20.as_deref(),
-        ema50.as_deref(),
+        None,
+        None,
+        &custom_indicators,
         start_idx,
         end_idx,
         bar_x,
@@ -1340,32 +1391,37 @@ pub fn render_chart(
     );
     let placed_right_rects = std::cell::RefCell::new(Vec::<Rect>::new());
     let placed_left_rects = std::cell::RefCell::new(Vec::<Rect>::new());
-    let draw_tagged_line = |price: f64, color: Color32, line_style: LineStyle, thickness: f32, label: String| -> Option<Rect> {
+    let draw_tagged_line_segments = |price: f64,
+                                     border_color: Color32,
+                                     line_style: LineStyle,
+                                     thickness: f32,
+                                     segments: &[(String, Color32)]|
+     -> Option<Rect> {
         if price <= 0.0 || price < min_p || price > max_p {
             return None;
         }
         let y = price_to_y(price);
-        let stroke = Stroke::new(thickness, color);
+        let stroke = Stroke::new(thickness, border_color);
         draw_styled_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y, stroke, line_style);
         let badge_rect = Rect::from_min_max(
             Pos2::new(plot_rect.max.x + 1.0, y - 10.0),
             Pos2::new(full_rect.max.x, y + 10.0),
         );
-        painter.rect_filled(badge_rect, CornerRadius::same(3), color);
+        painter.rect_filled(badge_rect, CornerRadius::same(3), border_color);
         painter.text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
             fmt_price(price, params.digits),
             FontId::monospace(12.0),
-            contrast_text(color),
+            contrast_text(border_color),
         );
-        let pill_rect = draw_side_pill(
+        let pill_rect = draw_side_pill_segments(
             &plot_painter,
             plot_rect,
             y,
-            label,
+            segments,
+            border_color,
             13.0,
-            color,
             pal.chart_bg,
             side_t,
             &candle_shapes,
@@ -1373,6 +1429,9 @@ pub fn render_chart(
             &mut placed_left_rects.borrow_mut(),
         );
         Some(pill_rect)
+    };
+    let draw_tagged_line = |price: f64, color: Color32, line_style: LineStyle, thickness: f32, label: String| -> Option<Rect> {
+        draw_tagged_line_segments(price, color, line_style, thickness, &[(label, color)])
     };
 
     let mut next_pill_hits: Vec<(Rect, TradeDragState)> = Vec::new();
@@ -1431,7 +1490,24 @@ pub fn render_chart(
                             sl_label(td.preview_price, true),
                         );
                         if tp > 0.0 {
-                            draw_tagged_line(tp, tp_color, pal.tp_line_style, 1.0, tp_label(tp, false));
+                            let tp_spec = TradeLineSpec {
+                                sl_price: td.preview_price,
+                                ..spec
+                            };
+                            draw_tagged_line(
+                                tp,
+                                tp_color,
+                                pal.tp_line_style,
+                                1.0,
+                                format_stop_line_label(
+                                    "TP",
+                                    tp,
+                                    false,
+                                    params.digits,
+                                    tp_spec,
+                                    params.hide_sensitive_info,
+                                ),
+                            );
                         }
                     }
                     Some(td) if td.kind == TradeDragKind::Tp => {
@@ -1451,7 +1527,24 @@ pub fn render_chart(
                             draw_tagged_line(sl, sl_color, pal.sl_line_style, 1.0, sl_label(sl, false));
                         }
                         if tp > 0.0 {
-                            draw_tagged_line(tp, tp_color, pal.tp_line_style, 1.0, tp_label(tp, false));
+                            let tp_spec = TradeLineSpec {
+                                sl_price: td.preview_price,
+                                ..spec
+                            };
+                            draw_tagged_line(
+                                tp,
+                                tp_color,
+                                pal.tp_line_style,
+                                1.0,
+                                format_stop_line_label(
+                                    "TP",
+                                    tp,
+                                    false,
+                                    params.digits,
+                                    tp_spec,
+                                    params.hide_sensitive_info,
+                                ),
+                            );
                         }
                         if (td.preview_price - td.open_price).abs() >= drag_eps {
                             let is_tp = if td.is_buy {
@@ -1475,13 +1568,25 @@ pub fn render_chart(
                                 spec.live_profit,
                             );
                             let pnl_badge = format_pnl_badge(pnl, params.hide_sensitive_info);
+                            let r_prefix = if is_tp {
+                                compute_r_multiple(
+                                    spec.open_price,
+                                    spec.sl_price,
+                                    spec.is_buy,
+                                    td.preview_price,
+                                )
+                                .map(|r| format!("{r:+.2}R "))
+                                .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             draw_tagged_line(
                                 td.preview_price,
                                 preview_color,
                                 preview_style,
                                 1.8,
                                 format!(
-                                    "{kind_tag} ({}){}",
+                                    "{r_prefix}{kind_tag} ({}){}",
                                     fmt_price(td.preview_price, params.digits),
                                     pnl_badge
                                 ),
@@ -1550,12 +1655,19 @@ pub fn render_chart(
             } else {
                 1.0
             };
-            if let Some(r) = draw_tagged_line(
+            let pos_segments = format_position_line_segments(
+                pos,
+                params.hide_sensitive_info,
+                c,
+                pal.ok_fg,
+                pal.err_fg,
+            );
+            if let Some(r) = draw_tagged_line_segments(
                 pos.open_price,
                 c,
                 pal.entry_line_style,
                 entry_thick,
-                format_position_line_label(pos, params.hide_sensitive_info),
+                &pos_segments,
             ) {
                 next_pill_hits.push((
                     r,
@@ -1573,6 +1685,7 @@ pub fn render_chart(
             }
             let spec = TradeLineSpec {
                 open_price: pos.open_price,
+                sl_price: pos.sl,
                 is_buy: pos.side.eq_ignore_ascii_case("BUY"),
                 volume: pos.volume,
                 tick_value: pos.tick_value,
@@ -1616,6 +1729,7 @@ pub fn render_chart(
             }
             let spec = TradeLineSpec {
                 open_price: ord.price,
+                sl_price: ord.sl,
                 is_buy: ord.order_type.to_uppercase().contains("BUY"),
                 volume: ord.volume,
                 tick_value: ord.tick_value,

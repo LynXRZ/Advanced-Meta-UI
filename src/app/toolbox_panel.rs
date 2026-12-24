@@ -169,10 +169,23 @@ impl AdvancedMetaApp {
                     enabled: true,
                     hits: 0,
                     last_triggered: String::new(),
+                    priority: self.toolbox_state.alert_priority,
+                    sound: self.toolbox_state.alert_sound,
+                    repeat_mode: match self.toolbox_state.alert_repeat_mode {
+                        crate::toolbox::AlarmRepeatMode::EveryMinutes(_) => {
+                            crate::toolbox::AlarmRepeatMode::EveryMinutes(
+                                self.toolbox_state.alert_repeat_minutes.max(1),
+                            )
+                        }
+                        other => other,
+                    },
+                    repeat_times: self.toolbox_state.alert_repeat_times,
+                    focus_chart: self.toolbox_state.alert_focus_chart,
                 };
                 alert.arm(self.ticks.get(&symbol).map(|t| t.bid));
                 self.alerts.insert(0, alert);
                 save_alerts(&self.alerts);
+                self.worker.sync_alarms(&self.alerts, self.alarm_sound);
                 self.add_watchlist_symbol(symbol);
             }
             ToolboxAction::ToggleAlert(id) => {
@@ -184,6 +197,7 @@ impl AdvancedMetaApp {
                     }
                 }
                 save_alerts(&self.alerts);
+                self.worker.sync_alarms(&self.alerts, self.alarm_sound);
             }
             ToolboxAction::MoveAlert { id, value } => {
                 if let Some(a) = self.alerts.iter_mut().find(|a| a.id == id) {
@@ -191,10 +205,13 @@ impl AdvancedMetaApp {
                     a.arm(self.ticks.get(&a.symbol).map(|t| t.bid));
                 }
                 save_alerts(&self.alerts);
+                self.worker.sync_alarms(&self.alerts, self.alarm_sound);
             }
             ToolboxAction::DeleteAlert(id) => {
                 self.alerts.retain(|a| a.id != id);
                 save_alerts(&self.alerts);
+                self.worker.stop_ringing_alarm(id);
+                self.worker.sync_alarms(&self.alerts, self.alarm_sound);
             }
             ToolboxAction::MarkMailRead(id) => {
                 if let Some(m) = self.mailbox.iter_mut().find(|m| m.id == id) {
@@ -202,6 +219,9 @@ impl AdvancedMetaApp {
                 }
             }
             ToolboxAction::ClearMailbox => self.mailbox.clear(),
+            ToolboxAction::MarkAllNotificationsRead => self.notifications.mark_all_read(),
+            ToolboxAction::ClearNotifications => self.notifications.clear(),
+            ToolboxAction::OpenSymbolChart(sym) => self.focus_or_open_chart_for_symbol(&sym),
         }
     }
 
@@ -233,7 +253,9 @@ impl AdvancedMetaApp {
                 experts_logs: &self.experts_logs,
                 journal_logs: &self.journal_logs,
                 app_logs: &self.app_logs,
+                notifications: &self.notifications.items,
                 hide_sensitive_info: self.hide_sensitive_info,
+                server_offset: self.news_state.server_offset,
                 lang: self.language,
             };
 
@@ -325,6 +347,9 @@ impl AdvancedMetaApp {
 
         if tab_changed.is_some() && self.toolbox_minimized {
             self.toolbox_minimized = false;
+        }
+        if tab_changed == Some(ToolboxTab::Notifications) {
+            self.notifications.mark_all_read();
         }
         match toolbox_panel_act {
             ToolboxPanelAction::None => {}

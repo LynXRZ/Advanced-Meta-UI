@@ -116,10 +116,10 @@ pub(crate) fn draw_time_grid(
             if x >= plot_rect.min.x + 30.0 && x <= plot_rect.max.x - 30.0 {
                 if let Some(ts) = bar_time_signed(bars, timeframe, idx) {
                     painter.text(
-                        Pos2::new(x, plot_rect.max.y + 12.0),
+                        Pos2::new(x, plot_rect.max.y + 13.0),
                         Align2::CENTER_CENTER,
                         fmt_axis_time_local(ts, timeframe, lang, server_offset),
-                        FontId::monospace(10.0),
+                        FontId::monospace(12.5),
                         text_muted,
                     );
                 }
@@ -404,32 +404,36 @@ pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
     ema20: Option<&[Option<f64>]>,
     ema50: Option<&[Option<f64>]>,
+    custom: &[(Vec<Option<f64>>, Color32, f32)],
     start_idx: usize,
     end_idx: usize,
     bar_x: FX,
     price_to_y: FY,
     pal: &ThemePalette,
 ) {
-    let draw_ema_line = |vals: &[Option<f64>], color: Color32| {
+    let draw_line = |vals: &[Option<f64>], color: Color32, width: f32| {
         let mut pts = Vec::with_capacity(end_idx - start_idx);
         for (offset, val_opt) in vals[start_idx..end_idx].iter().enumerate() {
             if let Some(val) = val_opt {
                 pts.push(Pos2::new(bar_x(start_idx + offset), price_to_y(*val)));
             } else if pts.len() >= 2 {
-                plot_painter.line(std::mem::take(&mut pts), Stroke::new(1.4, color));
+                plot_painter.line(std::mem::take(&mut pts), Stroke::new(width, color));
             } else {
                 pts.clear();
             }
         }
         if pts.len() >= 2 {
-            plot_painter.line(pts, Stroke::new(1.4, color));
+            plot_painter.line(pts, Stroke::new(width, color));
         }
     };
     if let Some(e20) = ema20 {
-        draw_ema_line(e20, pal.ema20);
+        draw_line(e20, pal.ema20, 1.4);
     }
     if let Some(e50) = ema50 {
-        draw_ema_line(e50, pal.ema50);
+        draw_line(e50, pal.ema50, 1.4);
+    }
+    for (vals, color, width) in custom {
+        draw_line(vals, *color, *width);
     }
 }
 
@@ -468,7 +472,7 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         let col = if a.enabled || active_drag.is_some() {
             line_col
         } else {
-            pal.muted_fg
+            line_col.gamma_multiply(0.5)
         };
         let thick = if active_drag.is_some() || hovered { width + 0.7 } else { width };
         if display.show_line || active_drag.is_some() {
@@ -497,16 +501,21 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         ));
 
         let badge_rect = Rect::from_min_max(
-            Pos2::new(plot_rect.max.x + 2.0, y - 8.0),
-            Pos2::new(full_rect.max.x - 2.0, y + 8.0),
+            Pos2::new(plot_rect.max.x + 2.0, y - 11.0),
+            Pos2::new(full_rect.max.x - 2.0, y + 11.0),
         );
+        let text_col = if a.enabled || active_drag.is_some() {
+            contrast_text(line_col)
+        } else {
+            contrast_text(line_col).gamma_multiply(0.5)
+        };
         painter.rect_filled(badge_rect, CornerRadius::same(3), col);
         painter.text(
             badge_rect.center(),
             Align2::CENTER_CENTER,
             fmt_price(display_price, digits),
-            FontId::monospace(9.5),
-            contrast_text(col),
+            FontId::monospace(12.0),
+            text_col,
         );
     }
 }

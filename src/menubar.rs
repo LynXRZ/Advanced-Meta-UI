@@ -102,8 +102,18 @@ fn action_btn(ui: &mut Ui, label: &str, shortcut: &str) -> bool {
 }
 
 fn check_btn(ui: &mut Ui, checked: bool, label: &str, shortcut: &str) -> bool {
-    let prefix = if checked { "✓ " } else { "    " };
-    let mut btn = Button::new(format!("{prefix}{label}"));
+    let mut btn = if checked {
+        Button::image_and_text(
+            crate::ui_icons::svg_image(
+                crate::ui_icons::UiIcon::Check,
+                12.0,
+                ui.visuals().text_color(),
+            ),
+            label,
+        )
+    } else {
+        Button::new(format!("    {label}"))
+    };
     if !shortcut.is_empty() {
         btn = btn.shortcut_text(shortcut);
     }

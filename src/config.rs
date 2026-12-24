@@ -57,6 +57,9 @@ impl From<String> for NewsSource {
     }
 }
 
+/// Current release version string used to detect first launch of a new version.
+pub const APP_VERSION: &str = "v0.1.2.3-Alpha";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NewsImpact {
     High,
@@ -287,7 +290,6 @@ impl Default for ChartTabConfig {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FontPreset {
-    #[default]
     #[serde(alias = "SharpClassic")]
     Tahoma,
     #[serde(alias = "ModernUi")]
@@ -297,20 +299,23 @@ pub enum FontPreset {
     Consolas,
     #[serde(alias = "PixelTerminal")]
     LucidaConsole,
+    #[default]
+    Roboto,
     EguiDefault,
 }
 
 impl FontPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Tahoma,
         Self::SegoeUi,
         Self::Arial,
         Self::Consolas,
         Self::LucidaConsole,
+        Self::Roboto,
         Self::EguiDefault,
     ];
 
-    /// File name in the Windows font folder; `None` = egui's own.
+    /// File name in the Windows font folder; `None` = bundled or egui's own.
     pub fn file(self) -> Option<&'static str> {
         match self {
             Self::Tahoma => Some("tahoma.ttf"),
@@ -318,7 +323,18 @@ impl FontPreset {
             Self::Arial => Some("arial.ttf"),
             Self::Consolas => Some("consola.ttf"),
             Self::LucidaConsole => Some("lucon.ttf"),
-            Self::EguiDefault => None,
+            Self::Roboto | Self::EguiDefault => None,
+        }
+    }
+
+    /// Bundled TTF bytes embedded in the binary when the font is not a Windows system font.
+    pub fn bundled_bytes(self) -> Option<(&'static str, &'static [u8])> {
+        match self {
+            Self::Roboto => Some((
+                "roboto",
+                include_bytes!("../assets/fonts/Roboto-Regular.ttf"),
+            )),
+            _ => None,
         }
     }
 }
@@ -385,6 +401,8 @@ pub struct WorkspaceConfig {
     pub show_volume: bool,
     pub show_ema20: bool,
     pub show_ema50: bool,
+    #[serde(default)]
+    pub indicators: Vec<crate::indicators::ChartIndicator>,
     pub show_trade_lines: bool,
     /// Whether the pane header shows O/H/L/C/V for the latest bar.
     pub show_chart_ohlc: bool,
@@ -409,6 +427,8 @@ pub struct WorkspaceConfig {
     /// Trade Match System: explicit primary-ticket <-> account-ticket links.
     pub manual_ticket_links: Vec<ManualTicketLink>,
     pub broadcast_lot_mode: BroadcastLotMode,
+    #[serde(default)]
+    pub faster_meta_copy: bool,
 
     pub order_kind: OrderKind,
     pub order_volume: String,
@@ -491,8 +511,13 @@ pub struct WorkspaceConfig {
     pub news_show_past: bool,
     pub news_show_on_chart: bool,
     pub news_sound_alert: bool,
+    #[serde(default = "default_true")]
+    pub news_pulse_high_impact: bool,
     /// Last observed broker server time minus UTC, for chart news markers.
     pub news_server_offset_sec: i64,
+    /// Last version whose startup changelog/donation modal the user dismissed.
+    #[serde(default)]
+    pub last_seen_version: String,
 }
 
 impl Default for WorkspaceConfig {
@@ -515,8 +540,9 @@ impl Default for WorkspaceConfig {
             renko_brick_size: 0.0,
             show_grid: true,
             show_volume: true,
-            show_ema20: true,
+            show_ema20: false,
             show_ema50: false,
+            indicators: Vec::new(),
             show_trade_lines: true,
             show_chart_ohlc: true,
             show_chart_bid_ask: false,
@@ -532,7 +558,8 @@ impl Default for WorkspaceConfig {
             broadcast_all_accounts: true,
             sync_linked_sltp_close: true,
             manual_ticket_links: Vec::new(),
-            broadcast_lot_mode: BroadcastLotMode::SameLot,
+            broadcast_lot_mode: BroadcastLotMode::ProportionalEquity,
+            faster_meta_copy: false,
             order_kind: OrderKind::Market,
             order_volume: "0.10".into(),
             theme: load_theme(),
@@ -580,13 +607,15 @@ impl Default for WorkspaceConfig {
             news_show_past: false,
             news_show_on_chart: true,
             news_sound_alert: true,
+            news_pulse_high_impact: true,
             news_server_offset_sec: 0,
+            last_seen_version: String::new(),
         }
     }
 }
 
 fn default_font_size() -> f32 {
-    12.5
+    13.0
 }
 
 fn default_tab_size() -> f32 {
@@ -645,6 +674,8 @@ fn sanitize_pane_config(pane: &mut PaneConfig) {
         || pane.manual_max_price <= pane.manual_min_price
     {
         pane.auto_price_scale = true;
+        pane.manual_min_price = 0.0;
+        pane.manual_max_price = 0.0;
     }
 }
 
@@ -778,14 +809,35 @@ impl WorkspaceConfig {
         if !self.renko_brick_size.is_finite() || self.renko_brick_size < 0.0 {
             self.renko_brick_size = 0.0;
         }
-        // 250/295 were the old defaults; move untouched installs to the width that fits all 5 columns.
-        if !self.right_drawer_width.is_finite()
-            || self.right_drawer_width == 250.0
-            || self.right_drawer_width == 295.0
-        {
+        if !self.right_drawer_width.is_finite() {
             self.right_drawer_width = 340.0;
         }
         self.right_drawer_width = self.right_drawer_width.clamp(110.0, 900.0);
+        if self.window_width.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            self.window_width = None;
+        }
+        if self.window_height.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            self.window_height = None;
+        }
+        if self.window_x.is_some_and(|v| !v.is_finite()) {
+            self.window_x = None;
+        }
+        if self.window_y.is_some_and(|v| !v.is_finite()) {
+            self.window_y = None;
+        }
+        self.toolbox_col_widths
+            .retain(|_, ws| ws.iter().all(|w| w.is_finite() && *w > 0.0));
+        for ind in &mut self.indicators {
+            ind.period = ind.period.clamp(1, 1000);
+            if !ind.line_width.is_finite() {
+                ind.line_width = 1.5;
+            }
+            ind.line_width = ind.line_width.clamp(0.5, 8.0);
+            if !ind.deviations.is_finite() || ind.deviations <= 0.0 {
+                ind.deviations = 2.0;
+            }
+            ind.deviations = ind.deviations.clamp(0.1, 10.0);
+        }
         if !self.chart_hover_deadzone_px.is_finite() {
             self.chart_hover_deadzone_px = default_chart_hover_deadzone_px();
         }
@@ -824,7 +876,8 @@ impl WorkspaceConfig {
             Ok(raw) => match serde_json::from_str::<WorkspaceConfig>(&raw) {
                 Ok(parsed) => parsed,
                 Err(_) => {
-                    let bak = path.with_extension("json.corrupt.bak");
+                    let ts = chrono::Utc::now().timestamp();
+                    let bak = path.with_extension(format!("json.corrupt.{ts}.bak"));
                     let _ = fs::copy(path, bak);
                     WorkspaceConfig::default()
                 }
@@ -847,12 +900,15 @@ impl WorkspaceConfig {
         }
         let tmp = path.with_extension("json.tmp");
         if fs::write(&tmp, json).is_ok() {
-            if fs::rename(&tmp, path).is_err() {
-                let _ = fs::write(path, json);
-                let _ = fs::remove_file(&tmp);
+            for attempt in 0..3 {
+                if fs::rename(&tmp, path).is_ok() {
+                    return;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
             }
-        } else {
-            let _ = fs::write(path, json);
+            let _ = fs::remove_file(&tmp);
         }
     }
 
@@ -982,6 +1038,7 @@ mod tests {
             show_volume: false,
             show_ema20: false,
             show_ema50: true,
+            indicators: Vec::new(),
             show_trade_lines: true,
             show_chart_ohlc: false,
             show_chart_bid_ask: true,
@@ -998,6 +1055,7 @@ mod tests {
             sync_linked_sltp_close: false,
             manual_ticket_links: Vec::new(),
             broadcast_lot_mode: BroadcastLotMode::ProportionalEquity,
+            faster_meta_copy: true,
             order_kind: OrderKind::Limit,
             order_volume: "0.25".into(),
             theme: AppTheme::Light,
@@ -1065,9 +1123,11 @@ mod tests {
             news_show_past: true,
             news_show_on_chart: false,
             news_sound_alert: false,
+            news_pulse_high_impact: false,
             news_server_offset_sec: 7200,
             top_bar_timeframes: vec![Timeframe::M15, Timeframe::H1],
             timeframe_bar_mode: TimeframeBarMode::Small,
+            last_seen_version: APP_VERSION.to_string(),
         };
 
         let tmp_dir = std::env::temp_dir().join("advanced_meta_ui_cfg_test");
@@ -1116,6 +1176,7 @@ mod tests {
             loaded.broadcast_lot_mode,
             BroadcastLotMode::ProportionalEquity
         );
+        assert!(loaded.faster_meta_copy);
         assert_eq!(loaded.order_kind, OrderKind::Limit);
         assert_eq!(loaded.order_volume, "0.25");
         assert_eq!(loaded.theme, AppTheme::Light);
@@ -1189,11 +1250,11 @@ mod tests {
             assert_eq!(serde_json::from_str::<FontPreset>(&json).unwrap(), preset);
         }
         let old: WorkspaceConfig = serde_json::from_str(r#"{"show_grid":false}"#).unwrap();
-        assert_eq!(old.font_preset, FontPreset::Tahoma);
-        assert_eq!(old.font_size, 12.5);
+        assert_eq!(old.font_preset, FontPreset::Roboto);
+        assert_eq!(old.font_size, 13.0);
         assert!(!old.show_grid);
         let new = WorkspaceConfig::default();
-        assert_eq!((new.font_preset, new.font_size), (FontPreset::Tahoma, 12.5));
+        assert_eq!((new.font_preset, new.font_size), (FontPreset::Roboto, 13.0));
         for size in [10.5, 12.5, 13.0, 17.5] {
             let mut cfg = WorkspaceConfig { font_size: size, ..Default::default() };
             cfg.sanitize();
@@ -1211,7 +1272,7 @@ mod tests {
             let json = format!("\"{legacy}\"");
             assert_eq!(serde_json::from_str::<FontPreset>(&json).unwrap(), preset);
         }
-        for (input, expected) in [(2.0, 10.0), (99.0, 18.0), (f32::NAN, 12.5)] {
+        for (input, expected) in [(2.0, 10.0), (99.0, 18.0), (f32::NAN, 13.0)] {
             let mut cfg = WorkspaceConfig { font_size: input, ..Default::default() };
             cfg.sanitize();
             assert_eq!(cfg.font_size, expected);
@@ -1472,5 +1533,36 @@ mod overlay_tests {
         let transparent_only = OverlaySettings { click_through: false, ..ON };
         assert_eq!(transparent_only.click_through_toggled(), ON);
         assert_eq!(ON.click_through_toggled(), OverlaySettings { on: false, click_through: false, ..ON });
+    }
+
+    #[test]
+    fn sanitize_clears_non_finite_prices_and_keeps_custom_drawer_width() {
+        let mut cfg = super::WorkspaceConfig::default();
+        cfg.right_drawer_width = 250.0;
+        cfg.panes = vec![super::PaneConfig {
+            manual_min_price: f64::NAN,
+            manual_max_price: f64::INFINITY,
+            auto_price_scale: false,
+            ..Default::default()
+        }];
+        cfg.indicators = vec![crate::indicators::ChartIndicator {
+            id: 1,
+            kind: crate::indicators::IndicatorKind::Sma,
+            enabled: true,
+            period: 0,
+            color: [1, 2, 3, 255],
+            line_width: f32::NAN,
+            deviations: 2.0,
+        }];
+        cfg.sanitize();
+        assert_eq!(cfg.right_drawer_width, 250.0);
+        assert!(cfg.chart_tabs[0].panes[0].auto_price_scale);
+        assert_eq!(cfg.chart_tabs[0].panes[0].manual_min_price, 0.0);
+        assert_eq!(cfg.chart_tabs[0].panes[0].manual_max_price, 0.0);
+        assert!(!cfg.show_ema20);
+        assert_eq!(cfg.indicators[0].period, 1);
+        assert_eq!(cfg.indicators[0].line_width, 1.5);
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(serde_json::from_str::<super::WorkspaceConfig>(&json).is_ok());
     }
 }

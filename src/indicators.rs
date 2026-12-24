@@ -1,6 +1,58 @@
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use crate::protocol::{BarItem, Timeframe};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndicatorKind {
+    Ema,
+    Sma,
+    BollingerBands,
+}
+
+impl IndicatorKind {
+    pub fn short_name(self) -> &'static str {
+        match self {
+            IndicatorKind::Ema => "EMA",
+            IndicatorKind::Sma => "SMA",
+            IndicatorKind::BollingerBands => "BB",
+        }
+    }
+
+    pub fn full_name(self, turkish: bool) -> &'static str {
+        match (self, turkish) {
+            (IndicatorKind::Ema, false) => "Exponential Moving Average",
+            (IndicatorKind::Ema, true) => "Üssel Hareketli Ortalama",
+            (IndicatorKind::Sma, false) => "Simple Moving Average",
+            (IndicatorKind::Sma, true) => "Basit Hareketli Ortalama",
+            (IndicatorKind::BollingerBands, false) => "Bollinger Bands (MT5 BB.mq5)",
+            (IndicatorKind::BollingerBands, true) => "Bollinger Bantları (MT5 BB.mq5)",
+        }
+    }
+
+    pub const ALL: [IndicatorKind; 3] = [
+        IndicatorKind::Ema,
+        IndicatorKind::Sma,
+        IndicatorKind::BollingerBands,
+    ];
+}
+
+fn default_bb_deviations() -> f64 {
+    2.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartIndicator {
+    pub id: u64,
+    pub kind: IndicatorKind,
+    pub enabled: bool,
+    pub period: usize,
+    pub color: [u8; 4],
+    pub line_width: f32,
+    #[serde(default = "default_bb_deviations")]
+    pub deviations: f64,
+}
 
 pub fn infer_digits(symbol: &str, explicit: Option<i32>) -> usize {
     if let Some(d) = explicit {
@@ -35,6 +87,49 @@ pub fn compute_ema(bars: &[BarItem], period: usize) -> Vec<Option<f64>> {
         out[i] = Some(ema);
     }
     out
+}
+
+pub fn compute_sma(bars: &[BarItem], period: usize) -> Vec<Option<f64>> {
+    let mut out = vec![None; bars.len()];
+    if period == 0 || bars.len() < period {
+        return out;
+    }
+    let mut sum: f64 = bars[..period].iter().map(|b| b.close).sum();
+    out[period - 1] = Some(sum / period as f64);
+    for i in period..bars.len() {
+        sum += bars[i].close - bars[i - period].close;
+        out[i] = Some(sum / period as f64);
+    }
+    out
+}
+
+/// Converted from MT5 `MQL5/Indicators/Examples/BB.mq5` (`SimpleMA` + `StdDev_Func`):
+/// returns `(middle, upper, lower)` buffers.
+pub fn compute_bollinger_bands(
+    bars: &[BarItem],
+    period: usize,
+    deviations: f64,
+) -> (Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>) {
+    let n = bars.len();
+    let mid = compute_sma(bars, period);
+    let mut upper = vec![None; n];
+    let mut lower = vec![None; n];
+    if period < 2 || n < period || !deviations.is_finite() || deviations <= 0.0 {
+        return (mid, upper, lower);
+    }
+    for i in (period - 1)..n {
+        if let Some(ma) = mid[i] {
+            let mut var_sum = 0.0;
+            for k in 0..period {
+                let d = bars[i - k].close - ma;
+                var_sum += d * d;
+            }
+            let std_dev = (var_sum / period as f64).sqrt();
+            upper[i] = Some(ma + deviations * std_dev);
+            lower[i] = Some(ma - deviations * std_dev);
+        }
+    }
+    (mid, upper, lower)
 }
 
 /// Start of the month bucket containing `sec`, `buckets_ahead` buckets later. Buckets are
@@ -416,5 +511,56 @@ mod tests {
         let with_cur = vec![bar(step * 8), bar(step * 9), bar(step * 10)];
         assert!(needs_latest_bar_refresh(&with_cur, step * 10 + 5, tf, Some(step * 9)));
         assert!(!needs_latest_bar_refresh(&with_cur, step * 10 + 5, tf, Some(step * 10)));
+    }
+
+    #[test]
+    fn compute_sma_and_chart_indicator_round_trip() {
+        let bar = |time: i64, close: f64| BarItem {
+            time,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1,
+        };
+        let bars = vec![bar(1, 10.0), bar(2, 20.0), bar(3, 30.0), bar(4, 40.0)];
+        let sma = compute_sma(&bars, 3);
+        assert_eq!(sma[0], None);
+        assert_eq!(sma[1], None);
+        assert!((sma[2].unwrap() - 20.0).abs() < 1e-9);
+        assert!((sma[3].unwrap() - 30.0).abs() < 1e-9);
+
+        let ind = ChartIndicator {
+            id: 1,
+            kind: IndicatorKind::Ema,
+            enabled: true,
+            period: 20,
+            color: [255, 200, 0, 255],
+            line_width: 1.5,
+            deviations: 2.0,
+        };
+        let json = serde_json::to_string(&ind).unwrap();
+        let back: ChartIndicator = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ind);
+    }
+
+    #[test]
+    fn bollinger_bands_matches_mt5_bb_mq5_formula() {
+        let bar = |time: i64, close: f64| BarItem {
+            time,
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 1,
+        };
+        // Closes: 10, 20, 30 -> SMA(3) = 20, population StdDev = sqrt(((10-20)^2 + 0 + (30-20)^2)/3) = sqrt(200/3)
+        let bars = vec![bar(1, 10.0), bar(2, 20.0), bar(3, 30.0)];
+        let (mid, upper, lower) = compute_bollinger_bands(&bars, 3, 2.0);
+        let expected_sd = (200.0_f64 / 3.0).sqrt();
+        assert_eq!(mid[1], None);
+        assert!((mid[2].unwrap() - 20.0).abs() < 1e-9);
+        assert!((upper[2].unwrap() - (20.0 + 2.0 * expected_sd)).abs() < 1e-9);
+        assert!((lower[2].unwrap() - (20.0 - 2.0 * expected_sd)).abs() < 1e-9);
     }
 }

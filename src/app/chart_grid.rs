@@ -37,8 +37,7 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) renko_brick_size: f64,
     pub(super) show_grid: bool,
     pub(super) show_volume: bool,
-    pub(super) show_ema20: bool,
-    pub(super) show_ema50: bool,
+    pub(super) indicators: &'a [crate::indicators::ChartIndicator],
     pub(super) show_trade_lines: bool,
     pub(super) show_chart_ohlc: bool,
     pub(super) show_chart_bid_ask: bool,
@@ -708,6 +707,7 @@ impl AdvancedMetaApp {
         });
         let grid_pointer_pos = if over_other_window { None } else { pointer_pos };
         let modal_open = self.show_about_modal
+            || self.show_welcome_changelog
             || self.show_settings_modal
             || self.show_order_window
             || self.show_restricted_warning
@@ -920,8 +920,7 @@ impl AdvancedMetaApp {
             renko_brick_size: self.renko_brick_size,
             show_grid: self.show_grid,
             show_volume: self.show_volume,
-            show_ema20: self.show_ema20,
-            show_ema50: self.show_ema50,
+            indicators: &self.indicators,
             show_trade_lines: self.show_trade_lines,
             show_chart_ohlc: self.show_chart_ohlc,
             show_chart_bid_ask: self.show_chart_bid_ask,
@@ -1696,10 +1695,14 @@ fn render_chart_pane_cell(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text(crate::i18n::chart_close_section_hover(shared.lang))
-                                        .clicked()
+                                    if crate::ui_icons::small_icon_button(
+                                        ui,
+                                        crate::ui_icons::UiIcon::Close,
+                                        11.0,
+                                        ui.visuals().text_color(),
+                                    )
+                                    .on_hover_text(crate::i18n::chart_close_section_hover(shared.lang))
+                                    .clicked()
                                     {
                                         acts.close_pane = Some(pane_idx);
                                     }
@@ -1772,8 +1775,7 @@ fn render_chart_pane_cell(
                                 renko_brick_size: shared.renko_brick_size,
                                 show_grid: shared.show_grid,
                                 show_volume: shared.show_volume,
-                                show_ema20: shared.show_ema20,
-                                show_ema50: shared.show_ema50,
+                                indicators: shared.indicators,
                                 show_trade_lines: shared.show_trade_lines,
                                 hide_sensitive_info: shared.hide_sensitive_info,
                                 empty_status,

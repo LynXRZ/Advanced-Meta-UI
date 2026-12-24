@@ -1,4 +1,4 @@
-use eframe::egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{text::LayoutJob, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, TextFormat, Vec2};
 
 use crate::protocol::{estimate_price_pnl, format_pnl_badge, OrderItem, PositionItem};
 
@@ -7,12 +7,35 @@ use super::geometry::fmt_price;
 #[derive(Clone, Copy)]
 pub(crate) struct TradeLineSpec {
     pub(crate) open_price: f64,
+    pub(crate) sl_price: f64,
     pub(crate) is_buy: bool,
     pub(crate) volume: f64,
     pub(crate) tick_value: f64,
     pub(crate) tick_size: f64,
     pub(crate) live_price: Option<f64>,
     pub(crate) live_profit: Option<f64>,
+}
+
+pub(crate) fn compute_r_multiple(
+    open_price: f64,
+    sl_price: f64,
+    is_buy: bool,
+    target_price: f64,
+) -> Option<f64> {
+    if sl_price <= 0.0 || !sl_price.is_finite() || !open_price.is_finite() || !target_price.is_finite() {
+        return None;
+    }
+    let risk_dist = (open_price - sl_price).abs();
+    if risk_dist <= 1e-12 {
+        return None;
+    }
+    let signed_move = if is_buy {
+        target_price - open_price
+    } else {
+        open_price - target_price
+    };
+    let r = signed_move / risk_dist;
+    r.is_finite().then_some(r)
 }
 
 pub(crate) fn format_stop_line_label(
@@ -34,18 +57,51 @@ pub(crate) fn format_stop_line_label(
         spec.live_profit,
     );
     let badge = format_pnl_badge(pnl, hide_sensitive);
+    let r_prefix = compute_r_multiple(spec.open_price, spec.sl_price, spec.is_buy, target_price)
+        .map(|r| format!("{r:+.2}R "))
+        .unwrap_or_default();
     if preview {
-        format!("{kind} -> {}{badge}", fmt_price(target_price, digits))
+        format!("{r_prefix}{kind} -> {}{badge}", fmt_price(target_price, digits))
     } else {
-        format!("{kind}{badge}")
+        format!("{r_prefix}{kind}{badge}")
     }
 }
 
+pub(crate) fn format_position_line_segments(
+    pos: &PositionItem,
+    hide_sensitive: bool,
+    side_col: Color32,
+    profit_col: Color32,
+    loss_col: Color32,
+) -> Vec<(String, Color32)> {
+    let is_buy = pos.side.eq_ignore_ascii_case("BUY");
+    let r_suffix = compute_r_multiple(pos.open_price, pos.sl, is_buy, pos.current_price)
+        .map(|r| format!(" | {r:+.2}R"))
+        .unwrap_or_default();
+    if hide_sensitive {
+        vec![
+            (format!("{} •••• ", pos.side), side_col),
+            ("(••••)".to_string(), side_col),
+        ]
+    } else {
+        let pnl_col = if pos.profit >= 0.0 { profit_col } else { loss_col };
+        vec![
+            (format!("{} {} ", pos.side, pos.volume), side_col),
+            (format!("({:+.2}{r_suffix})", pos.profit), pnl_col),
+        ]
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn format_position_line_label(pos: &PositionItem, hide_sensitive: bool) -> String {
+    let is_buy = pos.side.eq_ignore_ascii_case("BUY");
+    let r_suffix = compute_r_multiple(pos.open_price, pos.sl, is_buy, pos.current_price)
+        .map(|r| format!(" | {r:+.2}R"))
+        .unwrap_or_default();
     if hide_sensitive {
         format!("{} •••• (••••)", pos.side)
     } else {
-        format!("{} {} ({:+.2})", pos.side, pos.volume, pos.profit)
+        format!("{} {} ({:+.2}{r_suffix})", pos.side, pos.volume, pos.profit)
     }
 }
 
@@ -186,13 +242,13 @@ pub(crate) fn resolve_right_label_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_side_pill(
+pub(crate) fn draw_side_pill_segments(
     plot_painter: &eframe::egui::Painter,
     plot_rect: Rect,
     y: f32,
-    label: String,
+    segments: &[(String, Color32)],
+    border_color: Color32,
     font_size: f32,
-    color: Color32,
     hud_bg: Color32,
     side_t: f32,
     candle_shapes: &[(Rect, f32)],
@@ -200,7 +256,27 @@ pub(crate) fn draw_side_pill(
     placed_left: &mut Vec<Rect>,
 ) -> Rect {
     let font = FontId::proportional(font_size);
-    let size_galley = plot_painter.layout_no_wrap(label.clone(), font.clone(), color);
+    let build_job = |opacity: f32| {
+        let mut job = LayoutJob::default();
+        for (text, col) in segments {
+            let c = if opacity < 0.999 {
+                col.linear_multiply(opacity)
+            } else {
+                *col
+            };
+            job.append(
+                text,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color: c,
+                    ..Default::default()
+                },
+            );
+        }
+        job
+    };
+    let size_galley = plot_painter.layout_job(build_job(1.0));
     let pill_rect = if side_t <= 0.001 {
         resolve_side_label_rect(plot_rect, y, size_galley.size(), LabelSide::Right, placed_right)
     } else if side_t >= 0.999 {
@@ -214,13 +290,8 @@ pub(crate) fn draw_side_pill(
     };
     let base_opacity = candle_overlap_opacity(pill_rect, candle_shapes);
     let opacity = (base_opacity + (1.0 - base_opacity) * side_t).clamp(0.0, 1.0);
-    let text_color = if opacity < 0.999 {
-        color.linear_multiply(opacity)
-    } else {
-        color
-    };
     let galley = if opacity < 0.999 {
-        plot_painter.layout_no_wrap(label, font, text_color)
+        plot_painter.layout_job(build_job(opacity))
     } else {
         size_galley
     };
@@ -228,13 +299,13 @@ pub(crate) fn draw_side_pill(
     plot_painter.rect_stroke(
         pill_rect,
         CornerRadius::same(4),
-        Stroke::new(1.0, color.linear_multiply(0.75 * opacity)),
+        Stroke::new(1.0, border_color.linear_multiply(0.75 * opacity)),
         eframe::egui::StrokeKind::Inside,
     );
     let text_pos = Pos2::new(
         pill_rect.min.x + 6.0,
         pill_rect.center().y - galley.size().y * 0.5,
     );
-    plot_painter.galley(text_pos, galley, text_color);
+    plot_painter.galley(text_pos, galley, border_color);
     pill_rect
 }

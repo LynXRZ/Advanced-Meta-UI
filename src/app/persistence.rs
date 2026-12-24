@@ -56,6 +56,7 @@ impl AdvancedMetaApp {
             show_volume: self.show_volume,
             show_ema20: self.show_ema20,
             show_ema50: self.show_ema50,
+            indicators: self.indicators.clone(),
             show_trade_lines: self.show_trade_lines,
             show_chart_ohlc: self.show_chart_ohlc,
             show_chart_bid_ask: self.show_chart_bid_ask,
@@ -72,6 +73,7 @@ impl AdvancedMetaApp {
             sync_linked_sltp_close: self.sync_linked_sltp_close,
             manual_ticket_links: self.manual_ticket_links.clone(),
             broadcast_lot_mode: self.broadcast_lot_mode,
+            faster_meta_copy: self.faster_meta_copy,
             order_kind: self.order_kind,
             order_volume: self.order_volume.clone(),
             theme: self.theme,
@@ -121,7 +123,9 @@ impl AdvancedMetaApp {
             news_show_past: self.news_state.filter.show_past,
             news_show_on_chart: self.news_state.show_on_chart,
             news_sound_alert: self.news_state.sound_alert,
+            news_pulse_high_impact: self.news_state.pulse_high_impact,
             news_server_offset_sec: self.news_state.server_offset,
+            last_seen_version: self.last_seen_version.clone(),
         };
         cfg.sanitize();
         cfg

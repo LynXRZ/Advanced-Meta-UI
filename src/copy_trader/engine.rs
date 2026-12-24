@@ -1209,6 +1209,15 @@ impl<W: Mt5Worker> CopierEngine<W> {
                 || prices_differ(tp, rec.last_tp_sent, sym_info.point)
                 || mo.expiration != rec.last_exp_sent
             {
+                let now = self.now_sec();
+                if rec.fail_count >= MAX_FAIL_COUNT
+                    || (rec.fail_count > 0 && now - rec.last_attempt_ts < RETRY_COOLDOWN_SEC)
+                {
+                    continue;
+                }
+                if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
+                    r.last_attempt_ts = now;
+                }
                 let res = self
                     .copier
                     .modify_pending(lo.ticket, price, sl, tp, mo.expiration);
@@ -1218,9 +1227,12 @@ impl<W: Mt5Worker> CopierEngine<W> {
                         r.last_sl_sent = sl;
                         r.last_tp_sent = tp;
                         r.last_exp_sent = mo.expiration;
+                        r.fail_count = 0;
                         dirty = true;
                     }
                     self.log(format!("[Copier] MODIFY PENDING #{} @ {}", lo.ticket, price));
+                } else if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
+                    r.fail_count += 1;
                 }
             }
         }
@@ -1241,6 +1253,15 @@ impl<W: Mt5Worker> CopierEngine<W> {
                 dirty = true;
                 continue;
             };
+            let now = self.now_sec();
+            if rec.fail_count >= MAX_FAIL_COUNT
+                || (rec.fail_count > 0 && now - rec.last_attempt_ts < RETRY_COOLDOWN_SEC)
+            {
+                continue;
+            }
+            if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
+                r.last_attempt_ts = now;
+            }
             let res = self.copier.cancel_pending(lo.ticket);
             if res.ok {
                 self.log(format!(
@@ -1249,6 +1270,8 @@ impl<W: Mt5Worker> CopierEngine<W> {
                 ));
                 self.ord_maps.remove(&m_tkt);
                 dirty = true;
+            } else if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
+                r.fail_count += 1;
             }
         }
 
