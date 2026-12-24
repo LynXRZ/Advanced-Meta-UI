@@ -18,7 +18,15 @@ impl AdvancedMetaApp {
         let cur_tf = self.active_timeframe();
         let hover = self.s().shell.tf_bar_hover;
         let anchor = if narrow || self.timeframe_bar_mode == TimeframeBarMode::Small {
-            let button = ui.button(format!("{} ▾", cur_tf.short_label())).on_hover_text(hover);
+            let tint = ui.visuals().text_color();
+            let button = crate::ui_icons::icon_text_button(
+                ui,
+                crate::ui_icons::UiIcon::ChevronDown,
+                12.0,
+                tint,
+                cur_tf.short_label(),
+            )
+            .on_hover_text(hover);
             Popup::menu(&button).show(|ui| {
                 for &tf in &self.top_bar_timeframes {
                     if ui.selectable_label(cur_tf == tf, tf.short_label()).clicked() {

@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::mt5_pipe::{
     connect_slot_with_fallback, normalize_lot, pipe_exists_in_namespace,
-    resolve_symbol_for_account, round_to_digits, sha256, AnyMt5Client,
+    resolve_symbol_for_account, round_to_digits, sha256, strip_common_suffix, AnyMt5Client,
     DirectMt5Client, PipeAccountInfo, PipeOrder, PipePosition, PipeTradeResult, PythonPipeClient,
     MAGIC_MULTI_TRADER, ORDER_TYPE_BUY_LIMIT, ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT,
     ORDER_TYPE_SELL_STOP, POS_TYPE_BUY, POS_TYPE_SELL,
 };
-use crate::protocol::{ActiveBridge, BridgeMode};
+use crate::protocol::{ActiveBridge, BarItem, BridgeMode};
 use crate::worker::Mt5TerminalInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +56,7 @@ pub enum MultiCommand {
         primary_exe: String,
         enabled_exes: Vec<String>,
         sync_linked: bool,
+        auto_copy_active: bool,
     },
     BroadcastOrder {
         batch_id: u64,
@@ -107,6 +108,148 @@ pub enum MultiCommand {
         sl: f64,
         tp: f64,
     },
+    SetPairMatches(Vec<SavedPairMatch>),
+    ScanPairMatches {
+        exe_a: String,
+        exe_b: String,
+    },
+    RefreshPairMatchPrices {
+        exe_a: String,
+        exe_b: String,
+        pairs: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedPairMatch {
+    pub exe_a: String,
+    pub exe_b: String,
+    pub sym_a: String,
+    pub sym_b: String,
+    #[serde(default)]
+    pub similarity: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairMatchCandidate {
+    pub sym_a: String,
+    pub bid_a: f64,
+    pub ask_a: f64,
+    pub sym_b: String,
+    pub bid_b: f64,
+    pub ask_b: f64,
+    pub price_diff_pct: f64,
+    pub bar_similarity: Option<f32>,
+    pub confirmed: bool,
+}
+
+fn pair_matches_file_path() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("AdvancedMetaUI");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("pair_matches.json");
+    }
+    std::env::temp_dir().join("advanced_meta_ui_pair_matches.json")
+}
+
+pub fn load_pair_matches() -> Vec<SavedPairMatch> {
+    let path = pair_matches_file_path();
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_pair_matches(matches: &[SavedPairMatch]) {
+    if let Ok(json) = serde_json::to_string_pretty(matches) {
+        crate::config::WorkspaceConfig::save_json_to_path(&json, &pair_matches_file_path());
+    }
+}
+
+pub fn resolve_pair_match(
+    saved: &[SavedPairMatch],
+    src_exe: &str,
+    dst_exe: &str,
+    sym: &str,
+    dst_available: &[String],
+) -> Option<String> {
+    let candidate = saved.iter().find_map(|m| {
+        if m.exe_a.eq_ignore_ascii_case(src_exe)
+            && m.exe_b.eq_ignore_ascii_case(dst_exe)
+            && m.sym_a.eq_ignore_ascii_case(sym)
+        {
+            Some(m.sym_b.clone())
+        } else if m.exe_b.eq_ignore_ascii_case(src_exe)
+            && m.exe_a.eq_ignore_ascii_case(dst_exe)
+            && m.sym_b.eq_ignore_ascii_case(sym)
+        {
+            Some(m.sym_a.clone())
+        } else {
+            None
+        }
+    })?;
+    if dst_available.is_empty()
+        || dst_available
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&candidate))
+    {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+pub fn compute_bar_similarity(bars_a: &[BarItem], bars_b: &[BarItem]) -> Option<f32> {
+    let map_b: HashMap<i64, f64> = bars_b
+        .iter()
+        .filter(|b| b.close.is_finite() && b.close > 0.0)
+        .map(|b| (b.time, b.close))
+        .collect();
+    let mut aligned: Vec<(f64, f64)> = bars_a
+        .iter()
+        .filter(|b| b.close.is_finite() && b.close > 0.0)
+        .filter_map(|a| map_b.get(&a.time).map(|&cb| (a.close, cb)))
+        .collect();
+    if aligned.len() < 6 {
+        let n = bars_a.len().min(bars_b.len());
+        if n < 6 {
+            return None;
+        }
+        aligned = bars_a[bars_a.len() - n..]
+            .iter()
+            .zip(&bars_b[bars_b.len() - n..])
+            .filter(|(a, b)| a.close > 0.0 && b.close > 0.0)
+            .map(|(a, b)| (a.close, b.close))
+            .collect();
+        if aligned.len() < 6 {
+            return None;
+        }
+    }
+    let mut ra = Vec::with_capacity(aligned.len() - 1);
+    let mut rb = Vec::with_capacity(aligned.len() - 1);
+    for w in aligned.windows(2) {
+        ra.push((w[1].0 - w[0].0) / w[0].0);
+        rb.push((w[1].1 - w[0].1) / w[0].1);
+    }
+    let n = ra.len() as f64;
+    let mean_a = ra.iter().sum::<f64>() / n;
+    let mean_b = rb.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut den_a = 0.0;
+    let mut den_b = 0.0;
+    for (&x, &y) in ra.iter().zip(&rb) {
+        let dx = x - mean_a;
+        let dy = y - mean_b;
+        num += dx * dy;
+        den_a += dx * dx;
+        den_b += dy * dy;
+    }
+    let denom = (den_a * den_b).sqrt();
+    if denom <= 1e-18 || !denom.is_finite() {
+        return None;
+    }
+    let corr = (num / denom).clamp(0.0, 1.0);
+    Some(corr as f32)
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +268,17 @@ pub enum MultiEvent {
     },
     /// Automatically confirmed & hashed ticket pairs (Market, Limit, Stop, or AMUI-tagged).
     ConfirmedLinks(Vec<ManualTicketLink>),
+    PairMatchScanResult {
+        exe_a: String,
+        exe_b: String,
+        candidates: Vec<PairMatchCandidate>,
+        error: Option<String>,
+    },
+    PairMatchPricesUpdated {
+        exe_a: String,
+        exe_b: String,
+        quotes: Vec<(String, String, f64, f64, f64, f64)>,
+    },
 }
 
 struct ManagedPipe {
@@ -475,6 +629,8 @@ fn run_multi_loop(
     let mut sltp_retry: HashMap<(String, i64), SltpRetryState> = HashMap::new();
     let mut ord_retry: HashMap<(String, i64), OrdRetryState> = HashMap::new();
     let mut tracked_linked_pos: HashMap<(String, i64), TrackedLinkedPosition> = HashMap::new();
+    let mut tracked_linked_orders: HashMap<(String, i64), TrackedLinkedOrder> = HashMap::new();
+    let mut saved_pair_matches: Vec<SavedPairMatch> = load_pair_matches();
     let mut skip_auto_sltp_until = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(5);
     let mut last_fast_sync = Instant::now() - Duration::from_secs(1);
@@ -556,6 +712,7 @@ fn run_multi_loop(
                     primary_exe,
                     enabled_exes,
                     sync_linked,
+                    auto_copy_active,
                 } => {
                     if !sync_cfg.primary_exe.eq_ignore_ascii_case(&primary_exe) {
                         sltp_retry.clear();
@@ -567,6 +724,7 @@ fn run_multi_loop(
                         primary_exe,
                         enabled_exes,
                         sync_linked,
+                        auto_copy_active,
                     };
                     if sync_linked {
                         force_poll = true;
@@ -594,7 +752,7 @@ fn run_multi_loop(
                     let mut created_links = Vec::new();
 
                     // Check out target clients so all target pipes execute simultaneously in parallel threads
-                    let mut active_targets: Vec<(usize, AnyMt5Client, Vec<String>, f64, String)> = Vec::new();
+                    let mut active_targets: Vec<(usize, AnyMt5Client, String, Vec<String>, f64, String)> = Vec::new();
                     for (idx, p) in pipes.iter_mut().enumerate() {
                         if !targets.iter().any(|t| t.eq_ignore_ascii_case(&p.info.exe_path)) {
                             continue;
@@ -612,6 +770,7 @@ fn run_multi_loop(
                             active_targets.push((
                                 idx,
                                 c,
+                                p.info.exe_path.clone(),
                                 p.state.symbols.clone(),
                                 acct_eq,
                                 p.state.label.clone(),
@@ -625,16 +784,27 @@ fn run_multi_loop(
                         }
                     }
 
+                    let primary_exe_for_match = sync_cfg.primary_exe.clone();
+                    let matches_snapshot = saved_pair_matches.clone();
                     let results: Vec<(usize, AnyMt5Client, String, String, PipeTradeResult, f64)> =
                         thread::scope(|s| {
                             let mut handles = Vec::with_capacity(active_targets.len());
-                            for (idx, mut client, syms, acct_eq, lbl) in active_targets {
+                            for (idx, mut client, target_exe, syms, acct_eq, lbl) in active_targets {
                                 let sym_req = symbol.clone();
                                 let side_req = side.clone();
                                 let kind_req = order_kind.clone();
                                 let cmt = comment.clone();
+                                let p_exe = primary_exe_for_match.clone();
+                                let pm = matches_snapshot.clone();
                                 handles.push(s.spawn(move || {
-                                    let resolved_sym = resolve_symbol_for_account(&sym_req, &syms);
+                                    let resolved_sym = resolve_pair_match(
+                                        &pm,
+                                        &p_exe,
+                                        &target_exe,
+                                        &sym_req,
+                                        &syms,
+                                    )
+                                    .unwrap_or_else(|| resolve_symbol_for_account(&sym_req, &syms));
                                     let sym_info = client.symbol_info(&resolved_sym).ok();
                                     let (vol_opt, ord_digits) = match &sym_info {
                                         Some(si) => {
@@ -1088,6 +1258,231 @@ fn run_multi_loop(
                         }
                     }
                 }
+                MultiCommand::SetPairMatches(matches) => {
+                    saved_pair_matches = matches;
+                }
+                MultiCommand::ScanPairMatches { exe_a, exe_b } => {
+                    let idx_a = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_a));
+                    let idx_b = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_b));
+                    let (Some(ia), Some(ib)) = (idx_a, idx_b) else {
+                        let _ = event_tx.send(MultiEvent::PairMatchScanResult {
+                            exe_a,
+                            exe_b,
+                            candidates: Vec::new(),
+                            error: Some("Selected accounts not found.".into()),
+                        });
+                        continue;
+                    };
+                    if ia == ib {
+                        let _ = event_tx.send(MultiEvent::PairMatchScanResult {
+                            exe_a,
+                            exe_b,
+                            candidates: Vec::new(),
+                            error: Some("Please select two different accounts.".into()),
+                        });
+                        continue;
+                    }
+                    if pipes[ia].client.is_none() || pipes[ib].client.is_none() {
+                        let _ = event_tx.send(MultiEvent::PairMatchScanResult {
+                            exe_a,
+                            exe_b,
+                            candidates: Vec::new(),
+                            error: Some("Both accounts must be connected to scan.".into()),
+                        });
+                        continue;
+                    }
+                    let mut client_a = pipes[ia].client.take().unwrap();
+                    let mut client_b = pipes[ib].client.take().unwrap();
+
+                    let syms_a_cached = pipes[ia].state.symbols.clone();
+                    let syms_b_cached = pipes[ib].state.symbols.clone();
+                    let saved_snapshot = saved_pair_matches.clone();
+
+                    let (client_a_back, client_b_back, scan_res) = thread::scope(|s| {
+                        let ha = s.spawn(move || {
+                            let syms = if syms_a_cached.is_empty() {
+                                client_a.list_symbols().unwrap_or_default()
+                            } else {
+                                syms_a_cached
+                            };
+                            let mut quotes = Vec::new();
+                            for sym in syms.iter().take(400) {
+                                if let Ok(si) = client_a.symbol_info(sym) {
+                                    if si.bid > 0.0 && si.ask > 0.0 {
+                                        quotes.push((sym.clone(), si.bid, si.ask));
+                                    }
+                                }
+                            }
+                            (client_a, syms, quotes)
+                        });
+                        let hb = s.spawn(move || {
+                            let syms = if syms_b_cached.is_empty() {
+                                client_b.list_symbols().unwrap_or_default()
+                            } else {
+                                syms_b_cached
+                            };
+                            let mut quotes = Vec::new();
+                            for sym in syms.iter().take(400) {
+                                if let Ok(si) = client_b.symbol_info(sym) {
+                                    if si.bid > 0.0 && si.ask > 0.0 {
+                                        quotes.push((sym.clone(), si.bid, si.ask));
+                                    }
+                                }
+                            }
+                            (client_b, syms, quotes)
+                        });
+                        let (mut ca_done, _sa, qa) = ha.join().unwrap();
+                        let (mut cb_done, _sb, qb) = hb.join().unwrap();
+
+                        let mut raw_cands: Vec<PairMatchCandidate> = Vec::new();
+                        for (sym_a, bid_a, ask_a) in &qa {
+                            let mid_a = (bid_a + ask_a) * 0.5;
+                            let mut best_for_a: Vec<PairMatchCandidate> = Vec::new();
+                            for (sym_b, bid_b, ask_b) in &qb {
+                                let mid_b = (bid_b + ask_b) * 0.5;
+                                let denom = mid_a.max(mid_b);
+                                if denom <= 0.0 {
+                                    continue;
+                                }
+                                let diff_pct = (mid_a - mid_b).abs() / denom;
+                                if diff_pct <= 0.015 {
+                                    let already_saved = saved_snapshot.iter().any(|m| {
+                                        (m.exe_a.eq_ignore_ascii_case(&exe_a)
+                                            && m.exe_b.eq_ignore_ascii_case(&exe_b)
+                                            && m.sym_a.eq_ignore_ascii_case(sym_a)
+                                            && m.sym_b.eq_ignore_ascii_case(sym_b))
+                                            || (m.exe_b.eq_ignore_ascii_case(&exe_a)
+                                                && m.exe_a.eq_ignore_ascii_case(&exe_b)
+                                                && m.sym_b.eq_ignore_ascii_case(sym_a)
+                                                && m.sym_a.eq_ignore_ascii_case(sym_b))
+                                    });
+                                    best_for_a.push(PairMatchCandidate {
+                                        sym_a: sym_a.clone(),
+                                        bid_a: *bid_a,
+                                        ask_a: *ask_a,
+                                        sym_b: sym_b.clone(),
+                                        bid_b: *bid_b,
+                                        ask_b: *ask_b,
+                                        price_diff_pct: diff_pct,
+                                        bar_similarity: None,
+                                        confirmed: already_saved,
+                                    });
+                                }
+                            }
+                            best_for_a.sort_by(|x, y| {
+                                let x_same = x.sym_a.eq_ignore_ascii_case(&x.sym_b);
+                                let y_same = y.sym_a.eq_ignore_ascii_case(&y.sym_b);
+                                y_same
+                                    .cmp(&x_same)
+                                    .then_with(|| x.price_diff_pct.total_cmp(&y.price_diff_pct))
+                            });
+                            raw_cands.extend(best_for_a.into_iter().take(2));
+                        }
+
+                        const PERIOD_H1: u32 = 16385;
+                        for cand in raw_cands.iter_mut().take(80) {
+                            let ba = ca_done.copy_rates_from_pos(&cand.sym_a, PERIOD_H1, 0, 24).unwrap_or_default();
+                            let bb = cb_done.copy_rates_from_pos(&cand.sym_b, PERIOD_H1, 0, 24).unwrap_or_default();
+                            cand.bar_similarity = compute_bar_similarity(&ba, &bb);
+                            if !cand.confirmed {
+                                let same_base = strip_common_suffix(&cand.sym_a)
+                                    .eq_ignore_ascii_case(&strip_common_suffix(&cand.sym_b));
+                                cand.confirmed = same_base
+                                    || cand.bar_similarity.is_some_and(|sim| sim >= 0.85 && cand.price_diff_pct <= 0.005)
+                                    || (cand.bar_similarity.is_none() && cand.price_diff_pct <= 0.002);
+                            }
+                        }
+
+                        raw_cands.retain(|c| {
+                            let same_base = strip_common_suffix(&c.sym_a)
+                                .eq_ignore_ascii_case(&strip_common_suffix(&c.sym_b));
+                            same_base || c.bar_similarity.is_none_or(|sim| sim >= 0.60)
+                        });
+                        raw_cands.sort_by(|x, y| {
+                            y.confirmed
+                                .cmp(&x.confirmed)
+                                .then_with(|| {
+                                    let sx = x.bar_similarity.unwrap_or(0.5);
+                                    let sy = y.bar_similarity.unwrap_or(0.5);
+                                    sy.total_cmp(&sx)
+                                })
+                                .then_with(|| x.price_diff_pct.total_cmp(&y.price_diff_pct))
+                        });
+                        (ca_done, cb_done, raw_cands)
+                    });
+
+                    pipes[ia].client = Some(client_a_back);
+                    pipes[ib].client = Some(client_b_back);
+                    let _ = event_tx.send(MultiEvent::PairMatchScanResult {
+                        exe_a,
+                        exe_b,
+                        candidates: scan_res,
+                        error: None,
+                    });
+                    ctx.request_repaint();
+                }
+                MultiCommand::RefreshPairMatchPrices { exe_a, exe_b, pairs } => {
+                    let idx_a = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_a));
+                    let idx_b = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_b));
+                    if let (Some(ia), Some(ib)) = (idx_a, idx_b) {
+                        if ia != ib {
+                            if pipes[ia].client.is_some() && pipes[ib].client.is_some() {
+                                let mut client_a = pipes[ia].client.take().unwrap();
+                                let mut client_b = pipes[ib].client.take().unwrap();
+                                let (ca_back, cb_back, quotes) = thread::scope(|s| {
+                                    let pairs_a: Vec<String> = pairs.iter().map(|(a, _)| a.clone()).collect();
+                                    let pairs_b: Vec<String> = pairs.iter().map(|(_, b)| b.clone()).collect();
+                                    let ha = s.spawn(move || {
+                                        let mut out = HashMap::new();
+                                        for sym in pairs_a {
+                                            if let Ok(si) = client_a.symbol_info(&sym) {
+                                                out.insert(sym, (si.bid, si.ask));
+                                            }
+                                        }
+                                        (client_a, out)
+                                    });
+                                    let hb = s.spawn(move || {
+                                        let mut out = HashMap::new();
+                                        for sym in pairs_b {
+                                            if let Ok(si) = client_b.symbol_info(&sym) {
+                                                out.insert(sym, (si.bid, si.ask));
+                                            }
+                                        }
+                                        (client_b, out)
+                                    });
+                                    let (ca_done, map_a) = ha.join().unwrap();
+                                    let (cb_done, map_b) = hb.join().unwrap();
+                                    let mut q = Vec::new();
+                                    for (sa, sb) in &pairs {
+                                        if let (Some(&(ba, aa)), Some(&(bb, ab))) =
+                                            (map_a.get(sa), map_b.get(sb))
+                                        {
+                                            q.push((sa.clone(), sb.clone(), ba, aa, bb, ab));
+                                        }
+                                    }
+                                    (ca_done, cb_done, q)
+                                });
+                                pipes[ia].client = Some(ca_back);
+                                pipes[ib].client = Some(cb_back);
+                                if !quotes.is_empty() {
+                                    let _ = event_tx.send(MultiEvent::PairMatchPricesUpdated {
+                                        exe_a,
+                                        exe_b,
+                                        quotes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1257,7 +1652,14 @@ fn run_multi_loop(
                     &mut ord_retry,
                     &event_tx,
                 );
-                if any_pos_synced || any_pos_closed || any_ord_synced {
+                let any_ord_cancelled = sync_linked_orders_cancel(
+                    &mut pipes,
+                    &comment_links,
+                    &sync_cfg,
+                    &mut tracked_linked_orders,
+                    &event_tx,
+                );
+                if any_pos_synced || any_pos_closed || any_ord_synced || any_ord_cancelled {
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
                 }
             }
@@ -1352,7 +1754,19 @@ fn run_multi_loop(
                     &mut ord_retry,
                     &event_tx,
                 );
-                if any_changed || any_pos_synced || any_pos_closed || any_ord_synced {
+                let any_ord_cancelled = sync_linked_orders_cancel(
+                    &mut pipes,
+                    &comment_links,
+                    &sync_cfg,
+                    &mut tracked_linked_orders,
+                    &event_tx,
+                );
+                if any_changed
+                    || any_pos_synced
+                    || any_pos_closed
+                    || any_ord_synced
+                    || any_ord_cancelled
+                {
                     let auto_confirmed = discover_auto_matches(
                         &pipes,
                         &comment_links,
@@ -1379,6 +1793,7 @@ struct SyncConfigState {
     primary_exe: String,
     enabled_exes: Vec<String>,
     sync_linked: bool,
+    auto_copy_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1408,6 +1823,15 @@ struct TrackedLinkedPosition {
     primary_exe_lower: String,
     primary_ticket: i64,
     primary_pos_id: i64,
+    fail_count: u8,
+    last_attempt: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedLinkedOrder {
+    primary_exe_lower: String,
+    primary_ticket: i64,
+    primary_comment: String,
     fail_count: u8,
     last_attempt: Instant,
 }
@@ -1535,12 +1959,13 @@ fn sync_linked_positions_sltp(
     for slave_idx in enabled_slave_indices {
         let slave_exe = pipes[slave_idx].info.exe_path.clone();
         let slave_positions = pipes[slave_idx].state.positions.clone();
-        let pairs = pair_positions_for_slave(
+        let pairs = pair_positions_for_slave_filtered(
             &sync_cfg.primary_exe,
             &primary_positions,
             &slave_exe,
             &slave_positions,
             comment_links,
+            !sync_cfg.auto_copy_active,
         );
 
         for (mi, si) in pairs {
@@ -1706,13 +2131,20 @@ fn sync_linked_positions_close(
         .map(|(i, _)| i)
         .collect();
 
+    let mut connected_slave_exes: HashSet<String> = HashSet::new();
     for &slave_idx in &enabled_slave_indices {
         let exe_l = pipes[slave_idx].info.exe_path.to_lowercase();
+        connected_slave_exes.insert(exe_l.clone());
         for sp in &pipes[slave_idx].state.positions {
             live_slave_keys.insert((exe_l.clone(), sp.ticket));
         }
     }
-    tracked.retain(|k, v| v.primary_exe_lower == primary_exe_lower && live_slave_keys.contains(k));
+    // Preserve tracked entries for temporarily disconnected slaves so a primary close
+    // while a slave is offline still closes the slave position once it reconnects.
+    tracked.retain(|k, v| {
+        v.primary_exe_lower == primary_exe_lower
+            && (!connected_slave_exes.contains(&k.0) || live_slave_keys.contains(k))
+    });
 
     // Record currently paired positions so an external close on primary (e.g. mobile MT5)
     // is detected on the next poll and mirrored to the linked slave position(s).
@@ -1720,12 +2152,13 @@ fn sync_linked_positions_close(
         let slave_exe = pipes[slave_idx].info.exe_path.clone();
         let slave_exe_l = slave_exe.to_lowercase();
         let slave_positions = &pipes[slave_idx].state.positions;
-        for (mi, si) in pair_positions_for_slave(
+        for (mi, si) in pair_positions_for_slave_filtered(
             &sync_cfg.primary_exe,
             &primary_positions,
             &slave_exe,
             slave_positions,
             comment_links,
+            !sync_cfg.auto_copy_active,
         ) {
             let mpos = &primary_positions[mi];
             let spos = &slave_positions[si];
@@ -1852,6 +2285,190 @@ fn sync_linked_positions_close(
     any_ok
 }
 
+fn order_was_filled_on_primary(
+    primary_ticket: i64,
+    primary_comment: &str,
+    primary_positions: &[PipePosition],
+) -> bool {
+    primary_positions.iter().any(|p| {
+        p.ticket == primary_ticket
+            || p.pos_id == primary_ticket
+            || (!primary_comment.is_empty() && p.comment == primary_comment)
+    })
+}
+
+fn sync_linked_orders_cancel(
+    pipes: &mut [ManagedPipe],
+    comment_links: &HashMap<String, Vec<LinkedEntry>>,
+    sync_cfg: &SyncConfigState,
+    tracked: &mut HashMap<(String, i64), TrackedLinkedOrder>,
+    event_tx: &mpsc::Sender<MultiEvent>,
+) -> bool {
+    let Some(primary_pipe) = pipes
+        .iter()
+        .find(|p| p.state.connected && p.info.exe_path.eq_ignore_ascii_case(&sync_cfg.primary_exe))
+    else {
+        return false;
+    };
+    let primary_exe_lower = sync_cfg.primary_exe.to_lowercase();
+    let primary_orders = primary_pipe.state.orders.clone();
+    let primary_positions = primary_pipe.state.positions.clone();
+
+    let mut live_slave_keys: HashSet<(String, i64)> = HashSet::new();
+    let enabled_slave_indices: Vec<usize> = pipes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.state.connected && slot_is_sync_enabled(sync_cfg, &p.info.exe_path))
+        .map(|(i, _)| i)
+        .collect();
+
+    let mut connected_slave_exes: HashSet<String> = HashSet::new();
+    for &slave_idx in &enabled_slave_indices {
+        let exe_l = pipes[slave_idx].info.exe_path.to_lowercase();
+        connected_slave_exes.insert(exe_l.clone());
+        for so in &pipes[slave_idx].state.orders {
+            live_slave_keys.insert((exe_l.clone(), so.ticket));
+        }
+    }
+    tracked.retain(|k, v| {
+        v.primary_exe_lower == primary_exe_lower
+            && (!connected_slave_exes.contains(&k.0) || live_slave_keys.contains(k))
+    });
+
+    for &slave_idx in &enabled_slave_indices {
+        let slave_exe = pipes[slave_idx].info.exe_path.clone();
+        let slave_exe_l = slave_exe.to_lowercase();
+        let slave_orders = &pipes[slave_idx].state.orders;
+        for (mi, si) in pair_orders_for_slave_filtered(
+            &sync_cfg.primary_exe,
+            &primary_orders,
+            &slave_exe,
+            slave_orders,
+            comment_links,
+            !sync_cfg.auto_copy_active,
+        ) {
+            let mord = &primary_orders[mi];
+            let sord = &slave_orders[si];
+            tracked
+                .entry((slave_exe_l.clone(), sord.ticket))
+                .and_modify(|e| {
+                    e.primary_ticket = mord.ticket;
+                    e.primary_comment = mord.comment.clone();
+                })
+                .or_insert_with(|| TrackedLinkedOrder {
+                    primary_exe_lower: primary_exe_lower.clone(),
+                    primary_ticket: mord.ticket,
+                    primary_comment: mord.comment.clone(),
+                    fail_count: 0,
+                    last_attempt: Instant::now() - Duration::from_secs(10),
+                });
+        }
+    }
+
+    struct PendingOrderCancel {
+        slave_idx: usize,
+        exe_lower: String,
+        ticket: i64,
+        symbol: String,
+        primary_ticket: i64,
+    }
+
+    let mut pending: Vec<PendingOrderCancel> = Vec::new();
+    let mut filled_keys: Vec<(String, i64)> = Vec::new();
+    for &slave_idx in &enabled_slave_indices {
+        let exe_l = pipes[slave_idx].info.exe_path.to_lowercase();
+        for so in &pipes[slave_idx].state.orders {
+            let key = (exe_l.clone(), so.ticket);
+            let Some(t) = tracked.get(&key) else {
+                continue;
+            };
+            if primary_orders.iter().any(|o| o.ticket == t.primary_ticket) {
+                continue;
+            }
+            if order_was_filled_on_primary(t.primary_ticket, &t.primary_comment, &primary_positions)
+            {
+                filled_keys.push(key);
+                continue;
+            }
+            if t.fail_count >= 3
+                || (t.fail_count > 0 && t.last_attempt.elapsed() < Duration::from_secs(2))
+            {
+                continue;
+            }
+            pending.push(PendingOrderCancel {
+                slave_idx,
+                exe_lower: exe_l.clone(),
+                ticket: so.ticket,
+                symbol: so.symbol.clone(),
+                primary_ticket: t.primary_ticket,
+            });
+        }
+    }
+    for k in filled_keys {
+        tracked.remove(&k);
+    }
+
+    if pending.is_empty() {
+        return false;
+    }
+
+    let mut work: Vec<(PendingOrderCancel, AnyMt5Client, String)> = Vec::new();
+    for item in pending {
+        if let Some(client) = pipes[item.slave_idx].client.take() {
+            let lbl = pipes[item.slave_idx].state.label.clone();
+            work.push((item, client, lbl));
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+
+    let results: Vec<(PendingOrderCancel, AnyMt5Client, String, PipeTradeResult)> =
+        thread::scope(|s| {
+            let mut handles = Vec::with_capacity(work.len());
+            for (item, mut client, lbl) in work {
+                handles.push(s.spawn(move || {
+                    let res = client.cancel_pending(item.ticket);
+                    (item, client, lbl, res)
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+    let mut logs = Vec::new();
+    let mut any_ok = false;
+    for (item, client, lbl, res) in results {
+        let idx = item.slave_idx;
+        let key = (item.exe_lower, item.ticket);
+        if res.ok {
+            any_ok = true;
+            pipes[idx].state.orders.retain(|o| o.ticket != item.ticket);
+            tracked.remove(&key);
+        } else if let Some(t) = tracked.get_mut(&key) {
+            t.fail_count = t.fail_count.saturating_add(1);
+            t.last_attempt = Instant::now();
+        }
+        pipes[idx].client = Some(client);
+        logs.push(AccountExecLog {
+            label: lbl,
+            ok: res.ok,
+            message: format_trade_msg(
+                &format!("Cancel Order #{} (primary #{})", item.ticket, item.primary_ticket),
+                &item.symbol,
+                None,
+                &res,
+            ),
+        });
+    }
+    if !logs.is_empty() {
+        let _ = event_tx.send(MultiEvent::BatchLog {
+            title: "Auto Sync Cancel Order".to_string(),
+            results: logs,
+        });
+    }
+    any_ok
+}
+
 fn sync_linked_orders_sltp(
     pipes: &mut [ManagedPipe],
     comment_links: &HashMap<String, Vec<LinkedEntry>>,
@@ -1904,12 +2521,13 @@ fn sync_linked_orders_sltp(
     for slave_idx in enabled_slave_indices {
         let slave_exe = pipes[slave_idx].info.exe_path.clone();
         let slave_orders = pipes[slave_idx].state.orders.clone();
-        let pairs = pair_orders_for_slave(
+        let pairs = pair_orders_for_slave_filtered(
             &sync_cfg.primary_exe,
             &primary_orders,
             &slave_exe,
             &slave_orders,
             comment_links,
+            !sync_cfg.auto_copy_active,
         );
 
         for (mi, si) in pairs {
@@ -2077,6 +2695,24 @@ fn pair_positions_for_slave(
     slave_positions: &[PipePosition],
     comment_links: &HashMap<String, Vec<LinkedEntry>>,
 ) -> Vec<(usize, usize)> {
+    pair_positions_for_slave_filtered(
+        primary_exe,
+        primary_positions,
+        slave_exe,
+        slave_positions,
+        comment_links,
+        true,
+    )
+}
+
+fn pair_positions_for_slave_filtered(
+    primary_exe: &str,
+    primary_positions: &[PipePosition],
+    slave_exe: &str,
+    slave_positions: &[PipePosition],
+    comment_links: &HashMap<String, Vec<LinkedEntry>>,
+    include_ct_tags: bool,
+) -> Vec<(usize, usize)> {
     let mut used_m = vec![false; primary_positions.len()];
     let mut used_s = vec![false; slave_positions.len()];
     let mut pairs = Vec::new();
@@ -2098,18 +2734,20 @@ fn pair_positions_for_slave(
     }
 
     // Pass 1b: Copy Trader CT:<master_ticket> / CTO:<master_ticket> comment tag match
-    for (mi, m) in primary_positions.iter().enumerate() {
-        if used_m[mi] {
-            continue;
-        }
-        if let Some((si, _)) = slave_positions
-            .iter()
-            .enumerate()
-            .find(|(si, s)| !used_s[*si] && is_ct_position_match(m, &s.comment))
-        {
-            used_m[mi] = true;
-            used_s[si] = true;
-            pairs.push((mi, si));
+    if include_ct_tags {
+        for (mi, m) in primary_positions.iter().enumerate() {
+            if used_m[mi] {
+                continue;
+            }
+            if let Some((si, _)) = slave_positions
+                .iter()
+                .enumerate()
+                .find(|(si, s)| !used_s[*si] && is_ct_position_match(m, &s.comment))
+            {
+                used_m[mi] = true;
+                used_s[si] = true;
+                pairs.push((mi, si));
+            }
         }
     }
 
@@ -2151,6 +2789,24 @@ fn pair_orders_for_slave(
     slave_orders: &[PipeOrder],
     comment_links: &HashMap<String, Vec<LinkedEntry>>,
 ) -> Vec<(usize, usize)> {
+    pair_orders_for_slave_filtered(
+        primary_exe,
+        primary_orders,
+        slave_exe,
+        slave_orders,
+        comment_links,
+        true,
+    )
+}
+
+fn pair_orders_for_slave_filtered(
+    primary_exe: &str,
+    primary_orders: &[PipeOrder],
+    slave_exe: &str,
+    slave_orders: &[PipeOrder],
+    comment_links: &HashMap<String, Vec<LinkedEntry>>,
+    include_ct_tags: bool,
+) -> Vec<(usize, usize)> {
     let mut used_m = vec![false; primary_orders.len()];
     let mut used_s = vec![false; slave_orders.len()];
     let mut pairs = Vec::new();
@@ -2171,18 +2827,20 @@ fn pair_orders_for_slave(
     }
 
     // Pass 1b: Copy Trader CTO:<master_ticket> / CT:<master_ticket> comment tag match
-    for (mi, m) in primary_orders.iter().enumerate() {
-        if used_m[mi] {
-            continue;
-        }
-        if let Some((si, _)) = slave_orders
-            .iter()
-            .enumerate()
-            .find(|(si, s)| !used_s[*si] && is_ct_order_match(m, &s.comment))
-        {
-            used_m[mi] = true;
-            used_s[si] = true;
-            pairs.push((mi, si));
+    if include_ct_tags {
+        for (mi, m) in primary_orders.iter().enumerate() {
+            if used_m[mi] {
+                continue;
+            }
+            if let Some((si, _)) = slave_orders
+                .iter()
+                .enumerate()
+                .find(|(si, s)| !used_s[*si] && is_ct_order_match(m, &s.comment))
+            {
+                used_m[mi] = true;
+                used_s[si] = true;
+                pairs.push((mi, si));
+            }
         }
     }
 
@@ -2777,5 +3435,97 @@ mod tests {
         let l = find_linked_positions(&pipes, &HashMap::new(), m, 1, "EURUSD", true);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].ticket, 4);
+    }
+
+    #[test]
+    fn ct_tags_skipped_when_auto_copy_active_prevents_double_sync() {
+        let (m, s) = (r"C:\MT5_A\terminal64.exe", r"C:\MT5_B\terminal64.exe");
+        let p = |t: i64, c: &str| PipePosition {
+            pos_id: t,
+            ticket: t,
+            symbol: "EURUSD".into(),
+            pos_type: POS_TYPE_BUY,
+            comment: c.into(),
+            ..Default::default()
+        };
+        let primary = vec![p(10, ""), p(11, "AMUI:5")];
+        let slave = vec![p(20, "CT:10"), p(21, "AMUI:5")];
+        assert_eq!(
+            pair_positions_for_slave_filtered(m, &primary, s, &slave, &HashMap::new(), true),
+            vec![(1, 1), (0, 0)]
+        );
+        // When CopierEngine is active (`include_ct_tags = false`), only AMUI:/manual links pair.
+        assert_eq!(
+            pair_positions_for_slave_filtered(m, &primary, s, &slave, &HashMap::new(), false),
+            vec![(1, 1)]
+        );
+    }
+
+    #[test]
+    fn filled_order_is_not_treated_as_cancelled() {
+        let pos = vec![PipePosition {
+            ticket: 501,
+            pos_id: 501,
+            symbol: "EURUSD".into(),
+            comment: "AMUI:B10".into(),
+            ..Default::default()
+        }];
+        assert!(order_was_filled_on_primary(501, "AMUI:B10", &pos));
+        assert!(order_was_filled_on_primary(999, "AMUI:B10", &pos));
+        assert!(!order_was_filled_on_primary(502, "AMUI:B11", &pos));
+        assert!(!order_was_filled_on_primary(501, "AMUI:B10", &[]));
+    }
+
+    #[test]
+    fn pair_match_similarity_and_resolution_work() {
+        let bars_a: Vec<BarItem> = (0..12)
+            .map(|i| BarItem {
+                time: 1_700_000_000 + i * 3600,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0 + (i as f64) * 0.5 + if i % 2 == 0 { 0.2 } else { -0.1 },
+                volume: 10,
+            })
+            .collect();
+        let bars_b: Vec<BarItem> = bars_a
+            .iter()
+            .map(|b| BarItem {
+                close: b.close + 0.15,
+                ..b.clone()
+            })
+            .collect();
+        let sim = compute_bar_similarity(&bars_a, &bars_b).unwrap();
+        assert!(sim > 0.99, "expected high similarity, got {sim}");
+
+        let saved = vec![SavedPairMatch {
+            exe_a: r"C:\MT5_A\terminal64.exe".into(),
+            exe_b: r"C:\MT5_B\terminal64.exe".into(),
+            sym_a: "NAS100".into(),
+            sym_b: "USTEC".into(),
+            similarity: sim,
+        }];
+        let avail_b = vec!["EURUSD".into(), "USTEC".into()];
+        let avail_a = vec!["NAS100".into(), "EURUSD".into()];
+        assert_eq!(
+            resolve_pair_match(
+                &saved,
+                r"C:\MT5_A\terminal64.exe",
+                r"C:\MT5_B\terminal64.exe",
+                "NAS100",
+                &avail_b
+            ),
+            Some("USTEC".into())
+        );
+        assert_eq!(
+            resolve_pair_match(
+                &saved,
+                r"C:\MT5_B\terminal64.exe",
+                r"C:\MT5_A\terminal64.exe",
+                "USTEC",
+                &avail_a
+            ),
+            Some("NAS100".into())
+        );
     }
 }

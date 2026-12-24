@@ -7,62 +7,63 @@ use crate::indicators::{
     find_suspicious_gap, infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars,
 };
 use crate::multi_account::MultiEvent;
-use crate::protocol::{daily_ref, DriverCommand, DriverEvent, TickItem};
-use crate::sound;
+use crate::protocol::{daily_ref, DriverCommand, DriverEvent};
 
+use super::notifications::{NotificationKind, NotificationSeverity};
 use super::side_panels::save_alerts;
-use super::{clock_now, AdvancedMetaApp};
+use super::AdvancedMetaApp;
 
 impl AdvancedMetaApp {
-    pub(super) fn evaluate_alerts(&mut self, tick: &TickItem) {
-        if !tick.bid.is_finite() || !tick.ask.is_finite() || tick.bid <= 0.0 || tick.ask <= 0.0 {
+    pub(super) fn drain_bg_fired_alarms(&mut self) {
+        let fired_list = self.worker.take_fired_alarms();
+        if fired_list.is_empty() {
             return;
         }
         let lang = self.language;
-        let mut triggered = Vec::new();
-        let mut resolved = false;
-        for alert in &mut self.alerts {
-            if !alert.symbol.eq_ignore_ascii_case(&tick.symbol) {
-                continue;
+        let tag = self.s().tags.alert;
+        let from = self.s().events.price_alert_mail_from;
+        for f in fired_list {
+            if let Some(a) = self.alerts.iter_mut().find(|a| a.id == f.alert_id) {
+                a.enabled = false;
+                a.hits += 1;
+                a.condition = f.condition;
+                a.last_triggered = f.triggered_at.clone();
             }
-            let before = alert.condition;
-            let fired = alert.on_quote(tick.bid, tick.ask);
-            resolved |= alert.condition != before;
-            if fired {
-                alert.last_triggered = clock_now();
-                triggered.push((
-                    alert.symbol.clone(),
-                    alert.condition.label(lang),
-                    alert.value,
-                    alert.note.clone(),
-                ));
+            if f.focus_chart {
+                self.pending_focus_alarm_symbol = Some(f.symbol.clone());
             }
-        }
-        // Also keeps a just-decided direction across restarts.
-        if resolved || !triggered.is_empty() {
-            save_alerts(&self.alerts);
-        }
-        if !triggered.is_empty() {
-            if self.alarm_sound {
-                sound::play_alarm_sound();
-            }
-            let tag = self.s().tags.alert;
-            let from = self.s().events.price_alert_mail_from;
-            for (sym, cond, val, note) in triggered {
-                let msg = alert_triggered_msg(lang, &sym, cond, val, tick.bid, tick.ask);
-                self.push_log(tag, msg.clone(), true, false);
-                let body = if note.is_empty() {
-                    msg
-                } else {
-                    let note_lbl = match lang {
-                        crate::i18n::Language::English => "Note",
-                        crate::i18n::Language::Turkish => "Not",
-                    };
-                    format!("{msg}\n{note_lbl}: {note}")
+            let msg = alert_triggered_msg(lang, &f.symbol, f.condition.label(lang), f.value, f.bid, f.ask);
+            self.push_log(tag, msg.clone(), true, false);
+            let sev = match f.priority {
+                3 => NotificationSeverity::Error,
+                1 => NotificationSeverity::Info,
+                _ => NotificationSeverity::Warning,
+            };
+            self.notify(
+                NotificationKind::PriceAlarm {
+                    alert_id: f.alert_id,
+                    symbol: f.symbol.clone(),
+                    priority: f.priority,
+                },
+                sev,
+                format!("[P{}] {}", f.priority, f.symbol),
+                msg.clone(),
+                f.note.clone(),
+                Some(f.symbol.clone()),
+                12,
+            );
+            let body = if f.note.is_empty() {
+                msg
+            } else {
+                let note_lbl = match lang {
+                    crate::i18n::Language::English => "Note",
+                    crate::i18n::Language::Turkish => "Not",
                 };
-                self.push_mail(from, alert_triggered_mail_subject(lang, &sym), body);
-            }
+                format!("{msg}\n{note_lbl}: {}", f.note)
+            };
+            self.push_mail(from, alert_triggered_mail_subject(lang, &f.symbol), body);
         }
+        save_alerts(&self.alerts);
     }
 
     pub(super) fn drain_worker_events(&mut self) {
@@ -140,16 +141,9 @@ impl AdvancedMetaApp {
                             self.server_clock_ref = Some((tick_sec, std::time::Instant::now()));
                         }
                     }
-                    self.evaluate_alerts(&t);
                     for pane in &mut self.panes {
-                        if pane.symbol == t.symbol && !pane.bars.is_empty() {
-                            merge_tick_into_bars(
-                                &mut pane.bars,
-                                t.bid,
-                                t.volume,
-                                t.time_msc,
-                                pane.timeframe,
-                            );
+                        if pane.symbol.eq_ignore_ascii_case(&t.symbol) && !pane.bars.is_empty() {
+                            merge_tick_into_bars(&mut pane.bars, t.bid, t.volume, t.time_msc, pane.timeframe);
                         }
                     }
                     self.ticks.insert(t.symbol.clone(), t);
@@ -323,16 +317,37 @@ impl AdvancedMetaApp {
                     let ticket = if order > 0 { order } else { deal };
                     let summary = order_result_msg(lang, ticket, &comment, retcode, price);
                     let trade_tag = self.s().tags.trade;
+                    let subj = if ok {
+                        order_executed_subject(lang, ticket)
+                    } else {
+                        order_rejected_subject(lang, retcode)
+                    };
                     self.push_log(trade_tag, summary.clone(), ok, !ok);
+                    self.notify(
+                        NotificationKind::Trade,
+                        if ok {
+                            NotificationSeverity::Success
+                        } else {
+                            NotificationSeverity::Error
+                        },
+                        subj.clone(),
+                        summary.clone(),
+                        "",
+                        None,
+                        8,
+                    );
                     self.push_mail(
                         self.s().events.trade_execution_mail_subject,
-                        if ok {
-                            order_executed_subject(lang, ticket)
-                        } else {
-                            order_rejected_subject(lang, retcode)
-                        },
+                        subj,
                         summary,
                     );
+                    if self.alarm_sound {
+                        if ok {
+                            crate::sound::play_order_executed_sound();
+                        } else {
+                            crate::sound::play_sl_hit_sound();
+                        }
+                    }
                     if ok {
                         let req_id = self.next_req_id("chart-hist");
                         self.worker.send(&DriverCommand::GetHistory {
@@ -380,7 +395,16 @@ impl AdvancedMetaApp {
                         self.calendar_loading = false;
                     }
                     let worker_tag = self.s().tags.worker;
-                    self.push_log(worker_tag, message, false, true);
+                    self.push_log(worker_tag, message.clone(), false, true);
+                    self.notify(
+                        NotificationKind::System,
+                        NotificationSeverity::Error,
+                        worker_tag,
+                        message,
+                        "",
+                        None,
+                        8,
+                    );
                 }
                 DriverEvent::SymbolSpec {
                     symbol,
@@ -458,6 +482,46 @@ impl AdvancedMetaApp {
                         });
                         if !dup {
                             self.manual_ticket_links.push(link);
+                        }
+                    }
+                }
+                MultiEvent::PairMatchScanResult {
+                    exe_a,
+                    exe_b,
+                    candidates,
+                    error,
+                } => {
+                    self.pair_match_ui.scanning = false;
+                    self.pair_match_ui.exe_a = exe_a;
+                    self.pair_match_ui.exe_b = exe_b;
+                    self.pair_match_ui.candidates = candidates;
+                    self.pair_match_ui.error = error;
+                    self.pair_match_ui.last_price_refresh = Some(std::time::Instant::now());
+                }
+                MultiEvent::PairMatchPricesUpdated {
+                    exe_a,
+                    exe_b,
+                    quotes,
+                } => {
+                    if self.pair_match_ui.exe_a.eq_ignore_ascii_case(&exe_a)
+                        && self.pair_match_ui.exe_b.eq_ignore_ascii_case(&exe_b)
+                    {
+                        for (sa, sb, ba, aa, bb, ab) in quotes {
+                            if let Some(c) = self.pair_match_ui.candidates.iter_mut().find(|c| {
+                                c.sym_a.eq_ignore_ascii_case(&sa)
+                                    && c.sym_b.eq_ignore_ascii_case(&sb)
+                            }) {
+                                c.bid_a = ba;
+                                c.ask_a = aa;
+                                c.bid_b = bb;
+                                c.ask_b = ab;
+                                let mid_a = (ba + aa) * 0.5;
+                                let mid_b = (bb + ab) * 0.5;
+                                let denom = mid_a.max(mid_b);
+                                if denom > 0.0 {
+                                    c.price_diff_pct = (mid_a - mid_b).abs() / denom;
+                                }
+                            }
                         }
                     }
                 }

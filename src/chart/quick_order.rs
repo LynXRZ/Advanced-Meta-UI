@@ -159,7 +159,15 @@ pub(super) fn show(
             if side_button(ui, i18n::quick_order_sell(lang), bid, pal.entry_sell_line) {
                 order = Some("SELL");
             }
-            if ui.button("−").on_hover_text(i18n::quick_order_lots_hover(lang)).clicked() {
+            if ui
+                .add(egui::Button::image(crate::ui_icons::svg_image(
+                    crate::ui_icons::UiIcon::Minus,
+                    12.0,
+                    ui.visuals().text_color(),
+                )))
+                .on_hover_text(i18n::quick_order_lots_hover(lang))
+                .clicked()
+            {
                 state.lots = spec.step_by(state.lots, -1.0);
             }
             let (min, max, step) = spec.limits();

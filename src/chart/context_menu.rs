@@ -744,35 +744,28 @@ pub(super) fn show_drawing_settings_modal(
     let pal = params.palette;
     let lang = params.lang;
     let ctx = ui.ctx().clone();
-    let frame = egui::Frame::popup(&ctx.global_style())
+    let frame = egui::Frame::window(&ctx.global_style())
         .fill(pal.window_fill)
         .stroke(egui::Stroke::new(1.0, pal.chart_border))
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(16.0);
 
+    let title = match lang {
+        Language::English => format!("{} Settings", drawing_tool_label(lang, tool)),
+        Language::Turkish => format!("{} Ayarları", drawing_tool_label(lang, tool)),
+    };
+    let mut is_open = true;
     let mut close_modal = false;
-    let modal = egui::Modal::new(egui::Id::unique(("drawing_settings_modal", params.pane_id)))
+    egui::Window::new(title)
+        .id(egui::Id::unique(("drawing_settings_modal", params.pane_id)))
         .frame(frame)
+        .collapsible(false)
+        .resizable(false)
+        .movable(true)
+        .open(&mut is_open)
+        .default_pos(ctx.content_rect().center() - egui::vec2(210.0, 180.0))
         .show(&ctx, |ui| {
             ui.set_width(410.0);
-
-            // Header
-            ui.horizontal(|ui| {
-                let title = match lang {
-                    Language::English => format!("{} Settings", drawing_tool_label(lang, tool)),
-                    Language::Turkish => format!("{} Ayarları", drawing_tool_label(lang, tool)),
-                };
-                ui.label(RichText::new(title).size(15.0).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(egui::Button::new(RichText::new("×").size(16.0)).frame(false))
-                        .clicked()
-                    {
-                        close_modal = true;
-                    }
-                });
-            });
-            ui.add_space(6.0);
 
             // Category Tabs: Style | Inputs | Visibility
             let tab_labels = match lang {
@@ -897,7 +890,7 @@ pub(super) fn show_drawing_settings_modal(
             });
         });
 
-    if close_modal || modal.should_close() {
+    if close_modal || !is_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         state.drawing_settings_id = None;
     }
 }

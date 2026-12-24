@@ -225,6 +225,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
     assert_eq!(AlertCondition::for_price(1.0950, None), AlertCondition::Pending);
 
     let plot_rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 400.0));
+    let price_axis_rect = Rect::from_min_max(Pos2::new(800.0, 0.0), Pos2::new(876.0, 400.0));
     let alerts = vec![
         PriceAlert {
             id: 10,
@@ -235,6 +236,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
             enabled: true,
             hits: 0,
             last_triggered: String::new(),
+            ..Default::default()
         },
         PriceAlert {
             id: 11,
@@ -245,6 +247,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
             enabled: true,
             hits: 0,
             last_triggered: String::new(),
+            ..Default::default()
         },
         PriceAlert {
             id: 12,
@@ -255,6 +258,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
             enabled: true,
             hits: 0,
             last_triggered: String::new(),
+            ..Default::default()
         },
     ];
     let min_p = 1.09000;
@@ -263,7 +267,7 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
     // Middle of chart should not hit since alarms have no line across the chart.
     assert!(find_hovered_alarm_line(
         Pos2::new(300.0, y + 2.0),
-        plot_rect,
+        price_axis_rect,
         min_p,
         max_p,
         &alerts,
@@ -272,8 +276,8 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
     )
     .is_none());
     let hit = find_hovered_alarm_line(
-        Pos2::new(plot_rect.max.x - 6.0, y + 2.0),
-        plot_rect,
+        Pos2::new(price_axis_rect.center().x, y + 2.0),
+        price_axis_rect,
         min_p,
         max_p,
         &alerts,
@@ -292,8 +296,8 @@ fn chart_alarm_hit_test_and_condition_direction_work() {
     assert!(!fired.visible_on_chart("EURUSD", true));
     assert!(alerts[0].visible_on_chart("EURUSD", true));
     assert!(find_hovered_alarm_line(
-        Pos2::new(plot_rect.max.x - 6.0, y),
-        plot_rect,
+        Pos2::new(price_axis_rect.center().x, y),
+        price_axis_rect,
         min_p,
         max_p,
         &[fired],
@@ -342,6 +346,7 @@ fn alarm_direction_follows_price_on_create_drag_and_rearm() {
         enabled: false,
         hits: 0,
         last_triggered: String::new(),
+            ..Default::default()
     };
 
     // Above the market: fires on the way up.
@@ -437,8 +442,13 @@ fn privacy_mode_masks_chart_trade_line_labels() {
     assert_eq!(masked_ord, "BUY_LIMIT •••• #202");
     assert!(!masked_ord.contains("1.5"));
 
+    let mut pos_with_sl = pos.clone();
+    pos_with_sl.sl = 1.0975;
+    assert_eq!(format_position_line_label(&pos_with_sl, false), "BUY 0.75 (+375.00 | +2.00R)");
+
     let spec = TradeLineSpec {
         open_price: 1.08453,
+        sl_price: 1.08656,
         is_buy: false,
         volume: 0.10,
         tick_value: 1.0,
@@ -448,15 +458,15 @@ fn privacy_mode_masks_chart_trade_line_labels() {
     };
     assert_eq!(
         format_stop_line_label("SL", 1.08656, false, 5, spec, false),
-        "SL (-20.30)"
+        "-1.00R SL (-20.30)"
     );
     assert_eq!(
         format_stop_line_label("TP", 1.07897, false, 5, spec, false),
-        "TP (+55.60)"
+        "+2.74R TP (+55.60)"
     );
     assert_eq!(
         format_stop_line_label("SL", 1.08656, true, 5, spec, true),
-        "SL -> 1.08656 (••••)"
+        "-1.00R SL -> 1.08656 (••••)"
     );
 }
 
@@ -487,16 +497,20 @@ fn timeframe_change_on_same_symbol_keeps_manual_price_scale() {
     let mut st = ChartState::default();
     sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::M15, 500);
 
-    // User manually sets a price range on M15.
+    // User manually sets a price range, scroll offset, and spacing on M15.
     st.auto_price_scale = false;
     st.manual_min_price = 1.0700;
     st.manual_max_price = 1.0950;
+    st.right_offset_bars = 24.0;
+    st.bar_spacing = 12.5;
 
-    // Switching timeframe (same symbol) must not force auto-scale back on.
+    // Switching timeframe (same symbol) must not force auto-scale or jump candles to the right.
     sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::H1, 500);
     assert!(!st.auto_price_scale);
     assert_eq!(st.manual_min_price, 1.0700);
     assert_eq!(st.manual_max_price, 1.0950);
+    assert_eq!(st.right_offset_bars, 24.0);
+    assert_eq!(st.bar_spacing, 12.5);
 
     // Switching to a different symbol must still reset to auto-scale.
     sync_chart_dataset_state(&mut st, "XAUUSD", Timeframe::H1, 500);
@@ -636,7 +650,8 @@ fn left_held_right_press_toggles_magnifier() {
         assert_eq!(frame(Primary, false), (true, on), "release click is swallowed");
     }
 
-    assert_eq!(frame(Primary, true), (false, false), "next click is normal");
+    assert_eq!(frame(Primary, true), (false, false), "next click is normal");
+
 
     // Left released first, then pressed again while right is still held: chord keeps the mouse.
     assert_eq!(frame(Secondary, true), (true, true));

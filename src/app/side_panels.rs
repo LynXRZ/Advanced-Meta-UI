@@ -16,6 +16,95 @@ use super::AdvancedMetaApp;
 
 pub(super) const DEFAULT_WATCHLIST: [&str; 5] = ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD"];
 
+fn adjustable_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    val: &mut u32,
+    min: u32,
+    max: u32,
+    suffix: &str,
+    tip: &str,
+) -> (bool, bool) {
+    let clamped = (*val).clamp(min, max);
+    let resp = ui
+        .add(
+            egui::Button::new(format!("{clamped}{suffix}"))
+                .selected(selected)
+                .small()
+                .sense(egui::Sense::click_and_drag()),
+        )
+        .on_hover_text(tip);
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let mut changed = false;
+    if resp.dragged() {
+        let accum_id = resp.id.with("chip_drag_accum");
+        let mut accum = ui.ctx().data(|d| d.get_temp::<f32>(accum_id)).unwrap_or(0.0);
+        accum += resp.drag_delta().x;
+        let step = (accum / 8.0).trunc() as i32;
+        if step != 0 {
+            accum -= (step as f32) * 8.0;
+            let next = (clamped as i32 + step).clamp(min as i32, max as i32) as u32;
+            if next != *val {
+                *val = next;
+                changed = true;
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(accum_id, accum));
+    } else if resp.drag_stopped() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(resp.id.with("chip_drag_accum")));
+    }
+    if resp.hovered() {
+        let scroll_y: f32 = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                    _ => None,
+                })
+                .sum()
+        });
+        if scroll_y.abs() > 0.01 {
+            let step = if scroll_y > 0.0 { 1i32 } else { -1i32 };
+            let next = (clamped as i32 + step).clamp(min as i32, max as i32) as u32;
+            if next != *val {
+                *val = next;
+                changed = true;
+            }
+        }
+    }
+    (resp.clicked(), changed)
+}
+
+fn repeat_nx_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    val: &mut u32,
+    tr: bool,
+) -> (bool, bool) {
+    let tip = if tr {
+        "Tekrar sayısı (tıkla, sürükle veya tekerlek ile 1x..100x ayarla)"
+    } else {
+        "Repeat count (click, slide, or scroll mouse wheel to adjust 1x..100x)"
+    };
+    adjustable_chip(ui, selected, val, 1, 100, "x", tip)
+}
+
+fn repeat_mins_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    val: &mut u32,
+    tr: bool,
+) -> (bool, bool) {
+    let tip = if tr {
+        "Tekrar dakikası (sürükle veya tekerlek ile 1m..120m ayarla)"
+    } else {
+        "Repeat interval (slide or scroll mouse wheel to adjust 1m..120m)"
+    };
+    adjustable_chip(ui, selected, val, 1, 120, "m", tip)
+}
+
 fn alerts_file_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let dir = PathBuf::from(appdata).join("AdvancedMetaUI");
@@ -33,7 +122,7 @@ pub(super) fn load_alerts() -> Vec<PriceAlert> {
         .unwrap_or_default()
 }
 
-pub(super) fn save_alerts(alerts: &[PriceAlert]) {
+pub(crate) fn save_alerts(alerts: &[PriceAlert]) {
     if let Ok(json) = serde_json::to_string_pretty(alerts) {
         crate::config::WorkspaceConfig::save_json_to_path(&json, &alerts_file_path());
     }
@@ -228,7 +317,12 @@ impl AdvancedMetaApp {
                     self.focus_watchlist_filter = false;
                 }
                 if clear_w > 0.0 {
-                    let clear = egui::Button::new(RichText::new("×").size(16.0)).frame(false);
+                    let clear = egui::Button::image(crate::ui_icons::svg_image(
+                        crate::ui_icons::UiIcon::Close,
+                        12.0,
+                        pal.muted_fg,
+                    ))
+                    .frame(false);
                     if ui.add_sized([18.0, 18.0], clear).clicked() {
                         self.watchlist_filter.clear();
                     }
@@ -602,6 +696,86 @@ impl AdvancedMetaApp {
                     .desired_width(f32::INFINITY),
             );
 
+            let tr = lang == crate::i18n::Language::Turkish;
+            ui.horizontal(|ui| {
+                ui.small(if tr { "Öncelik:" } else { "Priority:" });
+                for p in [1u8, 2, 3] {
+                    let lbl = format!("P{p}");
+                    if ui
+                        .selectable_label(self.toolbox_state.alert_priority == p, lbl)
+                        .clicked()
+                    {
+                        self.toolbox_state.alert_priority = p;
+                        self.toolbox_state.alert_sound =
+                            crate::sound::AlarmSoundKind::default_for_priority(p);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.small(if tr { "Ses:" } else { "Sound:" });
+                egui::ComboBox::from_id_salt("right_alert_new_sound")
+                    .selected_text(self.toolbox_state.alert_sound.label(tr))
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for kind in crate::sound::AlarmSoundKind::ALL {
+                            ui.selectable_value(
+                                &mut self.toolbox_state.alert_sound,
+                                kind,
+                                kind.label(tr),
+                            );
+                        }
+                    });
+                if crate::ui_icons::small_icon_button(
+                    ui,
+                    crate::ui_icons::UiIcon::Play,
+                    11.0,
+                    ui.visuals().text_color(),
+                )
+                .on_hover_text(s.alarms.test_sound_hover)
+                .clicked()
+                {
+                    crate::sound::play_alarm_sound_kind(self.toolbox_state.alert_sound);
+                }
+            });
+            ui.horizontal(|ui| {
+                use crate::toolbox::AlarmRepeatMode;
+                ui.small(if tr { "Tekrar:" } else { "Repeat:" });
+                let is_once = matches!(self.toolbox_state.alert_repeat_mode, AlarmRepeatMode::Once);
+                let mut times = self.toolbox_state.alert_repeat_times.max(1);
+                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, tr);
+                if nx_clicked || nx_changed {
+                    self.toolbox_state.alert_repeat_times = times;
+                    self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::Once;
+                }
+                let is_mins = matches!(
+                    self.toolbox_state.alert_repeat_mode,
+                    AlarmRepeatMode::EveryMinutes(_)
+                );
+                let mut mins = self.toolbox_state.alert_repeat_minutes.max(1);
+                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_mins, &mut mins, tr);
+                if m_clicked || m_changed {
+                    self.toolbox_state.alert_repeat_minutes = mins;
+                    self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
+                }
+                if ui
+                    .selectable_label(
+                        matches!(self.toolbox_state.alert_repeat_mode, AlarmRepeatMode::Constant),
+                        if tr { "Sürekli" } else { "Const" },
+                    )
+                    .clicked()
+                {
+                    self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::Constant;
+                }
+            });
+            ui.checkbox(
+                &mut self.toolbox_state.alert_focus_chart,
+                if tr {
+                    "Tetiklenince öne getir & grafiği aç"
+                } else {
+                    "Bring to front & open chart on trigger"
+                },
+            );
+
             if ui
                 .add(egui::Button::new(s.alarms.create_alarm_btn).min_size(Vec2::new(ui.available_width(), 24.0)))
                 .clicked()
@@ -628,13 +802,26 @@ impl AdvancedMetaApp {
                     .clicked()
                 {
                     self.alarm_sound = !self.alarm_sound;
+                    self.worker.sync_alarms(&self.alerts, self.alarm_sound);
                 }
                 if ui
                     .small_button(s.alarms.test_sound_btn)
                     .on_hover_text(s.alarms.test_sound_hover)
                     .clicked()
                 {
-                    crate::sound::play_alarm_sound();
+                    crate::sound::play_alarm_sound_kind(self.toolbox_state.alert_sound);
+                }
+                if self.worker.has_ringing_alarms()
+                    && crate::ui_icons::small_icon_text_button(
+                        ui,
+                        crate::ui_icons::UiIcon::Stop,
+                        11.0,
+                        pal.err_fg,
+                        RichText::new("Stop").color(pal.err_fg),
+                    )
+                    .clicked()
+                {
+                    self.worker.clear_ringing_alarms();
                 }
             });
         });
@@ -680,17 +867,33 @@ impl AdvancedMetaApp {
             return actions;
         }
 
+        let mut alerts_modified = false;
+        let tr = lang == crate::i18n::Language::Turkish;
         egui::ScrollArea::vertical()
             .id_salt("right_alarms_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for a in &self.alerts {
+                for a in &mut self.alerts {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let p_col = match a.priority {
+                                3 => pal.err_fg,
+                                1 => pal.accent,
+                                _ => pal.warn_fg,
+                            };
+                            ui.colored_label(p_col, format!("P{}", a.priority));
                             ui.strong(&a.symbol);
                             ui.monospace(format!("{} {}", a.condition.label(lang), a.value));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("×").on_hover_text(s.alarms.delete_alarm_hover).clicked() {
+                                if crate::ui_icons::small_icon_button(
+                                    ui,
+                                    crate::ui_icons::UiIcon::Close,
+                                    11.0,
+                                    ui.visuals().text_color(),
+                                )
+                                .on_hover_text(s.alarms.delete_alarm_hover)
+                                .clicked()
+                                {
                                     actions.push(ToolboxAction::DeleteAlert(a.id));
                                 }
                                 let state_lbl = if a.enabled { s.alarms.armed_label } else { s.alarms.paused_label };
@@ -706,6 +909,76 @@ impl AdvancedMetaApp {
                                     actions.push(ToolboxAction::ToggleAlert(a.id));
                                 }
                             });
+                        });
+                        ui.horizontal(|ui| {
+                            for p in [1u8, 2, 3] {
+                                if ui.selectable_label(a.priority == p, format!("P{p}")).clicked()
+                                    && a.priority != p
+                                {
+                                    a.priority = p;
+                                    alerts_modified = true;
+                                }
+                            }
+                            egui::ComboBox::from_id_salt(("alarm_snd", a.id))
+                                .selected_text(a.sound.label(tr))
+                                .width(72.0)
+                                .show_ui(ui, |ui| {
+                                    for kind in crate::sound::AlarmSoundKind::ALL {
+                                        if ui.selectable_value(&mut a.sound, kind, kind.label(tr)).changed() {
+                                            alerts_modified = true;
+                                        }
+                                    }
+                                });
+                            if crate::ui_icons::small_icon_button(
+                                ui,
+                                crate::ui_icons::UiIcon::Play,
+                                11.0,
+                                ui.visuals().text_color(),
+                            )
+                            .clicked()
+                            {
+                                crate::sound::play_alarm_sound_kind(a.sound);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            use crate::toolbox::AlarmRepeatMode;
+                            let is_once = matches!(a.repeat_mode, AlarmRepeatMode::Once);
+                            let mut times = a.repeat_times.max(1);
+                            let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, tr);
+                            if nx_clicked || nx_changed {
+                                a.repeat_times = times;
+                                a.repeat_mode = AlarmRepeatMode::Once;
+                                alerts_modified = true;
+                            }
+                            let is_m = matches!(a.repeat_mode, AlarmRepeatMode::EveryMinutes(_));
+                            let mut mins = match a.repeat_mode {
+                                AlarmRepeatMode::EveryMinutes(m) => m.max(1),
+                                _ => 5,
+                            };
+                            let (m_clicked, m_changed) = repeat_mins_chip(ui, is_m, &mut mins, tr);
+                            if m_clicked || m_changed {
+                                a.repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
+                                alerts_modified = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    matches!(a.repeat_mode, AlarmRepeatMode::Constant),
+                                    if tr { "Sürekli" } else { "Const" },
+                                )
+                                .clicked()
+                            {
+                                a.repeat_mode = AlarmRepeatMode::Constant;
+                                alerts_modified = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut a.focus_chart,
+                                    if tr { "Öne Getir" } else { "Focus" },
+                                )
+                                .changed()
+                            {
+                                alerts_modified = true;
+                            }
                         });
                         if !a.note.is_empty() || a.hits > 0 {
                             ui.horizontal(|ui| {
@@ -725,15 +998,225 @@ impl AdvancedMetaApp {
                     ui.add_space(3.0);
                 }
             });
+        if alerts_modified {
+            save_alerts(&self.alerts);
+            self.worker.sync_alarms(&self.alerts, self.alarm_sound);
+        }
 
         actions
     }
 
-    pub(super) fn render_right_indicators(&self, ui: &mut egui::Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(24.0);
-            ui.label(self.s().shell.indicators_under_construction);
+    pub(super) fn render_right_indicators(&mut self, ui: &mut egui::Ui) {
+        let pal = ThemePalette::for_theme(self.theme);
+        let tr = matches!(self.language, Language::Turkish);
+        let query = self.indicator_search.trim().to_lowercase();
+
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.indicator_search)
+                    .hint_text(if tr {
+                        "Gösterge ara (EMA, SMA)..."
+                    } else {
+                        "Search indicators (EMA, SMA)..."
+                    })
+                    .desired_width(ui.available_width() - 28.0),
+            );
+            if !self.indicator_search.is_empty()
+                && crate::ui_icons::small_icon_button(
+                    ui,
+                    crate::ui_icons::UiIcon::Close,
+                    11.0,
+                    ui.visuals().text_color(),
+                )
+                .clicked()
+            {
+                self.indicator_search.clear();
+            }
         });
+        ui.add_space(6.0);
+
+        let catalog_matches: Vec<crate::indicators::IndicatorKind> =
+            crate::indicators::IndicatorKind::ALL
+                .iter()
+                .copied()
+                .filter(|k| {
+                    query.is_empty()
+                        || k.short_name().to_lowercase().contains(&query)
+                        || k.full_name(tr).to_lowercase().contains(&query)
+                        || k.full_name(false).to_lowercase().contains(&query)
+                })
+                .collect();
+
+        if catalog_matches.is_empty() {
+            ui.weak(if tr {
+                "Eşleşen gösterge bulunamadı."
+            } else {
+                "No matching indicators."
+            });
+        } else {
+            for kind in catalog_matches {
+                ui.horizontal(|ui| {
+                    ui.strong(kind.short_name());
+                    ui.weak(kind.full_name(tr));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let add_lbl = if tr { "+ Ekle" } else { "+ Add" };
+                        if ui.small_button(add_lbl).clicked() {
+                            let id = self.next_indicator_id;
+                            self.next_indicator_id += 1;
+                            let count_same = self
+                                .indicators
+                                .iter()
+                                .filter(|i| i.kind == kind)
+                                .count();
+                            let default_period = match (kind, count_same) {
+                                (crate::indicators::IndicatorKind::Ema, 0) => 20,
+                                (crate::indicators::IndicatorKind::Ema, 1) => 50,
+                                (crate::indicators::IndicatorKind::Ema, _) => 200,
+                                (crate::indicators::IndicatorKind::Sma, 0) => 20,
+                                (crate::indicators::IndicatorKind::Sma, _) => 50,
+                                (crate::indicators::IndicatorKind::BollingerBands, _) => 20,
+                            };
+                            let c = match count_same % 3 {
+                                0 => pal.ema20,
+                                1 => pal.ema50,
+                                _ => pal.accent,
+                            };
+                            self.indicators.push(crate::indicators::ChartIndicator {
+                                id,
+                                kind,
+                                enabled: true,
+                                period: default_period,
+                                color: c.to_array(),
+                                line_width: 1.5,
+                                deviations: 2.0,
+                            });
+                            self.editing_indicator_id = Some(id);
+                        }
+                    });
+                });
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        if self.indicators.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                ui.weak(if tr {
+                    "Eklenmiş gösterge yok."
+                } else {
+                    "No indicators on chart."
+                });
+            });
+            return;
+        }
+
+        let mut remove_id: Option<u64> = None;
+        let editing_id = &mut self.editing_indicator_id;
+        egui::ScrollArea::vertical()
+            .id_salt("indicators_active_list")
+            .show(ui, |ui| {
+                for ind in &mut self.indicators {
+                    let is_editing = *editing_id == Some(ind.id);
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut ind.enabled, "");
+                            let [r, g, b, a] = ind.color;
+                            let sw = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+                            let (swatch_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 10.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().circle_filled(swatch_rect.center(), 4.5, sw);
+                            ui.label(format!("{} ({})", ind.kind.short_name(), ind.period));
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::ui_icons::small_icon_button(
+                                    ui,
+                                    crate::ui_icons::UiIcon::Trash,
+                                    12.0,
+                                    ui.visuals().text_color(),
+                                )
+                                .clicked()
+                                {
+                                    remove_id = Some(ind.id);
+                                }
+                                let cfg_btn = ui.add(
+                                    egui::Button::image(crate::ui_icons::svg_image(
+                                        crate::ui_icons::UiIcon::Settings,
+                                        12.0,
+                                        ui.visuals().text_color(),
+                                    ))
+                                    .selected(is_editing)
+                                    .small(),
+                                );
+                                if cfg_btn.clicked() {
+                                    *editing_id = if is_editing { None } else { Some(ind.id) };
+                                }
+                            });
+                        });
+
+                        if *editing_id == Some(ind.id) {
+                            ui.add_space(4.0);
+                            egui::Grid::new(("ind_cfg", ind.id))
+                                .num_columns(2)
+                                .spacing([8.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(if tr { "Periyot" } else { "Period" });
+                                    let mut p = ind.period as u32;
+                                    if ui
+                                        .add(egui::DragValue::new(&mut p).range(1..=1000).speed(1.0))
+                                        .changed()
+                                    {
+                                        ind.period = p as usize;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(if tr { "Renk" } else { "Color" });
+                                    let mut c32 = egui::Color32::from_rgba_unmultiplied(
+                                        ind.color[0],
+                                        ind.color[1],
+                                        ind.color[2],
+                                        ind.color[3],
+                                    );
+                                    if ui.color_edit_button_srgba(&mut c32).changed() {
+                                        ind.color = c32.to_array();
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(if tr { "Kalınlık" } else { "Width" });
+                                    ui.add(
+                                        egui::DragValue::new(&mut ind.line_width)
+                                            .range(0.5..=8.0)
+                                            .speed(0.1)
+                                            .fixed_decimals(1),
+                                    );
+                                    ui.end_row();
+
+                                    if ind.kind == crate::indicators::IndicatorKind::BollingerBands {
+                                        ui.label(if tr { "Sapma" } else { "Deviations" });
+                                        ui.add(
+                                            egui::DragValue::new(&mut ind.deviations)
+                                                .range(0.1..=10.0)
+                                                .speed(0.1)
+                                                .fixed_decimals(1),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    });
+                }
+            });
+
+        if let Some(id) = remove_id {
+            self.indicators.retain(|i| i.id != id);
+            if self.editing_indicator_id == Some(id) {
+                self.editing_indicator_id = None;
+            }
+        }
     }
 
     pub(super) fn render_right_drawings(&mut self, ui: &mut egui::Ui) {
@@ -863,8 +1346,13 @@ impl AdvancedMetaApp {
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
                     hdr_ui.spacing_mut().item_spacing.x = 4.0;
-                    let arrow = if is_collapsed { "▸" } else { "▾" };
-                    if hdr_ui.small_button(arrow).clicked() {
+                    let arrow = if is_collapsed {
+                        crate::ui_icons::UiIcon::ChevronRight
+                    } else {
+                        crate::ui_icons::UiIcon::ChevronDown
+                    };
+                    let hdr_fg = hdr_ui.visuals().text_color();
+                    if crate::ui_icons::small_icon_button(&mut hdr_ui, arrow, 12.0, hdr_fg).clicked() {
                         toggle_group_collapse = Some(group_name.clone());
                     }
 
@@ -913,17 +1401,33 @@ impl AdvancedMetaApp {
                             Language::English => "Remove group (keeps drawings)",
                             Language::Turkish => "Grubu kaldır (çizimler korunur)",
                         };
-                        if ui.small_button("×").on_hover_text(ungroup_tip).clicked() {
+                        if crate::ui_icons::small_icon_button(
+                            ui,
+                            crate::ui_icons::UiIcon::Close,
+                            11.0,
+                            ui.visuals().text_color(),
+                        )
+                        .on_hover_text(ungroup_tip)
+                        .clicked()
+                        {
                             delete_group = Some(group_name.clone());
                         }
-                        if ui.small_button("✎").clicked() {
+                        if crate::ui_icons::small_icon_button(
+                            ui,
+                            crate::ui_icons::UiIcon::Edit,
+                            12.0,
+                            ui.visuals().text_color(),
+                        )
+                        .clicked()
+                        {
                             renaming = Some((group_name.clone(), group_name.clone()));
                         }
-                        let eye_lbl = if is_hidden { "○" } else { "●" };
-                        let eye_col = if is_hidden { pal.muted_fg } else { pal.ok_fg };
-                        if ui
-                            .small_button(RichText::new(eye_lbl).color(eye_col))
-                            .clicked()
+                        let (eye_icon, eye_col) = if is_hidden {
+                            (crate::ui_icons::UiIcon::EyeOff, pal.muted_fg)
+                        } else {
+                            (crate::ui_icons::UiIcon::Eye, pal.ok_fg)
+                        };
+                        if crate::ui_icons::small_icon_button(ui, eye_icon, 13.0, eye_col).clicked()
                         {
                             toggle_group_hidden = Some(group_name.clone());
                         }

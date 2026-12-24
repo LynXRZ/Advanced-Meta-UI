@@ -16,6 +16,7 @@ mod protocol;
 mod sound;
 mod theme;
 mod toolbox;
+mod ui_icons;
 mod worker;
 
 use std::sync::Arc;

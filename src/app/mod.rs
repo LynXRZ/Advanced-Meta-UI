@@ -6,13 +6,15 @@ mod guardian;
 mod menu_commands;
 mod native_titlebar;
 mod news;
+pub(crate) mod notifications;
 pub(crate) use news::impact_color;
+use notifications::NotificationCenter;
 mod order_ticket;
 mod overlay;
 mod pane;
 mod persistence;
 mod shell;
-mod side_panels;
+pub(crate) mod side_panels;
 mod symbol_search;
 mod timeframe_bar;
 mod timeframe_search;
@@ -111,6 +113,10 @@ pub struct AdvancedMetaApp {
     tm_primary_pick: Option<i64>,
     tm_target_pick: Option<(String, i64, String)>,
     broadcast_lot_mode: BroadcastLotMode,
+    faster_meta_copy: bool,
+    show_faster_meta_copy_warning: bool,
+    saved_pair_matches: Vec<crate::multi_account::SavedPairMatch>,
+    pair_match_ui: accounts::PairMatchUiState,
 
     mt5_connected: bool,
     terminal_switching: bool,
@@ -181,6 +187,10 @@ pub struct AdvancedMetaApp {
     show_volume: bool,
     show_ema20: bool,
     show_ema50: bool,
+    indicators: Vec<crate::indicators::ChartIndicator>,
+    indicator_search: String,
+    editing_indicator_id: Option<u64>,
+    next_indicator_id: u64,
     show_trade_lines: bool,
     show_chart_ohlc: bool,
     show_chart_bid_ask: bool,
@@ -207,6 +217,8 @@ pub struct AdvancedMetaApp {
     language: Language,
     alarm_sound: bool,
     alarm_display: crate::toolbox::AlarmDisplay,
+    notifications: NotificationCenter,
+    pending_focus_alarm_symbol: Option<String>,
     show_order_window: bool,
     show_toolbox: bool,
     toolbox_minimized: bool,
@@ -214,6 +226,11 @@ pub struct AdvancedMetaApp {
     fullscreen: bool,
     show_about_modal: bool,
     show_settings_modal: bool,
+    last_seen_version: String,
+    show_welcome_changelog: bool,
+    welcome_step: WelcomeStep,
+    donation_qr_idx: Option<usize>,
+    donation_copied_until: Option<(usize, Instant)>,
     settings_tab: SettingsTab,
     focus_watchlist_filter: bool,
     symbol_search: Option<symbol_search::SymbolSearch>,
@@ -324,6 +341,12 @@ pub struct AdvancedMetaApp {
     top_overlay_locked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WelcomeStep {
+    Changelog,
+    Donation,
+}
+
 impl AdvancedMetaApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
@@ -395,6 +418,7 @@ impl AdvancedMetaApp {
         }
 
         let alerts = load_alerts();
+        worker.sync_alarms(&alerts, cfg.alarm_sound);
         let next_id = next_id.max(alerts.iter().map(|a| a.id).max().unwrap_or(0) + 1);
         let initial_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
         // Built before `cfg`'s fields are moved into the app.
@@ -417,6 +441,10 @@ impl AdvancedMetaApp {
             tm_primary_pick: None,
             tm_target_pick: None,
             broadcast_lot_mode: cfg.broadcast_lot_mode,
+            faster_meta_copy: cfg.faster_meta_copy,
+            show_faster_meta_copy_warning: false,
+            saved_pair_matches: crate::multi_account::load_pair_matches(),
+            pair_match_ui: accounts::PairMatchUiState::default(),
             mt5_connected: false,
             terminal_switching: false,
             hello: None,
@@ -471,6 +499,10 @@ impl AdvancedMetaApp {
             show_volume: cfg.show_volume,
             show_ema20: cfg.show_ema20,
             show_ema50: cfg.show_ema50,
+            next_indicator_id: cfg.indicators.iter().map(|i| i.id).max().unwrap_or(0) + 1,
+            indicators: cfg.indicators,
+            indicator_search: String::new(),
+            editing_indicator_id: None,
             show_trade_lines: cfg.show_trade_lines,
             show_chart_ohlc: cfg.show_chart_ohlc,
             show_chart_bid_ask: cfg.show_chart_bid_ask,
@@ -498,12 +530,19 @@ impl AdvancedMetaApp {
             language: cfg.language,
             alarm_sound: cfg.alarm_sound,
             alarm_display: cfg.alarm_display,
+            notifications: NotificationCenter::default(),
+            pending_focus_alarm_symbol: None,
             show_order_window: false,
             show_toolbox: cfg.show_toolbox,
             toolbox_minimized: cfg.toolbox_minimized,
             toolbox_height: cfg.toolbox_height,
             fullscreen: false,
             show_about_modal: false,
+            last_seen_version: cfg.last_seen_version.clone(),
+            show_welcome_changelog: cfg.last_seen_version != crate::config::APP_VERSION,
+            welcome_step: WelcomeStep::Changelog,
+            donation_qr_idx: None,
+            donation_copied_until: None,
             symbol_search: None,
             timeframe_search: None,
             top_bar_timeframes: cfg.top_bar_timeframes,
@@ -688,6 +727,7 @@ impl eframe::App for AdvancedMetaApp {
         self.intercept_close_request(&ctx);
 
         self.drain_worker_events();
+        self.drain_bg_fired_alarms();
         self.verify_pane_candles(&ctx);
         self.drain_multi_events();
         self.sync_multi_config_if_changed();
@@ -752,10 +792,19 @@ impl eframe::App for AdvancedMetaApp {
         self.render_restricted_warning(&ctx);
         self.render_algo_trading_warning(&ctx);
         self.render_about_modal(&ctx);
+        self.render_welcome_changelog_modal(&ctx, &pal);
         self.render_settings_window(&ctx);
         self.render_restricted_disclaimer(&ctx);
+        self.render_faster_meta_copy_warning(&ctx);
+        self.render_pair_match_window(&ctx, &pal);
         self.render_symbol_search(&ctx, &all_symbols, &pal);
         self.render_timeframe_search(&ctx, &pal);
+        if let Some(sym) = self.pending_focus_alarm_symbol.take() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.focus_or_open_chart_for_symbol(&sym);
+        }
+        self.render_notifications(&ctx, &pal);
 
         // A drag or a text edit in progress becomes one undo step when it ends.
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {

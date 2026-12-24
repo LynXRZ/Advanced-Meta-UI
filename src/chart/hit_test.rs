@@ -9,27 +9,23 @@ use super::{AlarmDragState, TradeDragKind, TradeDragState};
 
 pub(crate) fn find_hovered_alarm_line(
     pos: Pos2,
-    plot_rect: Rect,
+    price_axis_rect: Rect,
     min_p: f64,
     max_p: f64,
     alerts: &[PriceAlert],
     symbol: &str,
     hide_triggered: bool,
 ) -> Option<AlarmDragState> {
-    if !plot_rect.contains(pos) || max_p <= min_p {
-        return None;
-    }
-    // Only the right-edge triangle marker is grabbable, even when the alarm line is shown.
-    if pos.x < plot_rect.max.x - 20.0 {
+    if !price_axis_rect.contains(pos) || max_p <= min_p {
         return None;
     }
     let span = (max_p - min_p).max(1e-9);
     let price_to_y = |p: f64| -> f32 {
         let ratio = ((p - min_p) / span) as f32;
-        plot_rect.max.y - ratio * plot_rect.height()
+        price_axis_rect.max.y - ratio * price_axis_rect.height()
     };
 
-    const HIT_RADIUS_PX: f32 = 7.5;
+    const HIT_RADIUS_PX: f32 = 11.5;
     let mut best: Option<(f32, AlarmDragState)> = None;
     for a in alerts {
         if !a.visible_on_chart(symbol, hide_triggered) {

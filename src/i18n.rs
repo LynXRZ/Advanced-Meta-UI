@@ -53,6 +53,7 @@ pub struct Strings {
     pub shell: ShellStrings,
     pub settings: SettingsStrings,
     pub about: AboutStrings,
+    pub welcome: WelcomeStrings,
     pub order_ticket: OrderTicketStrings,
     pub accounts: AccountsStrings,
     pub watchlist: WatchlistStrings,
@@ -803,7 +804,6 @@ pub struct ShellStrings {
     pub drawer_watchlist_title: &'static str,
     pub drawer_drawings_title: &'static str,
     pub drawer_indicators_title: &'static str,
-    pub indicators_under_construction: &'static str,
     pub drawer_alarms_title: &'static str,
     pub drawer_accounts_title: &'static str,
     pub drawer_guardian_title: &'static str,
@@ -846,7 +846,6 @@ const SHELL_EN: ShellStrings = ShellStrings {
     drawer_watchlist_title: "WATCHLIST",
     drawer_drawings_title: "DRAWINGS",
     drawer_indicators_title: "INDICATORS",
-    indicators_under_construction: "Under construction",
     drawer_alarms_title: "ALARMS",
     drawer_accounts_title: "MULTI-ACCOUNTS",
     drawer_guardian_title: "GUARDIAN",
@@ -857,9 +856,9 @@ const SHELL_EN: ShellStrings = ShellStrings {
     status_balance_masked: "Bal ••••   Eq ••••   Free ••••",
     status_pl_masked: "P/L ••••",
 
-    toolbox_btn_close_label: "Toolbox ↓",
+    toolbox_btn_close_label: "Toolbox",
     toolbox_btn_close_hover: "Close Toolbox (Ctrl+T)",
-    toolbox_btn_open_label: "Toolbox ↑",
+    toolbox_btn_open_label: "Toolbox",
     toolbox_btn_open_hover: "Open Toolbox (Ctrl+T)",
 };
 
@@ -889,7 +888,6 @@ const SHELL_TR: ShellStrings = ShellStrings {
     drawer_watchlist_title: "İZLEME LİSTESİ",
     drawer_drawings_title: "ÇİZİMLER",
     drawer_indicators_title: "GÖSTERGELER",
-    indicators_under_construction: "Yapım aşamasında",
     drawer_alarms_title: "ALARMLAR",
     drawer_accounts_title: "ÇOK HESAP",
     drawer_guardian_title: "GUARDIAN",
@@ -900,30 +898,11 @@ const SHELL_TR: ShellStrings = ShellStrings {
     status_balance_masked: "Bak ••••   Öz ••••   Boş ••••",
     status_pl_masked: "K/Z ••••",
 
-    toolbox_btn_close_label: "Araç Kutusu ↓",
+    toolbox_btn_close_label: "Araç Kutusu",
     toolbox_btn_close_hover: "Araç Kutusunu Kapat (Ctrl+T)",
-    toolbox_btn_open_label: "Araç Kutusu ↑",
+    toolbox_btn_open_label: "Araç Kutusu",
     toolbox_btn_open_hover: "Araç Kutusunu Aç (Ctrl+T)",
 };
-
-/// Pane summary chip in the status bar, e.g. "EURUSD (H1 • 00:42) • 500 bars • 2 chart(s)".
-pub fn status_pane_summary(
-    lang: Language,
-    symbol: &str,
-    timeframe: &str,
-    countdown: &str,
-    bar_count: usize,
-    pane_count: usize,
-) -> String {
-    match lang {
-        Language::English => format!(
-            "{symbol} ({timeframe} • {countdown}) • {bar_count} bars • {pane_count} chart(s)"
-        ),
-        Language::Turkish => format!(
-            "{symbol} ({timeframe} • {countdown}) • {bar_count} bar • {pane_count} grafik"
-        ),
-    }
-}
 
 /// Account balance/equity/free-margin line in the status bar.
 pub fn status_balance_line(
@@ -1213,6 +1192,105 @@ pub fn about_terminal_line(lang: Language, terminal_path: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WelcomeStrings {
+    pub changelog_title_prefix: &'static str,
+    pub continue_btn: &'static str,
+    pub donation_title: &'static str,
+    pub donation_message: &'static str,
+    pub donation_network_note: &'static str,
+    pub copy_btn: &'static str,
+    pub copied_btn: &'static str,
+    pub qr_btn: &'static str,
+    pub qr_hide_btn: &'static str,
+    pub back_btn: &'static str,
+    pub close_btn: &'static str,
+    pub added_heading: &'static str,
+    pub changed_heading: &'static str,
+    pub fixed_heading: &'static str,
+    pub added_items: &'static [&'static str],
+    pub changed_items: &'static [&'static str],
+    pub fixed_items: &'static [&'static str],
+}
+
+const WELCOME_EN: WelcomeStrings = WelcomeStrings {
+    changelog_title_prefix: "What's New",
+    continue_btn: "Continue",
+    donation_title: "Support Advanced Meta UI",
+    donation_message: "Thank you for using Advanced Meta UI! If you find this software helpful and would like to support its continued development and improvements, USDT donations are greatly appreciated:",
+    donation_network_note: "Please make sure to select the matching network before sending.",
+    copy_btn: "Copy",
+    copied_btn: "Copied!",
+    qr_btn: "QR",
+    qr_hide_btn: "Hide QR",
+    back_btn: "Back",
+    close_btn: "Close",
+    added_heading: "Added",
+    changed_heading: "Changed",
+    fixed_heading: "Fixed",
+    added_items: &[
+        "Notification Center & Sounds: Bottom-center toast notifications, Notification History tab in Toolbox, Guardian daily-limit rejection alerts, and distinct execution / TP / SL audio alerts.",
+        "Pair Matching System (Multi Accounts): Scan symbols & live prices across two accounts, match pairs by price & historical similarity, and auto-save/load mappings.",
+        "Faster Meta-to-Meta Execution: High-speed MT5-to-MT5 polling option in Multi Accounts with a CPU-usage warning confirmation.",
+        "Searchable Indicator Catalog: Empty-by-default Indicators drawer with search and per-indicator settings (including converted MT5 built-in indicators).",
+        "Enhanced Alarms: 3 priority levels, per-alarm custom sound, repeat count (Nx) or interval (X min) adjustable via drag/scroll, constant mode, foreground/chart focus on trigger, price-label dragging, and 50% transparency after trigger.",
+        "News Countdown Pulse: Optional pulsing News icon ahead of high-impact events (5h: 10s, 2h: 5s, 1h: 3s, 30m: 2s).",
+        "SVG UI Icons & Roboto Font: Bundled crisp SVG icons and Roboto (now default at 13 px).",
+        "Navigation & Chart Controls: Ctrl+Tab / Ctrl+Shift+Tab tab switching, time-axis zoom & price-axis scale via mouse wheel, and draggable All Drawings settings.",
+    ],
+    changed_items: &[
+        "History & Timestamps: Synced chart timestamps to PC local time and merged MT5 History IN/OUT deals into one row per trade.",
+        "Trade Labels & Status Bar: Color-coded BUY/SELL lot & (P&L) labels, R multiples left of TP/SL, clickable bottom bar to toggle Toolbox, enlarged time-axis font, and preserved viewport on timeframe switch.",
+        "Multi Accounts Default: Set Auto-Copy default lot mode to proportional to equity.",
+        "Guardian Display Sign: Realized today & Daily floating drawdown now show profit as positive and loss/limits as negative (-$...).",
+    ],
+    fixed_items: &[
+        "Alarms in Background: Fixed alarms not playing audio when the app or chart is in the background.",
+        "Multi Accounts Cancel Sync: Fixed cancelling a pending limit/stop order in MT5 not removing copied orders on linked accounts.",
+        "News Icon & Same-Time Stacking: News icon reflects upcoming Medium/Low news after High-impact news passes, and highest-impact badges always render on top.",
+        "Price Axis Jitter: Stabilized right price-axis width across ticks so non-default fonts update price text without 1 px candle jitter.",
+    ],
+};
+
+const WELCOME_TR: WelcomeStrings = WelcomeStrings {
+    changelog_title_prefix: "Yenilikler",
+    continue_btn: "Devam Et",
+    donation_title: "Advanced Meta UI'ı Destekleyin",
+    donation_message: "Advanced Meta UI'ı kullandığınız için teşekkür ederiz! Yazılımı faydalı buluyor ve geliştirilmesine destek olmak istiyorsanız, USDT bağışlarınız çok değerlidir:",
+    donation_network_note: "Gönderim yapmadan önce lütfen doğru ağı seçtiğinizden emin olun.",
+    copy_btn: "Kopyala",
+    copied_btn: "Kopyalandı!",
+    qr_btn: "QR",
+    qr_hide_btn: "QR Gizle",
+    back_btn: "Geri",
+    close_btn: "Kapat",
+    added_heading: "Eklenenler",
+    changed_heading: "Değiştirilenler",
+    fixed_heading: "Düzeltilenler",
+    added_items: &[
+        "Bildirim Merkezi ve Sesler: Ekran alt-ortası bildirim kartları, Toolbox içinde Bildirim Geçmişi sekmesi, Guardian günlük limit reddetme uyarısı ve emir/TP/SL sesleri.",
+        "Parite Eşleştirme Sistemi (Multi Accounts): İki hesap arasında sembol ve canlı fiyat tarama, fiyat/geçmiş benzerliğiyle eşleştirme ve otomatik kaydetme/yükleme.",
+        "Daha Hızlı Meta-to-Meta İşlem Kopyalama: Multi Accounts içinde CPU kullanımı uyarı onaylı yüksek hızlı MT5-to-MT5 sorgulama seçeneği.",
+        "Aranabilir İndikatör Kataloğu: Başlangıçta boş gelen, arama kutulu ve her indikatör için ayrı ayar sunan İndikatörler paneli.",
+        "Gelişmiş Alarmlar: 3 öncelik seviyesi, özel ses seçimi, sürükleme/tekerlek ile ayarlanabilir tekrar (Nx / X dk / sürekli), tetiklenince öne getirme/grafiğe geçme, fiyat etiketinden sürükleme ve %50 şeffaflık.",
+        "Haber Geri Sayım Nabız Efekti: Yüksek etkili haber öncesinde isteğe bağlı yanıp sönen Haber simgesi (5sa: 10s, 2sa: 5s, 1sa: 3s, 30dk: 2s).",
+        "SVG Simgeler ve Roboto Yazı Tipi: Paketlenmiş SVG arayüz simgeleri ve varsayılan Roboto (13 px) yazı tipi.",
+        "Gezinme ve Grafik Kontrolleri: Ctrl+Tab / Ctrl+Shift+Tab sekme geçişi, zaman/fiyat ekseni tekerlek yakınlaştırması ve sürüklenebilir Tüm Çizimler penceresi.",
+    ],
+    changed_items: &[
+        "Geçmiş ve Zaman Damgaları: Grafik saatleri PC yerel saatine eşitlendi ve MT5 Geçmiş IN/OUT işlemleri tek satırda birleştirildi.",
+        "İşlem Etiketleri ve Alt Çubuk: Renkli BUY/SELL lot ve (K/Z) etiketleri, TP/SL solunda R değerleri, Toolbox için tıklanabilir alt çubuk, büyütülmüş zaman ekseni ve zaman dilimi değişiminde korunan görünüm.",
+        "Multi Accounts Varsayılanı: Auto-Copy varsayılan lot modu özsermayeye orantılı olarak ayarlandı.",
+        "Guardian İşaret Gösterimi: Realized today ve Daily floating drawdown artık kârı pozitif, zararı ve limitleri negatif (-$...) gösterir.",
+    ],
+    fixed_items: &[
+        "Arka Planda Alarmlar: Uygulama arka plandayken alarm sesinin çalmaması sorunu giderildi.",
+        "Multi Accounts Emir İptal Senkronizasyonu: MT5'ten iptal edilen bekleyen emirlerin bağlı hesaplardan silinmemesi düzeltildi.",
+        "Haber Simgesi ve Aynı Saat Çakışması: Yüksek etkili haberler geçince yaklaşan Orta/Düşük haber rengi gösterilir; aynı saatte en yüksek etkili haber en üstte çizilir.",
+        "Fiyat Ekseni Titremesi: Sağ fiyat ekseni genişliği sabitlenerek varsayılan dışındaki yazı tiplerinde 1 px mum titremesi giderildi.",
+    ],
+};
+
 // ---------------------------------------------------------------------------
 // Order Ticket window (src/app/order_ticket.rs)
 // ---------------------------------------------------------------------------
@@ -1359,7 +1437,7 @@ const ACCOUNTS_EN: AccountsStrings = AccountsStrings {
     primary_account_hint: "Chart feed, single orders & Proportional Equity reference.",
     broadcast_checkbox: "Broadcast New Orders to All Checked",
     sync_sltp_checkbox: "Sync SL/TP & Close across Linked",
-    auto_copy_checkbox: "Auto-Copy Trades (Primary → Enabled)",
+    auto_copy_checkbox: "Auto-Copy Trades (Primary -> Enabled)",
     copy_switch_label: "Multi Accounts (main switch)",
     copy_active: "ACTIVE",
     copy_inactive: "INACTIVE",
@@ -1393,7 +1471,7 @@ const ACCOUNTS_TR: AccountsStrings = AccountsStrings {
     primary_account_hint: "Grafik beslemesi, tekli emirler ve Orantılı Varlık referansı.",
     broadcast_checkbox: "Yeni Emirleri Seçili Tümüne Yayınla",
     sync_sltp_checkbox: "Bağlı Hesaplar Arasında SL/TP ve Kapatmayı Eşzamanla",
-    auto_copy_checkbox: "İşlemleri Otomatik Kopyala (Birincil → Etkin)",
+    auto_copy_checkbox: "İşlemleri Otomatik Kopyala (Birincil -> Etkin)",
     copy_switch_label: "Çoklu Hesaplar (ana anahtar)",
     copy_active: "AKTİF",
     copy_inactive: "PASİF",
@@ -1934,19 +2012,25 @@ pub fn sl_reverted_msg(lang: Language, ticket: u64, sl: f64) -> String {
     }
 }
 
-/// "Realized today: ${current:.2}  (limit ${limit:.2})" line.
+/// "Realized today: ${current:.2}  (limit -${limit:.2})" line.
 pub fn realized_today_line(lang: Language, current: f64, limit: f64) -> String {
+    let sign = if current < 0.0 { "-" } else { "" };
+    let cur = current.abs();
+    let lim = limit.abs();
     match lang {
-        Language::English => format!("Realized today: ${current:.2}  (limit ${limit:.2})"),
-        Language::Turkish => format!("Bugün gerçekleşen: ${current:.2}  (limit ${limit:.2})"),
+        Language::English => format!("Realized today: {sign}${cur:.2}  (limit -${lim:.2})"),
+        Language::Turkish => format!("Bugün gerçekleşen: {sign}${cur:.2}  (limit -${lim:.2})"),
     }
 }
 
-/// "Daily floating drawdown: ${current:.2}  (limit ${limit:.2})" line.
+/// "Daily floating drawdown: ${current:.2}  (limit -${limit:.2})" line.
 pub fn floating_drawdown_line(lang: Language, current: f64, limit: f64) -> String {
+    let sign = if current < 0.0 { "-" } else { "" };
+    let cur = current.abs();
+    let lim = limit.abs();
     match lang {
-        Language::English => format!("Daily floating drawdown: ${current:.2}  (limit ${limit:.2})"),
-        Language::Turkish => format!("Günlük değişken düşüş: ${current:.2}  (limit ${limit:.2})"),
+        Language::English => format!("Daily floating drawdown: {sign}${cur:.2}  (limit -${lim:.2})"),
+        Language::Turkish => format!("Günlük değişken düşüş: {sign}${cur:.2}  (limit -${lim:.2})"),
     }
 }
 
@@ -2184,7 +2268,7 @@ const TOOLBOX_EN: ToolboxStrings = ToolboxStrings {
     alerts_empty: "No price alerts created.",
 
     filter_label: "Filter:",
-    browse_articles_link: "Browse All MQL5 Articles ↗",
+    browse_articles_link: "Browse All MQL5 Articles",
     col_category: "Category",
     col_title: "Title",
     col_summary: "Summary",
@@ -2192,7 +2276,7 @@ const TOOLBOX_EN: ToolboxStrings = ToolboxStrings {
 
     search_mql5_hint: "Search local MQL5...",
     rescan_mql5_btn: "Rescan MQL5 Folder",
-    codebase_link_label: "MQL5 CodeBase ↗",
+    codebase_link_label: "MQL5 CodeBase",
     col_name: "Name",
     col_relative_path: "Relative Path",
     col_size: "Size",
@@ -2294,7 +2378,7 @@ const TOOLBOX_TR: ToolboxStrings = ToolboxStrings {
     alerts_empty: "Oluşturulmuş fiyat alarmı yok.",
 
     filter_label: "Filtre:",
-    browse_articles_link: "Tüm MQL5 Makalelerine Göz At ↗",
+    browse_articles_link: "Tüm MQL5 Makalelerine Göz At",
     col_category: "Kategori",
     col_title: "Başlık",
     col_summary: "Özet",
@@ -2302,7 +2386,7 @@ const TOOLBOX_TR: ToolboxStrings = ToolboxStrings {
 
     search_mql5_hint: "Yerel MQL5'te ara...",
     rescan_mql5_btn: "MQL5 Klasörünü Yeniden Tara",
-    codebase_link_label: "MQL5 Kod Tabanı ↗",
+    codebase_link_label: "MQL5 Kod Tabanı",
     col_name: "Ad",
     col_relative_path: "Bağıl Yol",
     col_size: "Boyut",
@@ -3039,6 +3123,7 @@ pub const ENGLISH: Strings = Strings {
     shell: SHELL_EN,
     settings: SETTINGS_EN,
     about: ABOUT_EN,
+    welcome: WELCOME_EN,
     order_ticket: ORDER_TICKET_EN,
     accounts: ACCOUNTS_EN,
     watchlist: WATCHLIST_EN,
@@ -3075,6 +3160,7 @@ pub const TURKISH: Strings = Strings {
     shell: SHELL_TR,
     settings: SETTINGS_TR,
     about: ABOUT_TR,
+    welcome: WELCOME_TR,
     order_ticket: ORDER_TICKET_TR,
     accounts: ACCOUNTS_TR,
     watchlist: WATCHLIST_TR,
@@ -3124,13 +3210,16 @@ mod tests {
     #[test]
     fn guardian_masked_lines_drop_the_dollar_figures() {
         let visible = floating_drawdown_line(Language::English, 123.45, 500.0);
-        assert!(visible.contains("123.45"));
+        assert!(visible.contains("$123.45"));
+        assert!(visible.contains("(limit -$500.00)"));
+        assert!(floating_drawdown_line(Language::English, -12.34, 500.0).contains("-$12.34"));
         let masked = floating_drawdown_line_masked(Language::English);
         assert!(!masked.contains("123"));
         assert!(!masked.contains('$'));
 
         let visible = realized_today_line(Language::English, 50.0, 100.0);
-        assert!(visible.contains("50.00"));
+        assert!(visible.contains("$50.00"));
+        assert!(visible.contains("(limit -$100.00)"));
         assert!(!realized_today_line_masked(Language::English).contains('$'));
 
         let visible = daily_drawdown_breach_desc(Language::English, 300.0, 200.0);

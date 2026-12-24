@@ -123,7 +123,7 @@ fn resolve_limit_dollar(mode: GuardianLimitMode, reference_balance: f64) -> f64 
 fn deal_is_today(d: &HistoryDealItem, server_offset: i64, today: NaiveDate) -> bool {
     Local
         .timestamp_opt(d.time - server_offset, 0)
-        .single()
+        .earliest()
         .is_some_and(|t| t.date_naive() == today)
 }
 
@@ -236,10 +236,11 @@ fn sl_is_worse(side: &str, approved: f64, new: f64) -> bool {
     if new == 0.0 {
         return true;
     }
+    const EPS: f64 = 1e-7;
     if side.eq_ignore_ascii_case("BUY") {
-        new < approved
+        new + EPS < approved
     } else {
-        new > approved
+        new - EPS > approved
     }
 }
 
@@ -399,7 +400,7 @@ impl AdvancedMetaApp {
         let mut cmds_to_send: Vec<MultiCommand> = Vec::new();
 
         for (idx, slot) in slots_snapshot.iter().enumerate() {
-            if !slot.connected || !self.is_account_guarded(&slot.exe_path) {
+            if !self.is_account_guarded(&slot.exe_path) {
                 continue;
             }
             if !primary_exe.is_empty() && slot.exe_path.eq_ignore_ascii_case(&primary_exe) {
@@ -407,6 +408,9 @@ impl AdvancedMetaApp {
             }
             let key = slot.exe_path.to_lowercase();
             active_keys.insert(key.clone());
+            if !slot.connected {
+                continue;
+            }
             let display_lbl = terminal_display_label(lang, &slot.label, idx, self.hide_sensitive_info);
             let slot_st = self.guardian_state.slot_states.entry(key).or_default();
             slot_st.label = display_lbl.clone();
@@ -512,7 +516,16 @@ impl AdvancedMetaApp {
 
         self.guardian_state.slot_states.retain(|k, _| active_keys.contains(k));
         for msg in logs_to_push {
-            self.push_log(tag, msg, false, true);
+            self.push_log(tag, msg.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Guardian,
+                super::notifications::NotificationSeverity::Warning,
+                tag,
+                msg,
+                "",
+                None,
+                8,
+            );
         }
         for cmd in cmds_to_send {
             self.multi_bridge.send(cmd);
@@ -552,7 +565,17 @@ impl AdvancedMetaApp {
         let tag = self.s().tags.guardian;
 
         for ticket in plan.new_no_sl_warnings {
-            self.push_log(tag, no_sl_warning_msg(lang, ticket), false, true);
+            let msg = no_sl_warning_msg(lang, ticket);
+            self.push_log(tag, msg.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Guardian,
+                super::notifications::NotificationSeverity::Warning,
+                tag,
+                msg,
+                "",
+                None,
+                8,
+            );
         }
 
         for (ticket, reason) in plan.to_close {
@@ -570,7 +593,17 @@ impl AdvancedMetaApp {
                 CloseReason::Breach => self.s().guardian.close_reason_breach,
                 CloseReason::NoStopLoss => self.s().guardian.close_reason_no_sl,
             };
-            self.push_log(tag, closing_position_msg(lang, ticket, reason_txt), false, true);
+            let msg = closing_position_msg(lang, ticket, reason_txt);
+            self.push_log(tag, msg.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Guardian,
+                super::notifications::NotificationSeverity::Error,
+                tag,
+                msg,
+                "",
+                None,
+                10,
+            );
             self.handle_toolbox_action(ToolboxAction::ClosePosition(ticket));
         }
 
@@ -585,7 +618,17 @@ impl AdvancedMetaApp {
                 continue;
             }
             self.guardian_state.sl_revert_sent_at.insert(ticket, now);
-            self.push_log(tag, sl_reverted_msg(lang, ticket, sl), false, true);
+            let msg = sl_reverted_msg(lang, ticket, sl);
+            self.push_log(tag, msg.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Guardian,
+                super::notifications::NotificationSeverity::Warning,
+                tag,
+                msg,
+                "",
+                None,
+                8,
+            );
             self.handle_toolbox_action(ToolboxAction::ModifyPosition { ticket, sl, tp });
         }
     }
@@ -612,7 +655,9 @@ impl AdvancedMetaApp {
             if !is_new {
                 continue;
             }
-            if (deal.entry == "OUT" || deal.entry == "IN_OUT") && self.guardian_config.cooldown_enabled {
+            if matches!(deal.entry.as_str(), "OUT" | "IN_OUT" | "IN/OUT" | "OUT_BY")
+                && self.guardian_config.cooldown_enabled
+            {
                 let net = deal.profit + deal.commission + deal.swap;
                 if net > 0.0 {
                     if let Some(candidate) =
@@ -797,7 +842,7 @@ impl AdvancedMetaApp {
                 ui.weak(realized_today_line_masked(lang));
             } else {
                 let limit = resolve_limit_dollar(self.guardian_config.daily_loss_mode, reference);
-                let current = -self.guardian_state.realized_pnl_today;
+                let current = self.guardian_state.realized_pnl_today;
                 ui.weak(realized_today_line(lang, current, limit));
             }
         }
@@ -842,7 +887,7 @@ impl AdvancedMetaApp {
                 ui.weak(floating_drawdown_line_masked(lang));
             } else {
                 let limit = resolve_limit_dollar(self.guardian_config.daily_drawdown_mode, reference);
-                let current = reference - account.equity;
+                let current = account.equity - reference;
                 ui.weak(floating_drawdown_line(lang, current, limit));
             }
         }
@@ -904,7 +949,10 @@ impl AdvancedMetaApp {
                 let is_primary = !primary_exe.is_empty() && slot.exe_path.eq_ignore_ascii_case(&primary_exe);
                 let display_lbl = terminal_display_label(lang, &slot.label, idx, self.hide_sensitive_info);
                 if is_primary {
-                    ui.weak(format!("✓ {display_lbl} (Primary)"));
+                    ui.horizontal(|ui| {
+                        crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::Check, 13.0, ui.visuals().weak_text_color());
+                        ui.weak(format!("{display_lbl} (Primary)"));
+                    });
                 } else {
                     let key = self
                         .guardian_accounts

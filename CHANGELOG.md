@@ -1,5 +1,40 @@
 # Changelog
 
+## [v0.1.2.3-Alpha] - 2026-12-24
+
+### Added
+- **First-Launch Changelog & USDT Donation Modal**: Automatically displays release notes on the first launch of a new version, followed by USDT donation addresses (`TRC20`, `ERC20`, `Solana`) with Copy and QR code buttons.
+- **Notification Center & Sounds**:
+  - Added a centralized Notification Center displaying toast notifications at the bottom-center of the screen, a **Notification History** tab in the Toolbox, and a notification count indicator on the bottom bar.
+  - Added Guardian rejection notifications when attempting to place orders after hitting a daily limit.
+  - Added distinct audio alerts for order execution (market/limit/stop) and TP/SL hits.
+- **Pair Matching System (Multi Accounts)**: Added a Pair Matching System popup to scan symbols and live prices between two accounts, match pairs using price and historical similarity, confirm matches, and automatically save/load mappings.
+- **Faster Meta-to-Meta Execution**: Added a high-speed MT5-to-MT5 polling option in Multi Accounts with a CPU-usage confirmation warning dialog.
+- **Searchable Indicator Catalog**: Moved indicators into a searchable Indicators drawer starting empty, with per-indicator settings (including converted MT5 built-in indicators such as Bollinger Bands).
+- **Enhanced Alarms**:
+  - Added 3 priority levels, per-alarm custom sound selection, repeat modes (play `Nx` times or every `X` minutes adjustable via drag/mouse wheel, or constant), in-app notifications, and optional bring-to-foreground + auto-switch/open chart tab on trigger.
+  - Alarms can now be dragged by their price label on the chart, use larger text, and remain on-chart at 50% transparency after triggering.
+- **News Countdown Pulse**: Added an optional pulsing/fading News icon ahead of high-impact news (5h: 10s, 2h: 5s, 1h: 3s, 30m: 2s).
+- **SVG UI Icons & Roboto Font**: Replaced font-dependent glyph icons with bundled SVG icons and bundled **Roboto** (now the default font at `13 px`).
+- **Navigation & Chart Controls**: Added `Ctrl+Tab` / `Ctrl+Shift+Tab` tab switching, mouse-wheel zooming on the time axis and vertical scaling on the price axis, and made the All Drawings settings box draggable.
+
+### Changed
+- **History & Timestamps**: Synced chart timestamps to PC local time and merged MT5 History `IN`/`OUT` deals into one row per trade.
+- **Trade Labels & Status Bar**:
+  - Active trade/order labels now show `BUY`/`SELL` lot size with profit/loss color-coded green/red in parentheses, plus `R` multiples to the left of `TP` and `SL` labels.
+  - Clicking anywhere on the bottom status bar now toggles the Toolbox; removed the pair/candles/countdown summary from the bottom status bar.
+  - Enlarged chart bottom time-axis font size and kept the candle viewport anchored when switching timeframes.
+- **Toolbox Table Grid**: Improved grid border contrast and fixed alternating row shading from hiding every second row's bottom grid line.
+- **Multi Accounts Default**: Set Auto-Copy default lot mode to proportional to equity.
+- **Guardian Display Sign**: Updated `Realized today` and `Daily floating drawdown` to show profit as positive and loss/limits as negative (`-$...`).
+- **Windows File Version**: Updated embedded executable `FileVersion` / `ProductVersion` to `0.1.2.3`.
+
+### Fixed
+- **Alarms in Background**: Fixed alarms not playing audio when the app/chart is in the background.
+- **Multi Accounts Cancel Sync**: Fixed cancelling a pending limit/stop order directly in MetaTrader not removing the copied order on linked accounts.
+- **News Icon & Same-Time Stacking**: Fixed News icon remaining red after all high-impact events for the day have passed (now reflects upcoming Medium/Low news), and ensured the highest-impact badge/line always renders on top when multiple news events share the same timestamp.
+- **Price Axis Jitter**: Stabilized right price-axis width across live ticks so switching to non-default fonts no longer shifts chart candles by 1 pixel while still updating the price label font.
+
 ## [v0.1.2.2-Alpha-Quick-fix] - 2026-12-22
 
 ### Fixed

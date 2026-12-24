@@ -33,7 +33,14 @@ pub(super) fn draw_news(
     let painter = outer.with_clip_rect(plot_rect);
     let badge_y = plot_rect.max.y - 10.0;
     let mut hovered: Vec<&NewsItem> = Vec::new();
-    for item in news.items.iter().filter(|i| news.filter.shows(i, symbol, news.now)) {
+    // Draw lower-impact events first so the highest-impact badge/line wins when timestamps tie.
+    let mut visible: Vec<&NewsItem> = news
+        .items
+        .iter()
+        .filter(|i| news.filter.shows(i, symbol, news.now))
+        .collect();
+    visible.sort_by_key(|i| (i.time, std::cmp::Reverse(i.impact as u8)));
+    for item in visible {
         let x = xf.time_to_x(item.time + news.server_offset);
         if x < plot_rect.min.x || x > plot_rect.max.x {
             continue;
@@ -55,6 +62,7 @@ pub(super) fn draw_news(
             hovered.push(item);
         }
     }
+    hovered.sort_by_key(|i| i.impact as u8);
 
     let mut tip_bottom = badge_y - 12.0;
     if let Some(next) = next_event(news.items, &news.filter, symbol, news.now) {
