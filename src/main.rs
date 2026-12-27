@@ -3,7 +3,6 @@
 mod app;
 mod chart;
 mod config;
-mod copy_trader;
 mod drawings;
 mod i18n;
 mod icon;

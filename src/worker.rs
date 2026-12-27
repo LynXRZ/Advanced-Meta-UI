@@ -1,14 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 
 use eframe::egui;
 
@@ -22,11 +18,6 @@ use crate::protocol::{
     AccountPayload, ActiveBridge, BarItem, BridgeMode, DriverCommand, DriverEvent, HelloPayload,
     OrderItem, PositionItem, TerminalLogLine, Timeframe, daily_ref,
 };
-
-const EMBEDDED_WORKER_PY: &str = include_str!("../python/mt5_worker.py");
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Default)]
 pub struct Mt5TerminalInfo {
@@ -213,70 +204,6 @@ pub fn create_mt5_account_copy(
     let root = appdata_terminals_root()
         .ok_or_else(|| "APPDATA environment variable is not set.".to_string())?;
     create_mt5_account_copy_in(source_dir, &root, folder_name)
-}
-
-pub fn resolve_worker_script_path() -> Result<PathBuf, std::io::Error> {
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("python").join("mt5_worker.py"));
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.join("python").join("mt5_worker.py"));
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent();
-        for _ in 0..5 {
-            if let Some(d) = dir {
-                candidates.push(d.join("python").join("mt5_worker.py"));
-                dir = d.parent();
-            } else {
-                break;
-            }
-        }
-    }
-
-    for path in candidates {
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-
-    let fallback = std::env::temp_dir().join("advanced_meta_ui_mt5_worker.py");
-    if fs::read_to_string(&fallback).ok().as_deref() != Some(EMBEDDED_WORKER_PY) {
-        fs::write(&fallback, EMBEDDED_WORKER_PY)?;
-    }
-    Ok(fallback)
-}
-
-pub fn spawn_python_script(script_path: &PathBuf, extra_args: &[&str]) -> std::io::Result<Child> {
-    let candidates: [(&str, &[&str]); 2] = [("python", &["-u"]), ("py", &["-3.12", "-u"])];
-    let mut last_err = None;
-
-    for (bin, args) in candidates {
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .arg(script_path)
-            .args(extra_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        match cmd.spawn() {
-            Ok(child) => return Ok(child),
-            Err(err) => last_err = Some(err),
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::NotFound, "python not found")
-    }))
-}
-
-fn spawn_python_child(script_path: &PathBuf) -> std::io::Result<Child> {
-    spawn_python_script(script_path, &[])
 }
 
 pub(crate) struct BgRingingAlarm {
@@ -561,7 +488,7 @@ fn pipe_order_type_name(t: i32) -> &'static str {
     }
 }
 
-fn resolve_rust_target_exe(selected: &str, terminals: &[Mt5TerminalInfo]) -> String {
+pub(crate) fn resolve_rust_target_exe(selected: &str, terminals: &[Mt5TerminalInfo]) -> String {
     let trimmed = selected.trim();
     if !trimmed.is_empty() {
         return trimmed.to_string();
@@ -570,21 +497,6 @@ fn resolve_rust_target_exe(selected: &str, terminals: &[Mt5TerminalInfo]) -> Str
         .first()
         .map(|t| t.exe_path.clone())
         .unwrap_or_default()
-}
-
-fn write_json_line(stdin: &mut std::process::ChildStdin, val: &serde_json::Value) -> bool {
-    let line = val.to_string() + "\n";
-    stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
-}
-
-fn send_cmd_to_python(stdin: &mut std::process::ChildStdin, cmd: &DriverCommand) -> bool {
-    let Ok(mut line) = serde_json::to_string(cmd) else {
-        return true;
-    };
-    if !line.ends_with('\n') {
-        line.push('\n');
-    }
-    stdin.write_all(line.as_bytes()).is_ok() && stdin.flush().is_ok()
 }
 
 /// True once per terminal path (and only if the exe exists): the launch-once guard.
@@ -600,14 +512,11 @@ static LAUNCHED_TERMINALS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 /// Terminals to auto-launch alongside the main one: non-empty, de-duplicated (case-insensitive),
 /// and only for bridges that talk to MT5 over its named pipe.
 pub(crate) fn startup_launch_exes<S: AsRef<str>>(
-    mode: BridgeMode,
+    _mode: BridgeMode,
     main_exe: &str,
     extras: &[S],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if !matches!(mode, BridgeMode::NativeBridge | BridgeMode::Auto) {
-        return out;
-    }
     for e in std::iter::once(main_exe).chain(extras.iter().map(|s| s.as_ref())) {
         let e = e.trim();
         if !e.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(e)) {
@@ -652,6 +561,129 @@ pub(crate) fn ensure_mt5_launched(exe: &str) -> bool {
             false
         }
     }
+}
+
+/// Clears the one-shot launch guard for `exe` and launches it if its pipe is not open.
+pub(crate) fn relaunch_mt5(exe: &str) -> bool {
+    let exe = exe.trim();
+    if exe.is_empty() || pipe_exists_in_namespace(exe) {
+        return false;
+    }
+    let path = PathBuf::from(exe);
+    {
+        let mut guard = LAUNCHED_TERMINALS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = guard.as_mut() {
+            set.remove(&path);
+        }
+    }
+    ensure_mt5_launched(exe)
+}
+
+fn is_symbol_unavailable_err(err: &str) -> bool {
+    err.contains("status=-4")
+        || err.contains("symbol info unavailable")
+        || err.contains("symbol_not_found")
+}
+
+fn broker_symbol_name_score(missing: &str, candidate: &str) -> f32 {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_uppercase())
+            .collect()
+    };
+    let a = norm(missing);
+    let b = norm(candidate);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    if b.contains(&a) || a.contains(&b) {
+        return 0.85;
+    }
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["NAS100", "USTEC", "US100", "NDX", "NQ100", "NASDAQ"],
+        &["US30", "DJ30", "WS30", "DOW30", "DOW"],
+        &["SPX500", "US500", "SP500", "SPX", "ES"],
+        &["GER40", "DE40", "DAX40", "DAX", "GER30", "DE30"],
+        &["UK100", "FTSE100", "FTSE"],
+        &["JP225", "JPN225", "NIKKEI"],
+        &["XAUUSD", "GOLD"],
+        &["XAGUSD", "SILVER"],
+        &["USOIL", "WTI", "XTIUSD", "CL"],
+        &["UKOIL", "BRENT", "XBRUSD"],
+    ];
+    for group in ALIAS_GROUPS {
+        let has_a = group.iter().any(|k| a.contains(k));
+        let has_b = group.iter().any(|k| b.contains(k));
+        if has_a && has_b {
+            return 0.90;
+        }
+    }
+    let common = a.bytes().filter(|ch| b.as_bytes().contains(ch)).count();
+    (common as f32 / a.len().max(b.len()) as f32) * 0.5
+}
+
+fn scan_broker_symbols(
+    client: &mut DirectMt5Client,
+    cached_symbols: &mut Vec<String>,
+    missing_symbol: &str,
+    target_price: Option<f64>,
+) -> Vec<crate::protocol::BrokerSymbolCandidate> {
+    if cached_symbols.is_empty() {
+        if let Ok(syms) = client.list_symbols() {
+            *cached_symbols = syms;
+        }
+    }
+    let mut ranked_names: Vec<(String, f32)> = cached_symbols
+        .iter()
+        .map(|s| (s.clone(), broker_symbol_name_score(missing_symbol, s)))
+        .collect();
+    ranked_names.sort_by(|x, y| {
+        y.1.partial_cmp(&x.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| x.0.cmp(&y.0))
+    });
+
+    let mut out = Vec::new();
+    for (sym, name_score) in ranked_names.into_iter().take(350) {
+        if let Ok(si) = client.symbol_info(&sym) {
+            if si.bid > 0.0 && si.ask > 0.0 {
+                let mid = 0.5 * (si.bid + si.ask);
+                let price_diff_pct = target_price
+                    .filter(|&tp| tp > 0.0)
+                    .map(|tp| ((mid - tp).abs() / tp) * 100.0);
+                out.push(crate::protocol::BrokerSymbolCandidate {
+                    symbol: sym,
+                    bid: si.bid,
+                    ask: si.ask,
+                    digits: si.digits,
+                    price_diff_pct,
+                    name_score,
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| match (a.price_diff_pct, b.price_diff_pct) {
+        (Some(da), Some(db)) => da
+            .partial_cmp(&db)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.name_score
+                    .partial_cmp(&a.name_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        _ => b
+            .name_score
+            .partial_cmp(&a.name_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.symbol.cmp(&b.symbol)),
+    });
+    out.truncate(60);
+    out
 }
 
 fn terminal_ready_for_data(acct_login: i64, term_connected: bool) -> Result<(), String> {
@@ -1054,216 +1086,6 @@ fn sync_rust_primary_state(
     Ok(())
 }
 
-struct PySidecar {
-    child: Child,
-    stdin: std::process::ChildStdin,
-    child_running: Arc<AtomicBool>,
-    py_connected: Arc<AtomicBool>,
-    rust_owns_telemetry: Arc<AtomicBool>,
-    py_bridge_is_fallback: Arc<AtomicBool>,
-    last_activity_ms: Arc<AtomicU64>,
-    epoch: Instant,
-    last_ping_sent: Option<Instant>,
-    reader_handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl PySidecar {
-    #[allow(clippy::too_many_arguments)]
-    fn spawn(
-        script_path: &PathBuf,
-        ctx: &egui::Context,
-        event_tx: &mpsc::Sender<DriverEvent>,
-        rust_owns: bool,
-        is_fallback: bool,
-        target_terminal: &str,
-        subscribed_symbols: &[String],
-        bg_alarms: &Arc<Mutex<BackgroundAlarmState>>,
-    ) -> Result<Self, String> {
-        let mut child = spawn_python_child(script_path).map_err(|e| {
-            format!("Failed to start Python worker: {e}. Install Python 3.12 + MetaTrader5.")
-        })?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "Python stdin not piped".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Python stdout not piped".to_string())?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "Python stderr not piped".to_string())?;
-
-        let ev_err_tx = event_tx.clone();
-        let ctx_err = ctx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    let _ = ev_err_tx.send(DriverEvent::Error {
-                        request_id: String::new(),
-                        message: format!("Python stderr: {trimmed}"),
-                    });
-                    ctx_err.request_repaint();
-                }
-            }
-        });
-
-        let child_running = Arc::new(AtomicBool::new(true));
-        let child_running_w = Arc::clone(&child_running);
-        let epoch = Instant::now();
-        let last_activity_ms = Arc::new(AtomicU64::new(0));
-        let last_activity_r = Arc::clone(&last_activity_ms);
-        let rust_owns_telemetry = Arc::new(AtomicBool::new(rust_owns));
-        let rust_owns_r = Arc::clone(&rust_owns_telemetry);
-        let py_connected = Arc::new(AtomicBool::new(false));
-        let py_connected_r = Arc::clone(&py_connected);
-        let py_bridge_is_fallback = Arc::new(AtomicBool::new(is_fallback));
-        let py_fb_r = Arc::clone(&py_bridge_is_fallback);
-
-        let ev_tx = event_tx.clone();
-        let ctx_out = ctx.clone();
-        let bg_alarms_py = Arc::clone(bg_alarms);
-        let reader_handle = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                last_activity_r.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                if let Ok(mut ev) = serde_json::from_str::<DriverEvent>(trimmed) {
-                    match &mut ev {
-                        DriverEvent::IpcStatus {
-                            connected,
-                            active_bridge,
-                            ..
-                        } => {
-                            py_connected_r.store(*connected, Ordering::Relaxed);
-                            if rust_owns_r.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            *active_bridge = if !*connected {
-                                ActiveBridge::None
-                            } else if py_fb_r.load(Ordering::Relaxed) {
-                                ActiveBridge::PythonFallback
-                            } else {
-                                ActiveBridge::Python
-                            };
-                        }
-                        DriverEvent::Hello(_) => {
-                            py_connected_r.store(true, Ordering::Relaxed);
-                            if rust_owns_r.load(Ordering::Acquire) {
-                                continue;
-                            }
-                        }
-                        DriverEvent::Tick(ref t) => {
-                            if rust_owns_r.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            evaluate_bg_alarms(&bg_alarms_py, t, &ctx_out);
-                        }
-                        DriverEvent::Positions { ref items } => {
-                            if rust_owns_r.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            evaluate_bg_tp_sl_hits(&bg_alarms_py, items);
-                        }
-                        DriverEvent::Account(_)
-                        | DriverEvent::Orders { .. }
-                        | DriverEvent::Exposure { .. } => {
-                            if rust_owns_r.load(Ordering::Acquire) {
-                                continue;
-                            }
-                        }
-                        _ => {}
-                    }
-                    let _ = ev_tx.send(ev);
-                    ctx_out.request_repaint();
-                }
-            }
-            child_running_w.store(false, Ordering::Relaxed);
-        });
-
-        let _ = write_json_line(
-            &mut stdin,
-            &serde_json::json!({ "type": "set_telemetry_enabled", "enabled": !rust_owns }),
-        );
-        if !target_terminal.is_empty() {
-            let _ = send_cmd_to_python(
-                &mut stdin,
-                &DriverCommand::SelectTerminal {
-                    path: target_terminal.to_string(),
-                },
-            );
-        }
-        if !subscribed_symbols.is_empty() {
-            let _ = send_cmd_to_python(
-                &mut stdin,
-                &DriverCommand::Subscribe {
-                    symbols: subscribed_symbols.to_vec(),
-                },
-            );
-        }
-
-        Ok(Self {
-            child,
-            stdin,
-            child_running,
-            py_connected,
-            rust_owns_telemetry,
-            py_bridge_is_fallback,
-            last_activity_ms,
-            epoch,
-            last_ping_sent: None,
-            reader_handle: Some(reader_handle),
-        })
-    }
-
-    fn set_telemetry(&mut self, rust_owns: bool, is_fallback: bool) {
-        self.rust_owns_telemetry.store(rust_owns, Ordering::Release);
-        self.py_bridge_is_fallback.store(is_fallback, Ordering::Relaxed);
-        let _ = write_json_line(
-            &mut self.stdin,
-            &serde_json::json!({ "type": "set_telemetry_enabled", "enabled": !rust_owns }),
-        );
-    }
-
-    fn check_alive(&mut self) -> Result<(), bool> {
-        if !self.child_running.load(Ordering::Relaxed) {
-            return Err(false);
-        }
-        let now_ms = self.epoch.elapsed().as_millis() as u64;
-        let act_ms = self.last_activity_ms.load(Ordering::Relaxed);
-        let silent_ms = now_ms.saturating_sub(act_ms);
-
-        if silent_ms < 4_000 {
-            self.last_ping_sent = None;
-        } else if let Some(ping_at) = self.last_ping_sent {
-            if ping_at.elapsed() >= Duration::from_secs(12) {
-                return Err(true);
-            }
-        } else if self.stdin.write_all(b"{\"type\":\"ping\"}\n").is_ok()
-            && self.stdin.flush().is_ok()
-        {
-            self.last_ping_sent = Some(Instant::now());
-        } else {
-            return Err(false);
-        }
-        Ok(())
-    }
-
-    fn stop(mut self) {
-        drop(self.stdin);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(h) = self.reader_handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 impl WorkerBridge {
     pub fn start(
         ctx: egui::Context,
@@ -1289,7 +1111,6 @@ impl WorkerBridge {
         let term_state = Arc::clone(&last_selected_terminal);
 
         std::thread::spawn(move || {
-            let script_path = resolve_worker_script_path().ok();
             let mut bridge_mode = initial_mode;
             let mut target_terminal = initial_terminal;
             if let Ok(guard) = term_state.lock() {
@@ -1314,74 +1135,8 @@ impl WorkerBridge {
             let mut last_rust_probe = Instant::now() - Duration::from_secs(30);
             let mut last_rust_state_sync = Instant::now() - Duration::from_secs(10);
             let mut fast_sync_until = Instant::now();
-            let mut fallback_reported = false;
 
-            let mut py_sidecar: Option<PySidecar> = None;
-            let mut last_py_spawn_attempt = Instant::now() - Duration::from_secs(30);
-            let mut py_spawn_err_reported = false;
-
-            let ensure_py_sidecar = |py_opt: &mut Option<PySidecar>,
-                                     last_attempt: &mut Instant,
-                                     err_reported: &mut bool,
-                                     rust_owns: bool,
-                                     is_fallback: bool,
-                                     target_exe: &str,
-                                     subs: &[String],
-                                     report_spawn_err: bool|
-             -> bool {
-                if py_opt.is_some() {
-                    return true;
-                }
-                if last_attempt.elapsed() < Duration::from_secs(4) {
-                    return false;
-                }
-                *last_attempt = Instant::now();
-                let Some(ref path) = script_path else {
-                    if report_spawn_err && !*err_reported {
-                        *err_reported = true;
-                        let _ = event_tx.send(DriverEvent::Error {
-                            request_id: String::new(),
-                            message: "Failed to locate embedded mt5_worker.py.".into(),
-                        });
-                        ctx.request_repaint();
-                    }
-                    return false;
-                };
-                match PySidecar::spawn(
-                    path,
-                    &ctx,
-                    &event_tx,
-                    rust_owns,
-                    is_fallback,
-                    target_exe,
-                    subs,
-                    &bg_alarms_thread,
-                ) {
-                    Ok(sidecar) => {
-                        *err_reported = false;
-                        *py_opt = Some(sidecar);
-                        true
-                    }
-                    Err(msg) => {
-                        if report_spawn_err && !*err_reported {
-                            *err_reported = true;
-                            let _ = event_tx.send(DriverEvent::Error {
-                                request_id: String::new(),
-                                message: msg,
-                            });
-                            ctx.request_repaint();
-                        }
-                        false
-                    }
-                }
-            };
-
-            let activate_bridge = |mode_now: BridgeMode,
-                                   target_exe: &str,
-                                   py_opt: &mut Option<PySidecar>,
-                                   last_py_try: &mut Instant,
-                                   py_err_rep: &mut bool,
-                                   subs: &[String],
+            let activate_bridge = |target_exe: &str,
                                    rust_c: &mut Option<DirectMt5Client>,
                                    data_path_out: &mut String,
                                    rust_syms: &mut Vec<String>,
@@ -1390,8 +1145,7 @@ impl WorkerBridge {
                                    rust_specs: &mut HashMap<String, (f64, f64)>,
                                    agg_cur: &mut AggCursors,
                                    pending_bars: &mut Vec<PendingRustBarTask>,
-                                   ticks_cache: &mut HashMap<String, (f64, f64, i64)>,
-                                   fb_reported: &mut bool|
+                                   ticks_cache: &mut HashMap<String, (f64, f64, i64)>|
              -> ActiveBridge {
                 *rust_c = None;
                 data_path_out.clear();
@@ -1399,141 +1153,51 @@ impl WorkerBridge {
                 agg_cur.clear();
                 pending_bars.clear();
                 ticks_cache.clear();
-                match mode_now {
-                    BridgeMode::PythonOnly => {
-                        *fb_reported = false;
-                        let _ = ensure_py_sidecar(
-                            py_opt,
-                            last_py_try,
-                            py_err_rep,
-                            false,
-                            false,
-                            target_exe,
-                            subs,
-                            true,
-                        );
-                        let py_conn = if let Some(py) = py_opt.as_mut() {
-                            py.set_telemetry(false, false);
-                            py.py_connected.load(Ordering::Relaxed)
-                        } else {
-                            false
-                        };
+                let just_launched = ensure_mt5_launched(target_exe);
+                match try_connect_rust_primary(target_exe, &terminals) {
+                    Ok((mut c, connected_exe, dpath, hello, all_syms)) => {
+                        *data_path_out = dpath;
+                        *rust_syms = all_syms;
                         let _ = event_tx.send(DriverEvent::IpcStatus {
-                            connected: py_conn,
-                            terminal_path: target_exe.to_string(),
-                            active_bridge: if py_conn {
-                                ActiveBridge::Python
-                            } else {
-                                ActiveBridge::None
-                            },
+                            connected: true,
+                            terminal_path: connected_exe,
+                            active_bridge: ActiveBridge::Rust,
                         });
+                        let _ = event_tx.send(DriverEvent::Hello(hello));
+                        let _ = sync_rust_primary_state(
+                            &mut c,
+                            rust_pos,
+                            rust_ord,
+                            rust_specs,
+                            &event_tx,
+                            &bg_alarms_thread,
+                        );
+                        *rust_c = Some(c);
                         ctx.request_repaint();
-                        ActiveBridge::Python
+                        ActiveBridge::Rust
                     }
-                    BridgeMode::NativeBridge | BridgeMode::Auto => {
-                        let just_launched = ensure_mt5_launched(target_exe);
-                        match try_connect_rust_primary(target_exe, &terminals) {
-                            Ok((mut c, connected_exe, dpath, hello, all_syms)) => {
-                                *fb_reported = false;
-                                *data_path_out = dpath;
-                                *rust_syms = all_syms;
-                                if let Some(py) = py_opt.as_mut() {
-                                    py.set_telemetry(true, false);
-                                }
-                                let _ = event_tx.send(DriverEvent::IpcStatus {
-                                    connected: true,
-                                    terminal_path: connected_exe,
-                                    active_bridge: ActiveBridge::Rust,
-                                });
-                                let _ = event_tx.send(DriverEvent::Hello(hello));
-                                let _ = sync_rust_primary_state(
-                                    &mut c,
-                                    rust_pos,
-                                    rust_ord,
-                                    rust_specs,
-                                    &event_tx,
-                                    &bg_alarms_thread,
-                                );
-                                *rust_c = Some(c);
-                                ctx.request_repaint();
-                                ActiveBridge::Rust
-                            }
-                            Err(err) => {
-                                let still_booting = just_launched
-                                    || err.starts_with("MetaTrader 5 is still connecting");
-                                if mode_now == BridgeMode::Auto && !still_booting {
-                                    if !*fb_reported && !just_launched {
-                                        *fb_reported = true;
-                                        let _ = event_tx.send(DriverEvent::Error {
-                                            request_id: String::new(),
-                                            message: format!(
-                                                "Rust native pipe unavailable ({err}); falling back to Python bridge."
-                                            ),
-                                        });
-                                    }
-                                    let _ = ensure_py_sidecar(
-                                        py_opt,
-                                        last_py_try,
-                                        py_err_rep,
-                                        false,
-                                        true,
-                                        target_exe,
-                                        subs,
-                                        true,
-                                    );
-                                    let was_py_conn = py_opt
-                                        .as_ref()
-                                        .is_some_and(|py| py.py_connected.load(Ordering::Relaxed));
-                                    let py_conn = if let Some(py) = py_opt.as_mut() {
-                                        if !was_py_conn {
-                                            py.set_telemetry(false, true);
-                                        }
-                                        py.py_connected.load(Ordering::Relaxed)
-                                    } else {
-                                        false
-                                    };
-                                    if !was_py_conn || !py_conn {
-                                        let _ = event_tx.send(DriverEvent::IpcStatus {
-                                            connected: py_conn,
-                                            terminal_path: target_exe.to_string(),
-                                            active_bridge: if py_conn {
-                                                ActiveBridge::PythonFallback
-                                            } else {
-                                                ActiveBridge::None
-                                            },
-                                        });
-                                        ctx.request_repaint();
-                                    }
-                                    ActiveBridge::PythonFallback
-                                } else {
-                                    let _ = event_tx.send(DriverEvent::IpcStatus {
-                                        connected: false,
-                                        terminal_path: target_exe.to_string(),
-                                        active_bridge: ActiveBridge::None,
-                                    });
-                                    // MT5 was just spawned or is still connecting: stay quiet.
-                                    if !still_booting {
-                                        let _ = event_tx.send(DriverEvent::Error {
-                                            request_id: String::new(),
-                                            message: format!("NativeBridge pipe failed: {err}"),
-                                        });
-                                    }
-                                    ctx.request_repaint();
-                                    ActiveBridge::None
-                                }
-                            }
+                    Err(err) => {
+                        let still_booting = just_launched
+                            || err.starts_with("MetaTrader 5 is still connecting");
+                        let _ = event_tx.send(DriverEvent::IpcStatus {
+                            connected: false,
+                            terminal_path: target_exe.to_string(),
+                            active_bridge: ActiveBridge::None,
+                        });
+                        if !still_booting {
+                            let _ = event_tx.send(DriverEvent::Error {
+                                request_id: String::new(),
+                                message: format!("NativeBridge pipe failed: {err}"),
+                            });
                         }
+                        ctx.request_repaint();
+                        ActiveBridge::None
                     }
                 }
             };
 
             let _ = activate_bridge(
-                bridge_mode,
                 &resolve_rust_target_exe(&target_terminal, &terminals),
-                &mut py_sidecar,
-                &mut last_py_spawn_attempt,
-                &mut py_spawn_err_reported,
-                &subscribed_symbols,
                 &mut rust_client,
                 &mut rust_data_path,
                 &mut rust_symbols,
@@ -1543,25 +1207,14 @@ impl WorkerBridge {
                 &mut rust_agg_cursors,
                 &mut pending_rust_bars,
                 &mut last_ticks,
-                &mut fallback_reported,
             );
 
             while !shutdown_flag.load(Ordering::Relaxed) {
                 tick_bg_ringing(&bg_alarms_thread);
                 if restart_flag.swap(false, Ordering::AcqRel) {
                     rust_client = None;
-                    if let Some(py) = py_sidecar.take() {
-                        py.stop();
-                    }
-                    last_py_spawn_attempt = Instant::now() - Duration::from_secs(30);
-                    fallback_reported = false;
                     let _ = activate_bridge(
-                        bridge_mode,
                         &resolve_rust_target_exe(&target_terminal, &terminals),
-                        &mut py_sidecar,
-                        &mut last_py_spawn_attempt,
-                        &mut py_spawn_err_reported,
-                        &subscribed_symbols,
                         &mut rust_client,
                         &mut rust_data_path,
                         &mut rust_symbols,
@@ -1571,52 +1224,10 @@ impl WorkerBridge {
                         &mut rust_agg_cursors,
                         &mut pending_rust_bars,
                         &mut last_ticks,
-                        &mut fallback_reported,
                     );
                 }
 
-                // Keep Python alive only when Python owns telemetry (PythonOnly or Auto fallback)
-                let need_py_for_telemetry = bridge_mode == BridgeMode::PythonOnly
-                    || (bridge_mode == BridgeMode::Auto && rust_client.is_none());
-                if need_py_for_telemetry && py_sidecar.is_none() {
-                    let is_fb = bridge_mode == BridgeMode::Auto;
-                    let _ = ensure_py_sidecar(
-                        &mut py_sidecar,
-                        &mut last_py_spawn_attempt,
-                        &mut py_spawn_err_reported,
-                        false,
-                        is_fb,
-                        &resolve_rust_target_exe(&target_terminal, &terminals),
-                        &subscribed_symbols,
-                        true,
-                    );
-                }
-
-                if let Some(mut py) = py_sidecar.take() {
-                    match py.check_alive() {
-                        Ok(()) => py_sidecar = Some(py),
-                        Err(hung) => {
-                            py.stop();
-                            if rust_client.is_none() {
-                                if hung {
-                                    let _ = event_tx.send(DriverEvent::Error {
-                                        request_id: String::new(),
-                                        message: "MT5 Python worker stopped responding — restarting IPC...".into(),
-                                    });
-                                }
-                                let _ = event_tx.send(DriverEvent::IpcStatus {
-                                    connected: false,
-                                    terminal_path: target_terminal.clone(),
-                                    active_bridge: ActiveBridge::None,
-                                });
-                                ctx.request_repaint();
-                            }
-                        }
-                    }
-                }
-
-                if (bridge_mode == BridgeMode::NativeBridge || bridge_mode == BridgeMode::Auto)
-                    && rust_client.is_none()
+                if rust_client.is_none()
                     && last_rust_probe.elapsed() >= Duration::from_secs(1)
                 {
                     last_rust_probe = Instant::now();
@@ -1633,12 +1244,7 @@ impl WorkerBridge {
                     }
                     if pipe_ready {
                         let _ = activate_bridge(
-                            bridge_mode,
                             &resolved_exe,
-                            &mut py_sidecar,
-                            &mut last_py_spawn_attempt,
-                            &mut py_spawn_err_reported,
-                            &subscribed_symbols,
                             &mut rust_client,
                             &mut rust_data_path,
                             &mut rust_symbols,
@@ -1648,7 +1254,6 @@ impl WorkerBridge {
                             &mut rust_agg_cursors,
                             &mut pending_rust_bars,
                             &mut last_ticks,
-                            &mut fallback_reported,
                         );
                     }
                 }
@@ -1660,14 +1265,8 @@ impl WorkerBridge {
                         DriverCommand::SetBridgeMode { mode } => {
                             if bridge_mode != mode {
                                 bridge_mode = mode;
-                                fallback_reported = false;
                                 let _ = activate_bridge(
-                                    bridge_mode,
                                     &resolve_rust_target_exe(&target_terminal, &terminals),
-                                    &mut py_sidecar,
-                                    &mut last_py_spawn_attempt,
-                                    &mut py_spawn_err_reported,
-                                    &subscribed_symbols,
                                     &mut rust_client,
                                     &mut rust_data_path,
                                     &mut rust_symbols,
@@ -1677,27 +1276,14 @@ impl WorkerBridge {
                                     &mut rust_agg_cursors,
                                     &mut pending_rust_bars,
                                     &mut last_ticks,
-                                    &mut fallback_reported,
                                 );
                             }
                         }
                         DriverCommand::SelectTerminal { path } => {
                             target_terminal = path.clone();
                             let resolved_exe = resolve_rust_target_exe(&target_terminal, &terminals);
-                            if let Some(py) = py_sidecar.as_mut() {
-                                let _ = send_cmd_to_python(
-                                    &mut py.stdin,
-                                    &DriverCommand::SelectTerminal { path: resolved_exe.clone() },
-                                );
-                            }
-                            fallback_reported = false;
                             let _ = activate_bridge(
-                                bridge_mode,
                                 &resolved_exe,
-                                &mut py_sidecar,
-                                &mut last_py_spawn_attempt,
-                                &mut py_spawn_err_reported,
-                                &subscribed_symbols,
                                 &mut rust_client,
                                 &mut rust_data_path,
                                 &mut rust_symbols,
@@ -1707,17 +1293,10 @@ impl WorkerBridge {
                                 &mut rust_agg_cursors,
                                 &mut pending_rust_bars,
                                 &mut last_ticks,
-                                &mut fallback_reported,
                             );
                         }
                         DriverCommand::Subscribe { symbols } => {
-                            subscribed_symbols = symbols.clone();
-                            if let Some(py) = py_sidecar.as_mut() {
-                                let _ = send_cmd_to_python(
-                                    &mut py.stdin,
-                                    &DriverCommand::Subscribe { symbols },
-                                );
-                            }
+                            subscribed_symbols = symbols;
                             last_ticks.clear();
                         }
                         DriverCommand::SyncState => {
@@ -1734,8 +1313,6 @@ impl WorkerBridge {
                                 } else {
                                     last_rust_state_sync = Instant::now();
                                 }
-                            } else if let Some(py) = py_sidecar.as_mut() {
-                                let _ = send_cmd_to_python(&mut py.stdin, &DriverCommand::SyncState);
                             }
                         }
                         DriverCommand::GetBars {
@@ -1810,6 +1387,11 @@ impl WorkerBridge {
                                     if is_pipe_transport_error(&err) {
                                         trigger_pipe_err = Some(err);
                                     } else {
+                                        if is_symbol_unavailable_err(&err) {
+                                            let _ = event_tx.send(DriverEvent::SymbolUnavailable {
+                                                symbol: symbol.clone(),
+                                            });
+                                        }
                                         let _ = event_tx.send(DriverEvent::Error {
                                             request_id,
                                             message: err,
@@ -1932,6 +1514,11 @@ impl WorkerBridge {
                                 Err(err) => {
                                     if is_pipe_transport_error(&err) {
                                         trigger_pipe_err = Some(err);
+                                    } else if is_symbol_unavailable_err(&err) {
+                                        let _ = event_tx.send(DriverEvent::SymbolUnavailable {
+                                            symbol,
+                                        });
+                                        ctx.request_repaint();
                                     } else {
                                         let _ = event_tx.send(DriverEvent::Error {
                                             request_id,
@@ -1941,6 +1528,33 @@ impl WorkerBridge {
                                     }
                                 }
                             }
+                        }
+                        DriverCommand::ScanBrokerSymbols {
+                            missing_symbol,
+                            target_price,
+                        } => {
+                            if let Some(c) = rust_client.as_mut() {
+                                let candidates = scan_broker_symbols(
+                                    c,
+                                    &mut rust_symbols,
+                                    &missing_symbol,
+                                    target_price,
+                                );
+                                let _ = event_tx.send(DriverEvent::BrokerSymbolScanResult {
+                                    missing_symbol,
+                                    target_price,
+                                    candidates,
+                                    error: None,
+                                });
+                            } else {
+                                let _ = event_tx.send(DriverEvent::BrokerSymbolScanResult {
+                                    missing_symbol,
+                                    target_price,
+                                    candidates: Vec::new(),
+                                    error: Some("Not connected to MetaTrader 5.".into()),
+                                });
+                            }
+                            ctx.request_repaint();
                         }
                         DriverCommand::PlaceOrder {
                             request_id,
@@ -2149,70 +1763,48 @@ impl WorkerBridge {
                             last_rust_state_sync = Instant::now() - Duration::from_secs(5);
                             ctx.request_repaint();
                         }
-                        DriverCommand::Ping => {
-                            if rust_client.is_none() {
-                                if let Some(py) = py_sidecar.as_mut() {
-                                    let _ = send_cmd_to_python(&mut py.stdin, &DriverCommand::Ping);
-                                }
-                            }
-                        }
+                        DriverCommand::Ping => {}
                         other => {
-                            let rust_owns = rust_client.is_some();
-                            if ensure_py_sidecar(
-                                &mut py_sidecar,
-                                &mut last_py_spawn_attempt,
-                                &mut py_spawn_err_reported,
-                                rust_owns,
-                                !rust_owns && bridge_mode == BridgeMode::Auto,
-                                &resolve_rust_target_exe(&target_terminal, &terminals),
-                                &subscribed_symbols,
-                                !rust_owns,
-                            ) {
-                                if let Some(py) = py_sidecar.as_mut() {
-                                    let _ = send_cmd_to_python(&mut py.stdin, &other);
-                                }
-                            } else {
-                                match other {
-                                    DriverCommand::GetNews { request_id } => {
-                                        let _ = event_tx.send(DriverEvent::News {
-                                            request_id,
-                                            items: Vec::new(),
-                                            error: "News feed requires Python sidecar.".into(),
-                                        });
-                                    }
-                                    DriverCommand::GetCalendar { request_id } => {
-                                        let _ = event_tx.send(DriverEvent::Calendar {
-                                            request_id,
-                                            items: Vec::new(),
-                                            error: "Calendar requires Python sidecar.".into(),
-                                        });
-                                    }
-                                    DriverCommand::GetCodebase { request_id } => {
-                                        let _ = event_tx.send(DriverEvent::Codebase {
-                                            request_id,
-                                            items: Vec::new(),
-                                        });
-                                    }
-                                    DriverCommand::PlaceOrder {
+                            match other {
+                                DriverCommand::GetNews { request_id } => {
+                                    let _ = event_tx.send(DriverEvent::News {
                                         request_id,
+                                        items: Vec::new(),
+                                        error: "MT5 news feed unavailable in NativeBridge.".into(),
+                                    });
+                                }
+                                DriverCommand::GetCalendar { request_id } => {
+                                    let _ = event_tx.send(DriverEvent::Calendar {
+                                        request_id,
+                                        items: Vec::new(),
+                                        error: "MT5 calendar unavailable in NativeBridge.".into(),
+                                    });
+                                }
+                                DriverCommand::GetCodebase { request_id } => {
+                                    let _ = event_tx.send(DriverEvent::Codebase {
+                                        request_id,
+                                        items: Vec::new(),
+                                    });
+                                }
+                                DriverCommand::PlaceOrder {
+                                    request_id,
+                                    price,
+                                    volume,
+                                    ..
+                                } => {
+                                    let _ = event_tx.send(DriverEvent::TradeResult {
+                                        request_id,
+                                        ok: false,
+                                        retcode: 0,
+                                        deal: 0,
+                                        order: 0,
                                         price,
                                         volume,
-                                        ..
-                                    } => {
-                                        let _ = event_tx.send(DriverEvent::TradeResult {
-                                            request_id,
-                                            ok: false,
-                                            retcode: 0,
-                                            deal: 0,
-                                            order: 0,
-                                            price,
-                                            volume,
-                                            comment: "MT5 IPC pipe is not connected.".into(),
-                                        });
-                                        ctx.request_repaint();
-                                    }
-                                    _ => {}
+                                        comment: "MT5 IPC pipe is not connected.".into(),
+                                    });
+                                    ctx.request_repaint();
                                 }
+                                _ => {}
                             }
                         }
                     },
@@ -2413,45 +2005,21 @@ impl WorkerBridge {
 
                     if let Some(err) = trigger_pipe_err {
                         rust_client = None;
-                        if bridge_mode == BridgeMode::Auto {
-                            let _ = activate_bridge(
-                                bridge_mode,
-                                &resolve_rust_target_exe(&target_terminal, &terminals),
-                                &mut py_sidecar,
-                                &mut last_py_spawn_attempt,
-                                &mut py_spawn_err_reported,
-                                &subscribed_symbols,
-                                &mut rust_client,
-                                &mut rust_data_path,
-                                &mut rust_symbols,
-                                &mut rust_positions,
-                                &mut rust_orders,
-                                &mut rust_sym_specs,
-                                &mut rust_agg_cursors,
-                                &mut pending_rust_bars,
-                                &mut last_ticks,
-                                &mut fallback_reported,
-                            );
-                        } else {
-                            let _ = event_tx.send(DriverEvent::IpcStatus {
-                                connected: false,
-                                terminal_path: target_terminal.clone(),
-                                active_bridge: ActiveBridge::None,
-                            });
-                            let _ = event_tx.send(DriverEvent::Error {
-                                request_id: String::new(),
-                                message: format!("Rust pipe disconnected: {err}"),
-                            });
-                            ctx.request_repaint();
-                        }
+                        let _ = event_tx.send(DriverEvent::IpcStatus {
+                            connected: false,
+                            terminal_path: target_terminal.clone(),
+                            active_bridge: ActiveBridge::None,
+                        });
+                        let _ = event_tx.send(DriverEvent::Error {
+                            request_id: String::new(),
+                            message: format!("Rust pipe disconnected: {err}"),
+                        });
+                        ctx.request_repaint();
                     }
                 }
             }
 
             drop(rust_client);
-            if let Some(py) = py_sidecar {
-                py.stop();
-            }
         });
 
         Self {
@@ -2549,10 +2117,9 @@ mod tests {
     #[test]
     fn startup_launch_exes_dedupes_and_respects_mode() {
         let extras = ["C:/b/terminal64.exe", " c:/A/terminal64.exe ", "", "C:/b/TERMINAL64.exe"];
-        let got = startup_launch_exes(BridgeMode::Auto, "C:/a/terminal64.exe", &extras);
+        let got = startup_launch_exes(BridgeMode::NativeBridge, "C:/a/terminal64.exe", &extras);
         assert_eq!(got, vec!["C:/a/terminal64.exe", "C:/b/terminal64.exe"]);
         assert_eq!(startup_launch_exes(BridgeMode::NativeBridge, "", &extras).len(), 2);
-        assert!(startup_launch_exes(BridgeMode::PythonOnly, "C:/a/terminal64.exe", &extras).is_empty());
     }
 
     #[test]

@@ -289,6 +289,7 @@ pub struct SymbolSearchStrings {
 #[derive(Debug, Clone, Copy)]
 pub struct LogTagStrings {
     pub guardian: &'static str,
+    #[allow(dead_code)]
     pub bridge: &'static str,
     pub mt5_ipc: &'static str,
     pub system: &'static str,
@@ -984,6 +985,7 @@ pub struct SettingsStrings {
     pub wide_mode_hide_top: &'static str,
     pub wide_mode_hide_left: &'static str,
     pub wide_mode_hide_right: &'static str,
+    #[allow(dead_code)]
     pub bridge_engine_heading: &'static str,
     pub privacy_heading: &'static str,
     pub hide_sensitive_info: &'static str,
@@ -1134,6 +1136,7 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
 };
 
 /// "Active Primary Bridge: {label}" line in Settings.
+#[allow(dead_code)]
 pub fn settings_active_bridge_line(lang: Language, bridge_label: &str) -> String {
     match lang {
         Language::English => format!("Active Primary Bridge: {bridge_label}"),
@@ -1567,6 +1570,7 @@ pub fn terminal_detail_with_equity(lang: Language, label: &str, login: i64, equi
 }
 
 /// `push_log` message when the MT5 bridge mode is switched.
+#[allow(dead_code)]
 pub fn bridge_mode_switched_msg(lang: Language, mode_label: &str) -> String {
     match lang {
         Language::English => format!("Switched MT5 bridge mode -> {mode_label}"),
@@ -1867,6 +1871,7 @@ pub struct GuardianStrings {
     pub close_reason_no_sl: &'static str,
     pub tray_show: &'static str,
     pub tray_exit: &'static str,
+    #[allow(dead_code)]
     pub tray_tooltip: &'static str,
     pub minimized_to_tray_log: &'static str,
 }

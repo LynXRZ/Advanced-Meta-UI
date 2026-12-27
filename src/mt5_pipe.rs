@@ -1,14 +1,9 @@
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout};
 use std::thread;
 use std::time::{Duration, Instant};
-
-use serde_json::{json, Value};
 
 use crate::protocol::{
     ActiveBridge, BarItem, BridgeMode, HistoryDealItem, HistoryOrderItem, TickItem,
 };
-use crate::worker::{resolve_worker_script_path, spawn_python_script};
 
 pub const MAGIC_MULTI_TRADER: u64 = 20261206;
 
@@ -148,6 +143,18 @@ pub struct PipeSymbolInfo {
     pub ask: f64,
     #[allow(dead_code)]
     pub tick_time: i64,
+}
+
+#[allow(dead_code)]
+pub struct OrderCheckResult {
+    pub retcode: i32,
+    pub balance: f64,
+    pub equity: f64,
+    pub profit: f64,
+    pub margin: f64,
+    pub margin_free: f64,
+    pub margin_level: f64,
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -846,6 +853,9 @@ pub struct DirectMt5Client {
     role: String,
     pipe: Option<PipeHandle>,
     pub terminal_build: u32,
+    last_status: i32,
+    last_error_msg: String,
+    read_timeout: Option<std::time::Duration>,
 }
 
 impl DirectMt5Client {
@@ -886,15 +896,23 @@ impl DirectMt5Client {
                 }
             }
             if h == INVALID_HANDLE_VALUE || h.is_null() {
-                return Err(format!("[{}] MT5 terminal pipe not open ({})", role, pipe_name));
+                let err = GetLastError();
+                return Err(format!(
+                    "[{}] MT5 terminal pipe not open (err={}): {}",
+                    role, err, pipe_name
+                ));
             }
             h
         };
 
+        let timeout_dur = std::time::Duration::from_millis(timeout_ms.clamp(500, 10_000));
         let mut client = Self {
             role: role.to_string(),
             pipe: Some(PipeHandle(handle)),
             terminal_build: 0,
+            last_status: 0,
+            last_error_msg: String::new(),
+            read_timeout: Some(timeout_dur),
         };
 
         // Handshake command 3 -> expect 4 + u32 build number
@@ -934,6 +952,7 @@ impl DirectMt5Client {
             thread::sleep(Duration::from_millis(50));
         }
 
+        client.read_timeout = None;
         Ok(client)
     }
 
@@ -968,13 +987,52 @@ impl DirectMt5Client {
         Ok(())
     }
 
+    pub fn set_read_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.read_timeout = timeout;
+    }
+
     #[cfg(windows)]
-    fn read_exact_pipe(handle: windows_sys::Win32::Foundation::HANDLE, dst: &mut [u8]) -> Result<(), String> {
+    fn read_exact_pipe(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        dst: &mut [u8],
+        read_timeout: Option<std::time::Duration>,
+    ) -> Result<(), String> {
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
+        let deadline = read_timeout.map(|d| std::time::Instant::now() + d);
         let mut offset = 0usize;
         while offset < dst.len() {
+            if let Some(dl) = deadline {
+                loop {
+                    let mut avail: u32 = 0;
+                    let peek_ok = unsafe {
+                        PeekNamedPipe(
+                            handle,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut avail,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if peek_ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        return Err(format!("Pipe PeekNamedPipe failed (Win32 error {})", err));
+                    }
+                    if avail > 0 {
+                        break;
+                    }
+                    if std::time::Instant::now() >= dl {
+                        return Err(format!(
+                            "Pipe read timed out after {}ms",
+                            read_timeout.unwrap_or_default().as_millis()
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
             let remain = &mut dst[offset..];
             let chunk_len = remain.len().min(0x1_0000) as u32;
             let mut read: u32 = 0;
@@ -1014,7 +1072,7 @@ impl DirectMt5Client {
         }
 
         let mut len_buf = [0u8; 4];
-        if let Err(e) = Self::read_exact_pipe(handle, &mut len_buf) {
+        if let Err(e) = Self::read_exact_pipe(handle, &mut len_buf, self.read_timeout) {
             self.pipe = None;
             return Err(format!("[{}] {}", self.role, e));
         }
@@ -1025,7 +1083,7 @@ impl DirectMt5Client {
         }
 
         let mut resp = vec![0u8; resp_len];
-        if let Err(e) = Self::read_exact_pipe(handle, &mut resp) {
+        if let Err(e) = Self::read_exact_pipe(handle, &mut resp, self.read_timeout) {
             self.pipe = None;
             return Err(format!("[{}] {}", self.role, e));
         }
@@ -1033,7 +1091,23 @@ impl DirectMt5Client {
         let resp_cmd = read_u32_le(&resp, 0);
         let status = read_i32_le(&resp, 4);
         let payload = resp[8..].to_vec();
+        self.last_status = if status < 0 { status } else { 0 };
+        self.last_error_msg = if status < 0 {
+            format!("pipe status={status}")
+        } else {
+            String::new()
+        };
         Ok((resp_cmd, status, payload))
+    }
+
+    #[allow(dead_code)]
+    pub fn version(&self) -> (u32, u32) {
+        (5, self.terminal_build)
+    }
+
+    #[allow(dead_code)]
+    pub fn last_error(&self) -> (i32, &str) {
+        (self.last_status, &self.last_error_msg)
     }
 
     #[cfg(not(windows))]
@@ -1140,6 +1214,36 @@ impl DirectMt5Client {
         Ok(out)
     }
 
+    #[allow(dead_code)]
+    pub fn fetch_orders_by_symbol(&mut self, symbol: &str) -> Result<Vec<PipeOrder>, String> {
+        let all = self.fetch_orders_all()?;
+        Ok(all
+            .into_iter()
+            .filter(|o| o.symbol.eq_ignore_ascii_case(symbol))
+            .collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_order_by_ticket(&mut self, ticket: i64) -> Result<Option<PipeOrder>, String> {
+        let all = self.fetch_orders_all()?;
+        Ok(all.into_iter().find(|o| o.ticket == ticket))
+    }
+
+    #[allow(dead_code)]
+    pub fn symbols_total(&mut self) -> Result<usize, String> {
+        Ok(self.list_symbols()?.len())
+    }
+
+    #[allow(dead_code)]
+    pub fn positions_total(&mut self) -> Result<usize, String> {
+        Ok(self.fetch_positions_all()?.len())
+    }
+
+    #[allow(dead_code)]
+    pub fn orders_total(&mut self) -> Result<usize, String> {
+        Ok(self.fetch_orders_all()?.len())
+    }
+
     pub fn list_symbols(&mut self) -> Result<Vec<String>, String> {
         let (rc, st, pl) = self.exchange(&CMD_SYMBOLS_ALL.to_le_bytes())?;
         if rc != CMD_SYMBOLS_ALL {
@@ -1194,6 +1298,7 @@ impl DirectMt5Client {
         decode_tick_item(symbol, &tick_pl)
     }
 
+    #[allow(dead_code)]
     pub fn copy_rates_from_pos(
         &mut self,
         symbol: &str,
@@ -1223,6 +1328,251 @@ impl DirectMt5Client {
             out.push(decode_rate(&records[i * RATE_SIZE..(i + 1) * RATE_SIZE])?);
         }
         Ok(out)
+    }
+
+    /// Mirrors `mt5.copy_rates_from`: fetches `count` bars ending at or before `date_from`.
+    #[allow(dead_code)]
+    pub fn copy_rates_from(
+        &mut self,
+        symbol: &str,
+        tf_code: u32,
+        date_from: i64,
+        count: u32,
+    ) -> Result<Vec<BarItem>, String> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut start_pos = 0u32;
+        let page = 500u32.max(count);
+        for _ in 0..20 {
+            let bars = self.copy_rates_from_pos(symbol, tf_code, start_pos, page)?;
+            if bars.is_empty() {
+                return Ok(Vec::new());
+            }
+            if bars.first().is_some_and(|b| b.time <= date_from) {
+                let filtered: Vec<BarItem> =
+                    bars.into_iter().filter(|b| b.time <= date_from).collect();
+                let take = count as usize;
+                return Ok(if filtered.len() > take {
+                    filtered[filtered.len() - take..].to_vec()
+                } else {
+                    filtered
+                });
+            }
+            start_pos = start_pos.saturating_add(bars.len() as u32);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Mirrors `mt5.copy_rates_range`: fetches bars in `[date_from, date_to]`.
+    #[allow(dead_code)]
+    pub fn copy_rates_range(
+        &mut self,
+        symbol: &str,
+        tf_code: u32,
+        date_from: i64,
+        date_to: i64,
+    ) -> Result<Vec<BarItem>, String> {
+        if date_to < date_from {
+            return Ok(Vec::new());
+        }
+        let mut acc: Vec<BarItem> = Vec::new();
+        let mut start_pos = 0u32;
+        let page = 500u32;
+        for _ in 0..24 {
+            let bars = self.copy_rates_from_pos(symbol, tf_code, start_pos, page)?;
+            if bars.is_empty() {
+                break;
+            }
+            let oldest = bars.first().map(|b| b.time).unwrap_or(i64::MAX);
+            for b in bars.iter() {
+                if b.time >= date_from && b.time <= date_to {
+                    acc.push(b.clone());
+                }
+            }
+            if oldest <= date_from || bars.len() < page as usize {
+                break;
+            }
+            start_pos = start_pos.saturating_add(bars.len() as u32);
+        }
+        acc.sort_by_key(|b| b.time);
+        acc.dedup_by_key(|b| b.time);
+        Ok(acc)
+    }
+
+    #[allow(dead_code)]
+    pub fn history_deals_total(&mut self, from_ts: i64, to_ts: i64) -> Result<usize, String> {
+        Ok(self.fetch_history_deals_range(from_ts, to_ts)?.len())
+    }
+
+    #[allow(dead_code)]
+    pub fn history_orders_total(&mut self, from_ts: i64, to_ts: i64) -> Result<usize, String> {
+        Ok(self.fetch_history_orders_range(from_ts, to_ts)?.len())
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_history_deal_by_ticket(
+        &mut self,
+        deal_ticket: i64,
+    ) -> Result<Option<HistoryDealItem>, String> {
+        if deal_ticket <= 0 {
+            return Ok(None);
+        }
+        let body = encode_u64_arg_body(CMD_HISTORY_DEAL_TICKET, deal_ticket as u64);
+        let (rc, st, pl) = self.exchange(&body)?;
+        if rc != CMD_HISTORY_DEAL_TICKET {
+            return Err(format!("history_deal_ticket unexpected cmd {}", rc));
+        }
+        if st == STATUS_NOT_FOUND || st < 0 || pl.len() < DEAL_SIZE {
+            return Ok(None);
+        }
+        Ok(Some(decode_history_deal(&pl[..DEAL_SIZE])?))
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_history_order_by_ticket(
+        &mut self,
+        order_ticket: i64,
+    ) -> Result<Option<HistoryOrderItem>, String> {
+        if order_ticket <= 0 {
+            return Ok(None);
+        }
+        let body = encode_u64_arg_body(CMD_HISTORY_ORDER_TICKET, order_ticket as u64);
+        let (rc, st, pl) = self.exchange(&body)?;
+        if rc != CMD_HISTORY_ORDER_TICKET {
+            return Err(format!("history_order_ticket unexpected cmd {}", rc));
+        }
+        if st == STATUS_NOT_FOUND || st < 0 || pl.len() < ORDER_SIZE {
+            return Ok(None);
+        }
+        Ok(Some(decode_history_order(&pl[..ORDER_SIZE])?))
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_history_deals_by_position(
+        &mut self,
+        from_ts: i64,
+        to_ts: i64,
+        position_id: u64,
+    ) -> Result<Vec<HistoryDealItem>, String> {
+        let all = self.fetch_history_deals_range(from_ts, to_ts)?;
+        Ok(all
+            .into_iter()
+            .filter(|d| d.position_id == position_id)
+            .collect())
+    }
+
+    #[allow(dead_code)]
+    pub fn fetch_history_orders_by_position(
+        &mut self,
+        from_ts: i64,
+        to_ts: i64,
+        position_id: u64,
+    ) -> Result<Vec<HistoryOrderItem>, String> {
+        let body = encode_time_range_body(CMD_HISTORY_ORDERS_RANGE, from_ts, to_ts);
+        let (rc, st, pl) = self.exchange(&body)?;
+        if rc != CMD_HISTORY_ORDERS_RANGE {
+            return Err(format!("history_orders_get unexpected cmd {}", rc));
+        }
+        if st == STATUS_NOT_FOUND || (st >= 0 && pl.len() < 4) {
+            return Ok(Vec::new());
+        }
+        if st < 0 {
+            return Err(format!("history_orders_get failed (status={})", st));
+        }
+        let n_header = read_u32_le(&pl, 0) as usize;
+        let records = &pl[4..];
+        let n = n_header.min(records.len() / ORDER_SIZE);
+        let mut out = Vec::new();
+        for i in (0..n).rev() {
+            let rec = &records[i * ORDER_SIZE..(i + 1) * ORDER_SIZE];
+            if read_u64_le(rec, 0x48) == position_id {
+                out.push(decode_history_order(rec)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Estimates profit using symbol `tick_value` / `tick_size` (mirrors `mt5.order_calc_profit`).
+    #[allow(dead_code)]
+    pub fn order_calc_profit(
+        &mut self,
+        symbol: &str,
+        is_buy: bool,
+        volume: f64,
+        price_open: f64,
+        price_close: f64,
+    ) -> Result<f64, String> {
+        let si = self.symbol_info(symbol)?;
+        let tick_size = if si.tick_size > 0.0 { si.tick_size } else { si.point };
+        if tick_size <= 0.0 || si.tick_value <= 0.0 {
+            return Err(format!("Invalid tick spec for {symbol}"));
+        }
+        let diff = if is_buy {
+            price_close - price_open
+        } else {
+            price_open - price_close
+        };
+        Ok((diff / tick_size) * si.tick_value * volume)
+    }
+
+    /// Estimates required margin from `tick_value` / `tick_size`, price, and account leverage
+    /// (mirrors `mt5.order_calc_margin`).
+    #[allow(dead_code)]
+    pub fn order_calc_margin(
+        &mut self,
+        symbol: &str,
+        volume: f64,
+        price: f64,
+    ) -> Result<f64, String> {
+        let acct = self.fetch_account_info()?;
+        let si = self.symbol_info(symbol)?;
+        let tick_size = if si.tick_size > 0.0 { si.tick_size } else { si.point };
+        if tick_size <= 0.0 || si.tick_value <= 0.0 || acct.leverage <= 0 {
+            return Err(format!("Cannot compute margin for {symbol}"));
+        }
+        let notional_in_acct_ccy = (price / tick_size) * si.tick_value * volume;
+        Ok(notional_in_acct_ccy / acct.leverage as f64)
+    }
+
+    /// Pre-trade margin/permission check mirroring `mt5.order_check`.
+    #[allow(dead_code)]
+    pub fn order_check(
+        &mut self,
+        symbol: &str,
+        volume: f64,
+        price: f64,
+    ) -> Result<OrderCheckResult, String> {
+        let acct = self.fetch_account_info()?;
+        let term = self.fetch_terminal_info()?;
+        let si = self.symbol_info(symbol)?;
+        let margin = self.order_calc_margin(symbol, volume, price).unwrap_or(0.0);
+        let new_margin = acct.margin + margin;
+        let new_free = acct.equity - new_margin;
+        let margin_level = if new_margin > 0.0 {
+            (acct.equity / new_margin) * 100.0
+        } else {
+            0.0
+        };
+        let (retcode, comment) = if !term.trade_allowed || !acct.trade_allowed {
+            (10027, "AutoTrading disabled".to_string())
+        } else if volume < si.volume_min || volume > si.volume_max {
+            (10014, "Invalid volume".to_string())
+        } else if new_free < 0.0 {
+            (10019, "No money".to_string())
+        } else {
+            (0, "Done".to_string())
+        };
+        Ok(OrderCheckResult {
+            retcode,
+            balance: acct.balance,
+            equity: acct.equity,
+            profit: acct.profit,
+            margin: new_margin,
+            margin_free: new_free,
+            margin_level,
+            comment,
+        })
     }
 
     pub fn fetch_history_deals_range(
@@ -1726,290 +2076,47 @@ impl DirectMt5Client {
     }
 }
 
-/// Fallback single-terminal MetaTrader5 RPC client backed by `mt5_worker.py --rpc`.
-pub struct PythonPipeClient {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-}
-
-impl PythonPipeClient {
-    pub fn connect(exe_path: &str, timeout_ms: u64) -> Result<Self, String> {
-        let script = resolve_worker_script_path()
-            .map_err(|e| format!("resolve mt5_worker.py: {e}"))?;
-        let timeout_s = timeout_ms.max(2_000).to_string();
-        let mut args = vec!["--rpc", "--timeout", &timeout_s];
-        if !exe_path.trim().is_empty() {
-            args.push("--path");
-            args.push(exe_path);
-        }
-        let mut child = spawn_python_script(&script, &args)
-            .map_err(|e| format!("spawn Python RPC worker: {e}"))?;
-        let stdin = child.stdin.take().ok_or("missing python rpc stdin")?;
-        let stdout_raw = child.stdout.take().ok_or("missing python rpc stdout")?;
-        if let Some(mut stderr_raw) = child.stderr.take() {
-            std::thread::spawn(move || {
-                let _ = std::io::copy(&mut stderr_raw, &mut std::io::sink());
-            });
-        }
-        let mut stdout = BufReader::new(stdout_raw);
-
-        let mut ready_line = String::new();
-        let n = stdout
-            .read_line(&mut ready_line)
-            .map_err(|e| format!("read Python RPC ready: {e}"))?;
-        if n == 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Python RPC exited before ready".to_string());
-        }
-        let ready_val: Value = serde_json::from_str(ready_line.trim())
-            .map_err(|e| format!("invalid Python RPC ready JSON: {e}"))?;
-        if !ready_val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            let err = ready_val
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Python RPC failed to initialize MT5");
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err.to_string());
-        }
-
-        Ok(Self { child, stdin, stdout })
-    }
-
-    fn rpc_call(&mut self, payload: Value) -> Result<Value, String> {
-        let line = payload.to_string() + "\n";
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("Python RPC write failed: {e}"))?;
-        let mut resp = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut resp)
-            .map_err(|e| format!("Python RPC read failed: {e}"))?;
-        if n == 0 {
-            return Err("Python RPC closed pipe unexpectedly".to_string());
-        }
-        serde_json::from_str(resp.trim())
-            .map_err(|e| format!("Python RPC JSON decode failed: {e}"))
-    }
-
-    fn rpc_checked(&mut self, payload: Value) -> Result<Value, String> {
-        let v = self.rpc_call(payload)?;
-        if v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            Ok(v)
-        } else {
-            Err(v
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("Python RPC call failed")
-                .to_string())
-        }
-    }
-
-    fn decode_positions_orders(v: &Value) -> (Vec<PipePosition>, Vec<PipeOrder>) {
-        let positions = v["positions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|p| PipePosition {
-                pos_id: p["pos_id"].as_i64().unwrap_or(0),
-                ticket: p["ticket"].as_i64().unwrap_or(0),
-                symbol: p["symbol"].as_str().unwrap_or("").to_string(),
-                pos_type: p["pos_type"].as_i64().unwrap_or(0) as i32,
-                volume: p["volume"].as_f64().unwrap_or(0.0),
-                open_price: p["open_price"].as_f64().unwrap_or(0.0),
-                current_price: p["current_price"].as_f64().unwrap_or(0.0),
-                sl: p["sl"].as_f64().unwrap_or(0.0),
-                tp: p["tp"].as_f64().unwrap_or(0.0),
-                swap: p["swap"].as_f64().unwrap_or(0.0),
-                profit: p["profit"].as_f64().unwrap_or(0.0),
-                open_time: p["open_time"].as_i64().unwrap_or(0),
-                magic: p["magic"].as_i64().unwrap_or(0),
-                comment: p["comment"].as_str().unwrap_or("").to_string(),
-            })
-            .collect();
-        let orders = v["orders"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|o| PipeOrder {
-                ticket: o["ticket"].as_i64().unwrap_or(0),
-                symbol: o["symbol"].as_str().unwrap_or("").to_string(),
-                ord_type: o["ord_type"].as_i64().unwrap_or(0) as i32,
-                volume: o["volume"].as_f64().unwrap_or(0.0),
-                open_price: o["open_price"].as_f64().unwrap_or(0.0),
-                sl: o["sl"].as_f64().unwrap_or(0.0),
-                tp: o["tp"].as_f64().unwrap_or(0.0),
-                setup_time: o["setup_time"].as_i64().unwrap_or(0),
-                expiration: o["expiration"].as_i64().unwrap_or(0),
-                magic: o["magic"].as_i64().unwrap_or(0),
-                comment: o["comment"].as_str().unwrap_or("").to_string(),
-            })
-            .collect();
-        (positions, orders)
-    }
-
-    pub fn positions_orders(&mut self) -> Result<(Vec<PipePosition>, Vec<PipeOrder>), String> {
-        let v = self.rpc_checked(json!({ "op": "positions_orders" }))?;
-        Ok(Self::decode_positions_orders(&v))
-    }
-
-    pub fn snapshot(&mut self) -> Result<(PipeAccountInfo, PipeTerminalInfo, Vec<PipePosition>, Vec<PipeOrder>), String> {
-        let v = self.rpc_checked(json!({ "op": "snapshot" }))?;
-        let a = &v["account"];
-        let acct = PipeAccountInfo {
-            login: a["login"].as_i64().unwrap_or(0),
-            balance: a["balance"].as_f64().unwrap_or(0.0),
-            equity: a["equity"].as_f64().unwrap_or(0.0),
-            margin: a["margin"].as_f64().unwrap_or(0.0),
-            margin_free: a["margin_free"].as_f64().unwrap_or(0.0),
-            profit: a["profit"].as_f64().unwrap_or(0.0),
-            leverage: a["leverage"].as_i64().unwrap_or(0),
-            currency: a["currency"].as_str().unwrap_or("USD").to_string(),
-            company: a["company"].as_str().unwrap_or("").to_string(),
-            trade_allowed: a["trade_allowed"].as_bool().unwrap_or(false),
-        };
-        let t = &v["terminal"];
-        let term = PipeTerminalInfo {
-            connected: t["connected"].as_bool().unwrap_or(false),
-            trade_allowed: t["trade_allowed"].as_bool().unwrap_or(false),
-            path: t["path"].as_str().unwrap_or("").to_string(),
-            data_path: t["data_path"].as_str().unwrap_or("").to_string(),
-        };
-        let (positions, orders) = Self::decode_positions_orders(&v);
-        Ok((acct, term, positions, orders))
-    }
-
-    pub fn list_symbols(&mut self) -> Result<Vec<String>, String> {
-        let v = self.rpc_checked(json!({ "op": "list_symbols" }))?;
-        Ok(v["symbols"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s.as_str().map(str::to_string))
-            .collect())
-    }
-
-    pub fn symbol_info(&mut self, symbol: &str) -> Result<PipeSymbolInfo, String> {
-        let v = self.rpc_checked(json!({ "op": "symbol_info", "symbol": symbol }))?;
-        let s = &v["symbol"];
-        Ok(PipeSymbolInfo {
-            name: s["name"].as_str().unwrap_or(symbol).to_string(),
-            digits: s["digits"].as_i64().unwrap_or(5) as i32,
-            point: s["point"].as_f64().unwrap_or(0.0),
-            tick_value: s["tick_value"].as_f64().unwrap_or(0.0),
-            tick_size: s["tick_size"].as_f64().unwrap_or(0.0),
-            volume_min: s["volume_min"].as_f64().unwrap_or(0.01),
-            volume_max: s["volume_max"].as_f64().unwrap_or(100.0),
-            volume_step: s["volume_step"].as_f64().unwrap_or(0.01),
-            filling_mode: s["filling_mode"].as_i64().unwrap_or(0) as i32,
-            bid: s["bid"].as_f64().unwrap_or(0.0),
-            ask: s["ask"].as_f64().unwrap_or(0.0),
-            tick_time: s["tick_time"].as_i64().unwrap_or(0),
-        })
-    }
-
-    pub fn symbol_tick(&mut self, symbol: &str) -> Result<TickItem, String> {
-        let v = self.rpc_checked(json!({ "op": "symbol_tick", "symbol": symbol }))?;
-        let t = &v["tick"];
-        Ok(TickItem {
-            symbol: t["symbol"].as_str().unwrap_or(symbol).to_string(),
-            bid: t["bid"].as_f64().unwrap_or(0.0),
-            ask: t["ask"].as_f64().unwrap_or(0.0),
-            last: t["last"].as_f64().unwrap_or(0.0),
-            volume: t["volume"].as_u64().unwrap_or(0),
-            time_msc: t["time_msc"].as_i64().unwrap_or(0),
-        })
-    }
-
-    fn rpc_trade(&mut self, payload: Value) -> PipeTradeResult {
-        match self.rpc_call(payload) {
-            Ok(v) => PipeTradeResult {
-                ok: v["ok"].as_bool().unwrap_or(false),
-                retcode: v["retcode"].as_i64().unwrap_or(0) as i32,
-                ret_comment: v["ret_comment"].as_str().unwrap_or("").to_string(),
-                error: v["error"].as_str().unwrap_or("").to_string(),
-                pos_id: v["pos_id"].as_i64().unwrap_or(0),
-                order: v["order"].as_i64().unwrap_or(0),
-                sl: v["sl"].as_f64().unwrap_or(0.0),
-                tp: v["tp"].as_f64().unwrap_or(0.0),
-                ..Default::default()
-            },
-            Err(e) => PipeTradeResult { error: e, ..Default::default() },
-        }
-    }
-}
-
-impl Drop for PythonPipeClient {
-    fn drop(&mut self) {
-        let _ = self.stdin.write_all(b"{\"op\":\"shutdown\"}\n");
-        let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Unified MT5 client: Native Rust Named Pipe (`DirectMt5Client`) or Python RPC fallback (`PythonPipeClient`).
+/// Native Rust Named Pipe MT5 client wrapper.
 pub enum AnyMt5Client {
     Rust(DirectMt5Client),
-    Python(PythonPipeClient),
 }
 
 impl AnyMt5Client {
     pub fn fetch_snapshot(
         &mut self,
     ) -> Result<(PipeAccountInfo, bool, Vec<PipePosition>, Vec<PipeOrder>), String> {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                let a = c.fetch_account_info()?;
-                let term = c.fetch_terminal_info()?;
-                let pos = c.fetch_positions_all()?;
-                let ord = c.fetch_orders_all()?;
-                Ok((a, term.trade_allowed, pos, ord))
-            }
-            AnyMt5Client::Python(p) => {
-                let (a, term, pos, ord) = p.snapshot()?;
-                Ok((a, term.trade_allowed, pos, ord))
-            }
-        }
+        let AnyMt5Client::Rust(c) = self;
+        let a = c.fetch_account_info()?;
+        let term = c.fetch_terminal_info()?;
+        let pos = c.fetch_positions_all()?;
+        let ord = c.fetch_orders_all()?;
+        Ok((a, term.trade_allowed, pos, ord))
     }
 
     pub fn fetch_positions_orders(&mut self) -> Result<(Vec<PipePosition>, Vec<PipeOrder>), String> {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                let pos = c.fetch_positions_all()?;
-                let ord = c.fetch_orders_all()?;
-                Ok((pos, ord))
-            }
-            AnyMt5Client::Python(p) => p.positions_orders(),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        let pos = c.fetch_positions_all()?;
+        let ord = c.fetch_orders_all()?;
+        Ok((pos, ord))
     }
 
     pub fn list_symbols(&mut self) -> Result<Vec<String>, String> {
-        match self {
-            AnyMt5Client::Rust(c) => c.list_symbols(),
-            AnyMt5Client::Python(p) => p.list_symbols(),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.list_symbols()
     }
 
     pub fn symbol_info(&mut self, symbol: &str) -> Result<PipeSymbolInfo, String> {
-        match self {
-            AnyMt5Client::Rust(c) => c.symbol_info(symbol),
-            AnyMt5Client::Python(p) => p.symbol_info(symbol),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.symbol_info(symbol)
     }
 
     #[allow(dead_code)]
     pub fn symbol_tick(&mut self, symbol: &str) -> Result<TickItem, String> {
-        match self {
-            AnyMt5Client::Rust(c) => c.symbol_tick(symbol),
-            AnyMt5Client::Python(p) => p.symbol_tick(symbol),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.symbol_tick(symbol)
     }
 
+    #[allow(dead_code)]
     pub fn copy_rates_from_pos(
         &mut self,
         symbol: &str,
@@ -2017,10 +2124,8 @@ impl AnyMt5Client {
         start_pos: u32,
         count: u32,
     ) -> Result<Vec<BarItem>, String> {
-        match self {
-            AnyMt5Client::Rust(c) => c.copy_rates_from_pos(symbol, tf_code, start_pos, count),
-            AnyMt5Client::Python(_) => Ok(Vec::new()),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.copy_rates_from_pos(symbol, tf_code, start_pos, count)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2035,22 +2140,8 @@ impl AnyMt5Client {
         magic: u64,
         comment: &str,
     ) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                c.open_market(symbol, pos_type, volume, sl, tp, deviation, magic, comment)
-            }
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "open_market",
-                "symbol": symbol,
-                "pos_type": pos_type,
-                "volume": volume,
-                "sl": sl,
-                "tp": tp,
-                "deviation": deviation,
-                "magic": magic,
-                "comment": comment,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.open_market(symbol, pos_type, volume, sl, tp, deviation, magic, comment)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2065,35 +2156,13 @@ impl AnyMt5Client {
         magic: u64,
         comment: &str,
     ) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                c.place_pending(symbol, ord_type, volume, price, sl, tp, magic, comment)
-            }
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "place_pending",
-                "symbol": symbol,
-                "ord_type": ord_type,
-                "volume": volume,
-                "price": price,
-                "sl": sl,
-                "tp": tp,
-                "magic": magic,
-                "comment": comment,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.place_pending(symbol, ord_type, volume, price, sl, tp, magic, comment)
     }
 
     pub fn modify_sltp(&mut self, position_ticket: i64, symbol: &str, sl: f64, tp: f64) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => c.modify_sltp(position_ticket, symbol, sl, tp),
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "modify_sltp",
-                "ticket": position_ticket,
-                "symbol": symbol,
-                "sl": sl,
-                "tp": tp,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.modify_sltp(position_ticket, symbol, sl, tp)
     }
 
     pub fn modify_sltp_with_digits(
@@ -2104,19 +2173,8 @@ impl AnyMt5Client {
         tp: f64,
         digits: i32,
     ) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                c.modify_sltp_with_digits(position_ticket, symbol, sl, tp, digits)
-            }
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "modify_sltp",
-                "ticket": position_ticket,
-                "symbol": symbol,
-                "sl": sl,
-                "tp": tp,
-                "digits": digits,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.modify_sltp_with_digits(position_ticket, symbol, sl, tp, digits)
     }
 
     pub fn modify_pending(
@@ -2127,17 +2185,8 @@ impl AnyMt5Client {
         sl: f64,
         tp: f64,
     ) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => c.modify_pending(order_ticket, symbol, price, sl, tp),
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "modify_pending",
-                "ticket": order_ticket,
-                "symbol": symbol,
-                "price": price,
-                "sl": sl,
-                "tp": tp,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.modify_pending(order_ticket, symbol, price, sl, tp)
     }
 
     pub fn modify_pending_with_digits(
@@ -2149,20 +2198,8 @@ impl AnyMt5Client {
         tp: f64,
         digits: i32,
     ) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                c.modify_pending_with_digits(order_ticket, symbol, price, sl, tp, digits)
-            }
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "modify_pending",
-                "ticket": order_ticket,
-                "symbol": symbol,
-                "price": price,
-                "sl": sl,
-                "tp": tp,
-                "digits": digits,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.modify_pending_with_digits(order_ticket, symbol, price, sl, tp, digits)
     }
 
     pub fn close_position(
@@ -2174,96 +2211,27 @@ impl AnyMt5Client {
         deviation: i32,
         magic: u64,
     ) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => {
-                c.close_position(position_ticket, symbol, pos_type, volume, deviation, magic)
-            }
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "close_position",
-                "ticket": position_ticket,
-                "symbol": symbol,
-                "pos_type": pos_type,
-                "volume": volume,
-                "deviation": deviation,
-                "magic": magic,
-            })),
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.close_position(position_ticket, symbol, pos_type, volume, deviation, magic)
     }
 
     pub fn cancel_pending(&mut self, order_ticket: i64) -> PipeTradeResult {
-        match self {
-            AnyMt5Client::Rust(c) => c.cancel_pending(order_ticket),
-            AnyMt5Client::Python(p) => p.rpc_trade(json!({
-                "op": "cancel_pending",
-                "ticket": order_ticket,
-            })),
-        }
-    }
-}
-
-/// Core bridge selection policy: try Rust Native first in `Auto`, falling back to Python on error.
-pub fn select_bridge<T, F1, F2, L>(
-    mode: BridgeMode,
-    mut try_rust: F1,
-    mut try_python: F2,
-    mut log: L,
-) -> Result<(T, ActiveBridge), String>
-where
-    F1: FnMut() -> Result<T, String>,
-    F2: FnMut() -> Result<T, String>,
-    L: FnMut(String),
-{
-    match mode {
-        BridgeMode::NativeBridge => {
-            log("Bridge mode NativeBridge: connecting native Rust named pipe...".to_string());
-            let v = try_rust()?;
-            Ok((v, ActiveBridge::Rust))
-        }
-        BridgeMode::PythonOnly => {
-            log("Bridge mode PythonOnly: connecting Python MetaTrader5 RPC...".to_string());
-            let v = try_python()?;
-            Ok((v, ActiveBridge::Python))
-        }
-        BridgeMode::Auto => {
-            log("Bridge mode Auto: probing native Rust named pipe...".to_string());
-            match try_rust() {
-                Ok(v) => Ok((v, ActiveBridge::Rust)),
-                Err(rust_err) => {
-                    log(format!(
-                        "Native Rust pipe failed ({rust_err}); falling back to Python MetaTrader5..."
-                    ));
-                    match try_python() {
-                        Ok(v) => Ok((v, ActiveBridge::PythonFallback)),
-                        Err(py_err) => Err(format!(
-                            "Rust pipe failed ({rust_err}); Python fallback failed ({py_err})"
-                        )),
-                    }
-                }
-            }
-        }
+        let AnyMt5Client::Rust(c) = self;
+        c.cancel_pending(order_ticket)
     }
 }
 
 pub fn connect_slot_with_fallback(
-    mode: BridgeMode,
+    _mode: BridgeMode,
     exe_path: &str,
     role: &str,
     timeout_ms: u64,
     log: &mut dyn FnMut(String),
 ) -> Result<(AnyMt5Client, ActiveBridge), String> {
-    select_bridge(
-        mode,
-        || {
-            let mut client = DirectMt5Client::connect_existing(exe_path, role, timeout_ms)?;
-            client.verify_health()?;
-            Ok(AnyMt5Client::Rust(client))
-        },
-        || {
-            let py = PythonPipeClient::connect(exe_path, timeout_ms)?;
-            Ok(AnyMt5Client::Python(py))
-        },
-        log,
-    )
+    log("Connecting native Rust named pipe...".to_string());
+    let mut client = DirectMt5Client::connect_existing(exe_path, role, timeout_ms)?;
+    client.verify_health()?;
+    Ok((AnyMt5Client::Rust(client), ActiveBridge::Rust))
 }
 
 #[cfg(windows)]
@@ -2291,55 +2259,6 @@ pub fn pipe_exists_in_namespace(_terminal_exe_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn select_bridge_tries_rust_first_and_falls_back_to_python() {
-        let mut logs = Vec::new();
-        let mut py_called = false;
-        let (val, active) = select_bridge(
-            BridgeMode::Auto,
-            || Ok("rust-ok"),
-            || {
-                py_called = true;
-                Ok("py-ok")
-            },
-            |m| logs.push(m),
-        )
-        .unwrap();
-        assert_eq!(val, "rust-ok");
-        assert_eq!(active, ActiveBridge::Rust);
-        assert!(!py_called);
-
-        logs.clear();
-        let (val2, active2) = select_bridge(
-            BridgeMode::Auto,
-            || Err("health failed".to_string()),
-            || Ok("py-fallback"),
-            |m| logs.push(m),
-        )
-        .unwrap();
-        assert_eq!(val2, "py-fallback");
-        assert_eq!(active2, ActiveBridge::PythonFallback);
-        assert!(logs.iter().any(|l| l.contains("falling back to Python")));
-
-        assert!(select_bridge::<&str, _, _, _>(
-            BridgeMode::NativeBridge,
-            || Err("no pipe".to_string()),
-            || panic!("Python must not be called in NativeBridge"),
-            |_| {},
-        )
-        .is_err());
-
-        let (val3, active3) = select_bridge(
-            BridgeMode::PythonOnly,
-            || panic!("Rust must not be called in PythonOnly"),
-            || Ok("py-only"),
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(val3, "py-only");
-        assert_eq!(active3, ActiveBridge::Python);
-    }
 
     #[test]
     fn sha256_and_pipe_name_match_mt5_format() {
@@ -2456,5 +2375,144 @@ mod tests {
         assert_eq!(strip_common_suffix("EURUSDm"), "EURUSD");
         assert_eq!(strip_common_suffix("İSTANBUL"), "İSTANBUL");
         assert_eq!(strip_common_suffix("İŞÇÖÜĞ.m"), "İŞÇÖÜĞ");
+    }
+
+    #[test]
+    #[ignore]
+    fn test_live_native_bridge_all_functions_btcusd() {
+        let terminals = crate::multi_account::copier::worker::discover_terminals();
+        let mut client_opt = None;
+        let mut chosen_exe = String::new();
+        for t in &terminals {
+            if pipe_exists_in_namespace(&t.exe_path) {
+                if let Ok(c) = DirectMt5Client::connect_existing(&t.exe_path, "LiveTest", 3000) {
+                    chosen_exe = t.exe_path.clone();
+                    client_opt = Some(c);
+                    break;
+                }
+            }
+        }
+        let mut c = client_opt.expect("Expected at least one free open MT5 terminal pipe");
+        println!("Connected NativeBridge to: {chosen_exe}");
+
+        c.verify_health().expect("verify_health");
+        let acct = c.fetch_account_info().expect("fetch_account_info");
+        let term = c.fetch_terminal_info().expect("fetch_terminal_info");
+        println!(
+            "Account login={}, company={}, trade_allowed={} (term={}), balance={:.2}",
+            acct.login, acct.company, acct.trade_allowed, term.trade_allowed, acct.balance
+        );
+        assert!(term.connected);
+        assert!(term.trade_allowed, "Algo Trading must be enabled for trade tests");
+        assert!(acct.trade_allowed, "Account trade_allowed must be true");
+
+        let syms = c.list_symbols().expect("list_symbols");
+        assert!(!syms.is_empty());
+        let btc = resolve_symbol_for_account("BTCUSD", &syms);
+        println!("Resolved BTCUSD -> {btc}");
+        c.symbol_select(&btc, true).expect("symbol_select");
+
+        let si = c.symbol_info(&btc).expect("symbol_info");
+        let tick = c.symbol_tick(&btc).expect("symbol_tick");
+        println!("Symbol info: digits={}, point={}, vol_min={}, bid={}, ask={}", si.digits, si.point, si.volume_min, tick.bid, tick.ask);
+        assert!(tick.bid > 0.0 && tick.ask > 0.0);
+
+        let (maj, bld) = c.version();
+        assert_eq!(maj, 5);
+        assert!(bld > 0);
+        assert_eq!(c.last_error().0, 0);
+
+        let sym_total = c.symbols_total().expect("symbols_total");
+        let pos_total = c.positions_total().expect("positions_total");
+        let ord_total = c.orders_total().expect("orders_total");
+        println!("version=({maj}, {bld}), totals: syms={sym_total}, pos={pos_total}, ord={ord_total}");
+
+        let rates = c.copy_rates_from_pos(&btc, timeframe_to_mt5_code("M1"), 0, 20).expect("copy_rates_from_pos");
+        println!("copy_rates_from_pos(M1, 20) -> {} bars, latest close={}", rates.len(), rates.last().map(|b| b.close).unwrap_or(0.0));
+        assert!(!rates.is_empty());
+
+        let last_t = rates.last().unwrap().time;
+        let first_t = rates.first().unwrap().time;
+        let rates_from = c.copy_rates_from(&btc, timeframe_to_mt5_code("M1"), last_t, 5).expect("copy_rates_from");
+        let rates_range = c.copy_rates_range(&btc, timeframe_to_mt5_code("M1"), first_t, last_t).expect("copy_rates_range");
+        assert_eq!(rates_from.len(), 5);
+        assert!(!rates_range.is_empty());
+
+        let est_margin = c.order_calc_margin(&btc, si.volume_min, tick.ask).expect("order_calc_margin");
+        let est_profit = c.order_calc_profit(&btc, true, si.volume_min, tick.ask, tick.ask + 100.0).expect("order_calc_profit");
+        let chk = c.order_check(&btc, si.volume_min, tick.ask).expect("order_check");
+        println!("order_calc_margin={est_margin:.2}, order_calc_profit(+100)={est_profit:.2}, order_check={} ({})", chk.retcode, chk.comment);
+        assert_eq!(chk.retcode, 0);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let deals = c.fetch_history_deals_limited(now - 7 * 86400, now + 3600, 50).expect("fetch_history_deals_limited");
+        let h_orders = c.fetch_history_orders_range(now - 7 * 86400, now + 3600).expect("fetch_history_orders_range");
+        let deals_tot = c.history_deals_total(now - 7 * 86400, now + 3600).expect("history_deals_total");
+        let orders_tot = c.history_orders_total(now - 7 * 86400, now + 3600).expect("history_orders_total");
+        println!("History (7d): {} deals (total={deals_tot}), {} orders (total={orders_tot})", deals.len(), h_orders.len());
+        if let Some(d0) = deals.first() {
+            assert!(c.fetch_history_deal_by_ticket(d0.ticket as i64).expect("deal_by_ticket").is_some());
+            assert!(!c.fetch_history_deals_by_position(now - 7 * 86400, now + 3600, d0.position_id).expect("deals_by_pos").is_empty());
+        }
+        if let Some(o0) = h_orders.first() {
+            assert!(c.fetch_history_order_by_ticket(o0.ticket as i64).expect("order_by_ticket").is_some());
+            if let Some(d0) = deals.first() {
+                let _ = c.fetch_history_orders_by_position(now - 7 * 86400, now + 3600, d0.position_id).expect("orders_by_pos");
+            }
+        }
+
+        // 1. Pending Buy Limit lifecycle (far below market so it does not fill)
+        let lim_p1 = round_to_digits(tick.bid * 0.50, si.digits);
+        let lim_sl1 = round_to_digits(tick.bid * 0.40, si.digits);
+        let lim_tp1 = round_to_digits(tick.bid * 0.70, si.digits);
+        let p_res = c.place_pending(&btc, ORDER_TYPE_BUY_LIMIT, si.volume_min, lim_p1, lim_sl1, lim_tp1, 0, "AMUI:TEST_LIM");
+        println!("place_pending -> ok={}, retcode={}, order={}, msg={}, err={}", p_res.ok, p_res.retcode, p_res.order, p_res.ret_comment, p_res.error);
+        assert!(p_res.ok, "place_pending failed: {:?}", p_res);
+
+        let orders = c.fetch_orders_all().expect("fetch_orders_all");
+        assert!(orders.iter().any(|o| o.ticket == p_res.order), "pending order not found in fetch_orders_all");
+        assert!(c.fetch_orders_by_symbol(&btc).expect("orders_by_sym").iter().any(|o| o.ticket == p_res.order));
+        assert!(c.fetch_order_by_ticket(p_res.order).expect("order_by_ticket").is_some());
+
+        let lim_p2 = round_to_digits(tick.bid * 0.52, si.digits);
+        let lim_sl2 = round_to_digits(tick.bid * 0.42, si.digits);
+        let lim_tp2 = round_to_digits(tick.bid * 0.72, si.digits);
+        let m_res = c.modify_pending(p_res.order, &btc, lim_p2, lim_sl2, lim_tp2);
+        println!("modify_pending -> ok={}, retcode={}, msg={}, err={}", m_res.ok, m_res.retcode, m_res.ret_comment, m_res.error);
+        assert!(m_res.ok, "modify_pending failed: {:?}", m_res);
+
+        let c_res = c.cancel_pending(p_res.order);
+        println!("cancel_pending -> ok={}, retcode={}, msg={}, err={}", c_res.ok, c_res.retcode, c_res.ret_comment, c_res.error);
+        assert!(c_res.ok, "cancel_pending failed: {:?}", c_res);
+        let orders_after = c.fetch_orders_all().expect("fetch_orders_all after cancel");
+        assert!(!orders_after.iter().any(|o| o.ticket == p_res.order), "cancelled order still present");
+
+        // 2. Market Buy + modify SL/TP + close lifecycle
+        let o_res = c.open_market(&btc, POS_TYPE_BUY, si.volume_min, 0.0, 0.0, 20, 0, "AMUI:TEST_MKT");
+        println!("open_market -> ok={}, retcode={}, order={}, deal={}, pos_id={}, msg={}, err={}", o_res.ok, o_res.retcode, o_res.order, o_res.deal, o_res.pos_id, o_res.ret_comment, o_res.error);
+        assert!(o_res.ok, "open_market failed: {:?}", o_res);
+
+        let pos_list = c.fetch_positions_by_symbol(&btc).expect("fetch_positions_by_symbol");
+        let pos = pos_list
+            .iter()
+            .find(|p| p.ticket == o_res.pos_id || p.comment == "AMUI:TEST_MKT" || p.ticket == o_res.order)
+            .or_else(|| pos_list.first())
+            .expect("opened position not found")
+            .clone();
+        let fetched_by_t = c.fetch_position_by_ticket(pos.ticket).expect("fetch_position_by_ticket");
+        assert!(fetched_by_t.is_some());
+
+        let mkt_sl = round_to_digits(pos.current_price * 0.80, si.digits);
+        let mkt_tp = round_to_digits(pos.current_price * 1.20, si.digits);
+        let sltp_res = c.modify_sltp(pos.ticket, &btc, mkt_sl, mkt_tp);
+        println!("modify_sltp -> ok={}, retcode={}, msg={}, err={}", sltp_res.ok, sltp_res.retcode, sltp_res.ret_comment, sltp_res.error);
+        assert!(sltp_res.ok, "modify_sltp failed: {:?}", sltp_res);
+
+        let close_res = c.close_position(pos.ticket, &btc, POS_TYPE_BUY, pos.volume, 20, 0);
+        println!("close_position -> ok={}, retcode={}, msg={}, err={}", close_res.ok, close_res.retcode, close_res.ret_comment, close_res.error);
+        assert!(close_res.ok, "close_position failed: {:?}", close_res);
     }
 }

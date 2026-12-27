@@ -438,7 +438,6 @@ pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
     painter: &egui::Painter,
@@ -448,6 +447,7 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
     symbol: &str,
     alarm_drag: Option<AlarmDragState>,
     hovered_alarm: Option<AlarmDragState>,
+    hovered_alarm_id: Option<u64>,
     min_p: f64,
     max_p: f64,
     digits: usize,
@@ -463,9 +463,32 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
             continue;
         }
         let active_drag = alarm_drag.filter(|ad| ad.alert_id == a.id);
-        let hovered = hovered_alarm.is_some_and(|ad| ad.alert_id == a.id);
+        let hovered = hovered_alarm.is_some_and(|ad| ad.alert_id == a.id)
+            || hovered_alarm_id == Some(a.id);
         let display_price = active_drag.map(|ad| ad.preview_price).unwrap_or(a.value);
         if display_price < min_p || display_price > max_p {
+            if hovered_alarm_id == Some(a.id) {
+                let above = display_price > max_p;
+                let arrow = if above { "▲" } else { "▼" };
+                let label = format!("{arrow} {}", fmt_price(display_price, digits));
+                let galley = plot_painter.layout_no_wrap(
+                    label,
+                    FontId::monospace(11.5),
+                    contrast_text(line_col),
+                );
+                let sz = galley.size() + egui::Vec2::new(10.0, 4.0);
+                let y = if above {
+                    plot_rect.min.y + 4.0
+                } else {
+                    plot_rect.max.y - sz.y - 4.0
+                };
+                let pill = Rect::from_min_size(
+                    Pos2::new((plot_rect.max.x - sz.x - 8.0).max(plot_rect.min.x + 4.0), y),
+                    sz,
+                );
+                plot_painter.rect_filled(pill, CornerRadius::same(4), line_col);
+                plot_painter.galley(pill.min + egui::Vec2::new(5.0, 2.0), galley, contrast_text(line_col));
+            }
             continue;
         }
         let y = price_to_y(display_price);
@@ -474,21 +497,27 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         } else {
             line_col.gamma_multiply(0.5)
         };
-        let thick = if active_drag.is_some() || hovered { width + 0.7 } else { width };
-        if display.show_line || active_drag.is_some() {
+        let thick = if active_drag.is_some() || hovered { width + 1.4 } else { width };
+        if display.show_line || active_drag.is_some() || hovered {
+            if hovered {
+                plot_painter.line_segment(
+                    [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
+                    Stroke::new(thick + 4.0, col.gamma_multiply(0.30)),
+                );
+            }
             draw_styled_hline(
                 plot_painter,
                 plot_rect.min.x,
                 plot_rect.max.x,
                 y,
                 Stroke::new(thick, col),
-                line_style,
+                if hovered { LineStyle::Solid } else { line_style },
             );
         }
 
         // Right-edge triangle pointing at the alarm price on the right axis.
-        let tri_len = if active_drag.is_some() || hovered { 12.0 } else { 10.0 };
-        let tri_half_h = if active_drag.is_some() || hovered { 6.5 } else { 5.5 };
+        let tri_len = if active_drag.is_some() || hovered { 13.0 } else { 10.0 };
+        let tri_half_h = if active_drag.is_some() || hovered { 7.0 } else { 5.5 };
         let tri_pts = vec![
             Pos2::new(plot_rect.max.x - 1.0, y),
             Pos2::new(plot_rect.max.x - 1.0 - tri_len, y - tri_half_h),
@@ -497,7 +526,7 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
         plot_painter.add(egui::Shape::convex_polygon(
             tri_pts,
             col,
-            Stroke::new(1.0, pal.chart_bg),
+            Stroke::new(if hovered { 1.5 } else { 1.0 }, pal.chart_bg),
         ));
 
         let badge_rect = Rect::from_min_max(
@@ -510,6 +539,14 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
             contrast_text(line_col).gamma_multiply(0.5)
         };
         painter.rect_filled(badge_rect, CornerRadius::same(3), col);
+        if hovered {
+            painter.rect_stroke(
+                badge_rect.expand(1.0),
+                CornerRadius::same(3),
+                Stroke::new(1.5, contrast_text(line_col)),
+                egui::StrokeKind::Outside,
+            );
+        }
         painter.text(
             badge_rect.center(),
             Align2::CENTER_CENTER,

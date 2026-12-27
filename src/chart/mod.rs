@@ -375,6 +375,7 @@ pub struct ChartParams<'a> {
     pub orders: &'a [OrderItem],
     pub history_deals: &'a [HistoryDealItem],
     pub alerts: &'a [PriceAlert],
+    pub hovered_alarm_id: Option<u64>,
     pub alarm_display: AlarmDisplay,
     pub synced_crosshair: Option<&'a SharedCrosshair>,
     pub chart_style: ChartStyle,

@@ -167,6 +167,118 @@ impl ChartPane {
 }
 
 impl AdvancedMetaApp {
+    /// Seeds `universal_drawings` from all loaded tabs/panes at startup and pushes
+    /// the unified per-symbol lists back out so every tab/layout starts in sync.
+    pub(super) fn init_universal_drawings(&mut self) {
+        let mut merged: HashMap<String, Vec<ChartDrawing>> = HashMap::new();
+        for pane in &self.panes {
+            for (sym, list) in &pane.chart_state.drawings.drawings_by_symbol {
+                if !list.is_empty() && !merged.contains_key(sym) {
+                    merged.insert(sym.clone(), list.clone());
+                }
+            }
+        }
+        for tab in &self.chart_tabs {
+            for pane in &tab.panes {
+                for (sym, list) in &pane.chart_state.drawings.drawings_by_symbol {
+                    if !list.is_empty() && !merged.contains_key(sym) {
+                        merged.insert(sym.clone(), list.clone());
+                    }
+                }
+            }
+        }
+        self.universal_drawings = merged;
+        let symbols: Vec<String> = self.universal_drawings.keys().cloned().collect();
+        for sym in symbols {
+            if let Some(list) = self.universal_drawings.get(&sym).cloned() {
+                self.sync_drawings_for_symbol(&sym, &list);
+            }
+        }
+    }
+
+    /// Universal drawing sync: updates the central per-symbol store and mirrors
+    /// `list` into every pane, cached layout, and chart tab across the app.
+    pub(super) fn sync_drawings_for_symbol(&mut self, symbol: &str, list: &[ChartDrawing]) {
+        if list.is_empty() {
+            self.universal_drawings.remove(symbol);
+        } else {
+            self.universal_drawings.insert(symbol.to_string(), list.to_vec());
+        }
+        let max_id = list.iter().map(|d| d.id).max();
+        let saved_list: Vec<SavedDrawing> = list
+            .iter()
+            .map(|d| SavedDrawing {
+                color: d.color.to_array(),
+                geometry: d.geometry.clone(),
+                group: d.group.clone(),
+                style: d.style,
+                visibility: d.visibility,
+            })
+            .collect();
+
+        let sync_pane = |pane: &mut ChartPane| {
+            if list.is_empty() {
+                pane.chart_state.drawings.drawings_by_symbol.remove(symbol);
+            } else {
+                pane.chart_state
+                    .drawings
+                    .drawings_by_symbol
+                    .insert(symbol.to_string(), list.to_vec());
+            }
+            if let Some(id) = max_id {
+                pane.chart_state.drawings.observe_external_id(id);
+            }
+            if pane.symbol == symbol {
+                if let Some(sel) = pane.chart_state.drawings.selected_id {
+                    if !list.iter().any(|d| d.id == sel) {
+                        pane.chart_state.drawings.selected_id = None;
+                    }
+                }
+            }
+        };
+
+        for pane in &mut self.panes {
+            sync_pane(pane);
+        }
+        for (_, cfgs) in &mut self.layout_pane_cache {
+            for cfg in cfgs {
+                if saved_list.is_empty() {
+                    cfg.drawings_by_symbol.remove(symbol);
+                } else {
+                    cfg.drawings_by_symbol.insert(symbol.to_string(), saved_list.clone());
+                }
+            }
+        }
+        for tab in &mut self.chart_tabs {
+            for pane in &mut tab.panes {
+                sync_pane(pane);
+            }
+            for (_, cfgs) in &mut tab.layout_pane_cache {
+                for cfg in cfgs {
+                    if saved_list.is_empty() {
+                        cfg.drawings_by_symbol.remove(symbol);
+                    } else {
+                        cfg.drawings_by_symbol.insert(symbol.to_string(), saved_list.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_universal_drawings_to_pane(&self, pane: &mut ChartPane) {
+        for (sym, list) in &self.universal_drawings {
+            if !list.is_empty() {
+                pane.chart_state
+                    .drawings
+                    .drawings_by_symbol
+                    .insert(sym.clone(), list.clone());
+                if let Some(max_id) = list.iter().map(|d| d.id).max() {
+                    pane.chart_state.drawings.observe_external_id(max_id);
+                }
+            }
+        }
+    }
+
     pub(super) fn sync_subscriptions(&mut self) {
         let mut syms = self.watchlist.clone();
         for pane in &self.panes {
@@ -478,7 +590,9 @@ impl AdvancedMetaApp {
                 .map(|p| {
                     let id = self.next_id;
                     self.next_id += 1;
-                    ChartPane::from_config(id, p)
+                    let mut pane = ChartPane::from_config(id, p);
+                    self.apply_universal_drawings_to_pane(&mut pane);
+                    pane
                 })
                 .collect();
             self.panes = panes;
@@ -532,6 +646,7 @@ impl AdvancedMetaApp {
                 pane.chart_state.drawings.select_tool(tool);
                 pane.chart_state.drawings.lock_tool = lock;
                 pane.chart_state.drawings.show_drawings = show_drawings;
+                self.apply_universal_drawings_to_pane(&mut pane);
                 self.panes.push(pane);
             }
             self.sync_subscriptions();
@@ -608,7 +723,8 @@ impl AdvancedMetaApp {
         let tf = self.active_timeframe();
         let id = self.next_id;
         self.next_id += 1;
-        let pane = ChartPane::new(id, sym.to_string(), tf);
+        let mut pane = ChartPane::new(id, sym.to_string(), tf);
+        self.apply_universal_drawings_to_pane(&mut pane);
         self.chart_tabs.push(new_tab_state(pane));
         let new_idx = self.chart_tabs.len() - 1;
         self.switch_chart_tab(new_idx);

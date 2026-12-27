@@ -1,4 +1,4 @@
-use crate::copy_trader::types::Language;
+use crate::multi_account::copier::types::Language;
 
 pub struct Strings {
     pub app_title: &'static str,

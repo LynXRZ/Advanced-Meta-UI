@@ -1,4 +1,4 @@
-use crate::copy_trader::types::{AccountInfo, DiscoveredTerminal, Order, Position, SymbolInfo, TerminalInfo};
+use crate::multi_account::copier::types::{AccountInfo, DiscoveredTerminal, Order, Position, SymbolInfo, TerminalInfo};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;

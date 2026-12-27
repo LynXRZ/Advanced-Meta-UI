@@ -190,8 +190,12 @@ pub struct PriceAlert {
     pub repeat_mode: AlarmRepeatMode,
     #[serde(default)]
     pub repeat_times: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub focus_chart: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for PriceAlert {
@@ -209,7 +213,7 @@ impl Default for PriceAlert {
             sound: crate::sound::AlarmSoundKind::Chime,
             repeat_mode: AlarmRepeatMode::Once,
             repeat_times: 1,
-            focus_chart: false,
+            focus_chart: true,
         }
     }
 }
@@ -340,7 +344,7 @@ impl Default for ToolboxUiState {
             alert_repeat_mode: AlarmRepeatMode::Once,
             alert_repeat_minutes: 5,
             alert_repeat_times: 1,
-            alert_focus_chart: false,
+            alert_focus_chart: true,
             article_filter: String::new(),
             codebase_category: "ALL".into(),
             codebase_filter: String::new(),

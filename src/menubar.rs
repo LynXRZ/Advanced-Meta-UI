@@ -436,13 +436,13 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                 }
             });
             ui.separator();
-            if check_btn(ui, state.chart_style == ChartStyle::Bars, m.charts_bar_chart, "Alt+1") {
+            if check_btn(ui, state.chart_style == ChartStyle::Bars, m.charts_bar_chart, "") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Bars));
             }
-            if check_btn(ui, state.chart_style == ChartStyle::Candlesticks, m.charts_candlesticks, "Alt+2") {
+            if check_btn(ui, state.chart_style == ChartStyle::Candlesticks, m.charts_candlesticks, "") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Candlesticks));
             }
-            if check_btn(ui, state.chart_style == ChartStyle::Line, m.charts_line_chart, "Alt+3") {
+            if check_btn(ui, state.chart_style == ChartStyle::Line, m.charts_line_chart, "") {
                 cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Line));
             }
             if check_btn(ui, state.chart_style == ChartStyle::Renko, m.charts_renko_chart, "") {

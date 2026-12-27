@@ -1751,6 +1751,7 @@ pub fn render_chart(
         params.symbol,
         state.alarm_drag,
         hovered_alarm_line,
+        params.hovered_alarm_id,
         min_p,
         max_p,
         params.digits,

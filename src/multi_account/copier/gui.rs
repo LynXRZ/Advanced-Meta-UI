@@ -1,12 +1,12 @@
 use eframe::egui;
-use crate::copy_trader::engine::CopierEngine;
-use crate::copy_trader::i18n::{tr, translate_row_status, translate_side, translate_status};
-use crate::copy_trader::mt5_pipe::connect_pair_with_fallback;
-use crate::copy_trader::types::{
+use crate::multi_account::copier::engine::CopierEngine;
+use crate::multi_account::copier::i18n::{tr, translate_row_status, translate_side, translate_status};
+use crate::multi_account::copier::mt5_pipe::connect_pair_with_fallback;
+use crate::multi_account::copier::types::{
     ActiveBridge, BridgeMode, CopierConfig, CopierSnapshotView, DiscoveredTerminal, Language,
     LotMode,
 };
-use crate::copy_trader::worker::discover_terminals;
+use crate::multi_account::copier::worker::discover_terminals;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -556,7 +556,7 @@ impl CopyTraderPanel {
             }) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    crate::copy_trader::notify::send_toast(
+                    crate::multi_account::copier::notify::send_toast(
                         "Copy Trader — Account Closed",
                         "Copy trader account is closed — paused until program opened.",
                     );
@@ -596,6 +596,10 @@ impl CopyTraderPanel {
             }
 
             let mut last_status_write = std::time::Instant::now() - Duration::from_secs(10);
+            let mut prev_status_text = String::new();
+            let mut prev_running = false;
+            let mut prev_master_pos = usize::MAX;
+            let mut prev_copied = usize::MAX;
             loop {
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
@@ -622,10 +626,21 @@ impl CopyTraderPanel {
                 engine.step();
                 let new_logs = engine.drain_logs();
                 for (title, body) in engine.drain_notifications() {
-                    crate::copy_trader::notify::send_toast(&title, &body);
+                    crate::multi_account::copier::notify::send_toast(&title, &body);
                 }
                 let mut view = engine.last_view.clone();
                 view.bridge_type = active_bridge;
+                let ui_changed = !new_logs.is_empty()
+                    || view.status_text != prev_status_text
+                    || view.running != prev_running
+                    || view.master_positions_count != prev_master_pos
+                    || view.active_copied_count != prev_copied;
+                if ui_changed {
+                    prev_status_text = view.status_text.clone();
+                    prev_running = view.running;
+                    prev_master_pos = view.master_positions_count;
+                    prev_copied = view.active_copied_count;
+                }
 
                 if let Ok(mut st) = shared.lock() {
                     st.view = view.clone();
@@ -666,7 +681,9 @@ impl CopyTraderPanel {
                     );
                 }
 
-                repaint_ctx.request_repaint();
+                if ui_changed {
+                    repaint_ctx.request_repaint();
+                }
                 thread::sleep(Duration::from_millis(poll_ms));
             }
         });
@@ -689,6 +706,8 @@ impl CopyTraderPanel {
     pub fn set_symbol_map(&mut self, map: std::collections::HashMap<String, String>) {
         if self.cfg.symbol_map != map {
             let was_running = self.is_running();
+            // Keep the text field in sync, else start() -> apply_text_fields() reverts the map and we restart every frame.
+            self.symbol_map_text = format_symbol_map(&map);
             self.cfg.symbol_map = map;
             if was_running {
                 self.stop();
@@ -700,9 +719,8 @@ impl CopyTraderPanel {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(RunnerCmd::Stop);
         }
-        if let Some(handle) = self.worker_thread.take() {
-            let _ = handle.join();
-        }
+        // Detach: the worker exits on its own after Stop; joining here froze the UI thread.
+        self.worker_thread.take();
         if let Ok(mut st) = self.shared.lock() {
             st.view.running = false;
             st.view.bridge_type = ActiveBridge::None;

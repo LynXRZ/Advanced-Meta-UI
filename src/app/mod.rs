@@ -120,6 +120,9 @@ pub struct AdvancedMetaApp {
 
     mt5_connected: bool,
     terminal_switching: bool,
+    mt5_wait_dismissed: bool,
+    mt5_startup_aot_active: bool,
+    mt5_startup_aot_deadline: Instant,
 
     hello: Option<HelloPayload>,
     account: Option<AccountPayload>,
@@ -141,6 +144,7 @@ pub struct AdvancedMetaApp {
     hover_popup_pane: Option<usize>,
     hover_popup_rect: Option<egui::Rect>,
     panes: Vec<ChartPane>,
+    universal_drawings: HashMap<String, Vec<crate::drawings::ChartDrawing>>,
     active_pane: usize,
     /// Per-layout saved pane configs (symbol/timeframe/view), restored when switching
     /// back to a layout that was already set up before, so layout switches don't
@@ -155,6 +159,8 @@ pub struct AdvancedMetaApp {
     /// was sent, so a lost/failed response doesn't permanently block a retry) --
     /// avoids spamming duplicate requests every frame while waiting on the response.
     symbol_spec_pending: HashMap<String, Instant>,
+    unavailable_symbols: std::collections::HashSet<String>,
+    symbol_scan_ui: SymbolScanUiState,
 
     positions: Vec<PositionItem>,
     orders: Vec<OrderItem>,
@@ -180,6 +186,7 @@ pub struct AdvancedMetaApp {
     app_logs: Vec<LogEntry>,
     mailbox: Vec<MailboxMessage>,
     alerts: Vec<PriceAlert>,
+    hovered_alarm_id: Option<u64>,
 
     chart_style: ChartStyle,
     renko_brick_size: f64,
@@ -225,7 +232,6 @@ pub struct AdvancedMetaApp {
     toolbox_height: f32,
     fullscreen: bool,
     show_about_modal: bool,
-    show_settings_modal: bool,
     last_seen_version: String,
     show_welcome_changelog: bool,
     welcome_step: WelcomeStep,
@@ -286,8 +292,8 @@ pub struct AdvancedMetaApp {
     auto_copy_enabled: bool,
     multi_account_order: Vec<String>,
     lock_account_order: bool,
-    copy_trader_panel: crate::copy_trader::gui::CopyTraderPanel,
-    extra_copiers: HashMap<String, crate::copy_trader::gui::CopyTraderPanel>,
+    copy_trader_panel: crate::multi_account::copier::gui::CopyTraderPanel,
+    extra_copiers: HashMap<String, crate::multi_account::copier::gui::CopyTraderPanel>,
 
     guardian_config: GuardianConfig,
     guardian_accounts: HashMap<String, bool>,
@@ -300,12 +306,13 @@ pub struct AdvancedMetaApp {
     /// native OS titlebar anymore, so the icon is drawn as part of the menu bar).
     titlebar_icon: Option<egui::TextureHandle>,
 
-    /// System tray icon, present only while Guardian is enabled (see `tray.rs`).
+    /// System tray icon, present while Guardian or Multi Accounts copy is active (see `tray.rs`).
     tray_icon: Option<tray_icon::TrayIcon>,
-    tray_show_item: Option<tray_icon::menu::MenuItem>,
-    tray_exit_item: Option<tray_icon::menu::MenuItem>,
-    /// Set by the tray menu's own "Exit" item to bypass the minimize-to-tray redirect
-    /// and let a pending `ViewportCommand::Close` actually close the app.
+    tray_menu_handles: Option<tray::TrayMenuHandles>,
+    tray_actions: Arc<std::sync::Mutex<Vec<tray::TrayMenuAction>>>,
+    show_tray_exit_warning: bool,
+    /// Set by the tray menu's own "Exit" item (after confirmation if active) to bypass
+    /// the minimize-to-tray redirect and let a pending `ViewportCommand::Close` quit.
     tray_allow_exit: Arc<AtomicBool>,
     tray_hidden: Arc<AtomicBool>,
     tray_was_maximized: Arc<AtomicBool>,
@@ -339,6 +346,19 @@ pub struct AdvancedMetaApp {
     /// attempt). Cleared once a frame reports no popup open anymore, i.e.
     /// once a selection is actually made.
     top_overlay_locked: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SymbolScanUiState {
+    pub(super) open: bool,
+    pub(super) missing_symbol: String,
+    pub(super) target_price: Option<f64>,
+    pub(super) confirmed_prompt: bool,
+    pub(super) scanning: bool,
+    pub(super) filter: String,
+    pub(super) selected_symbol: Option<String>,
+    pub(super) candidates: Vec<crate::protocol::BrokerSymbolCandidate>,
+    pub(super) error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,7 +444,7 @@ impl AdvancedMetaApp {
         // Built before `cfg`'s fields are moved into the app.
         let news = news::NewsState::new(&cfg);
 
-        let app = Self {
+        let mut app = Self {
             worker,
             multi_bridge,
             terminals,
@@ -447,6 +467,12 @@ impl AdvancedMetaApp {
             pair_match_ui: accounts::PairMatchUiState::default(),
             mt5_connected: false,
             terminal_switching: false,
+            mt5_wait_dismissed: false,
+            mt5_startup_aot_active: matches!(
+                cfg.bridge_mode,
+                crate::protocol::BridgeMode::NativeBridge
+            ),
+            mt5_startup_aot_deadline: Instant::now() + Duration::from_secs(45),
             hello: None,
             account: None,
             watchlist,
@@ -461,6 +487,7 @@ impl AdvancedMetaApp {
             chart_col_weights: chart_col_weights.clone(),
             hover_row_weights: chart_row_weights,
             hover_col_weights: chart_col_weights,
+            universal_drawings: HashMap::new(),
             last_hovered_pane: None,
             last_hover_anim_at: Instant::now(),
             hover_popup_pane: None,
@@ -472,6 +499,8 @@ impl AdvancedMetaApp {
             daily_ref_prices: HashMap::new(),
             symbol_specs: HashMap::new(),
             symbol_spec_pending: HashMap::new(),
+            unavailable_symbols: std::collections::HashSet::new(),
+            symbol_scan_ui: SymbolScanUiState::default(),
             positions: Vec::new(),
             orders: Vec::new(),
             exposure: Vec::new(),
@@ -493,6 +522,7 @@ impl AdvancedMetaApp {
             app_logs: Vec::new(),
             mailbox: Vec::new(),
             alerts,
+            hovered_alarm_id: None,
             chart_style: cfg.chart_style,
             renko_brick_size: cfg.renko_brick_size,
             show_grid: cfg.show_grid,
@@ -548,7 +578,6 @@ impl AdvancedMetaApp {
             top_bar_timeframes: cfg.top_bar_timeframes,
             timeframe_bar_mode: cfg.timeframe_bar_mode,
             tf_add_input: String::new(),
-            show_settings_modal: false,
             settings_tab: SettingsTab::General,
             focus_watchlist_filter: false,
             order_kind: cfg.order_kind,
@@ -591,7 +620,7 @@ impl AdvancedMetaApp {
             auto_copy_enabled: cfg.auto_copy_enabled,
             multi_account_order: cfg.multi_account_order,
             lock_account_order: cfg.lock_account_order,
-            copy_trader_panel: crate::copy_trader::gui::CopyTraderPanel::new(false),
+            copy_trader_panel: crate::multi_account::copier::gui::CopyTraderPanel::new(false),
             extra_copiers: HashMap::new(),
             guardian_config: cfg.guardian_config,
             guardian_accounts: cfg.guardian_accounts,
@@ -601,8 +630,9 @@ impl AdvancedMetaApp {
             news_state: news,
             titlebar_icon: None,
             tray_icon: None,
-            tray_show_item: None,
-            tray_exit_item: None,
+            tray_menu_handles: None,
+            tray_actions: Arc::new(std::sync::Mutex::new(Vec::new())),
+            show_tray_exit_warning: false,
             tray_allow_exit: Arc::new(AtomicBool::new(false)),
             tray_hidden: Arc::new(AtomicBool::new(false)),
             tray_was_maximized: Arc::new(AtomicBool::new(cfg.window_maximized)),
@@ -614,6 +644,7 @@ impl AdvancedMetaApp {
             top_overlay_grace_until: None,
             top_overlay_locked: false,
         };
+        app.init_universal_drawings();
         tray::start_single_instance_listener(
             cc.egui_ctx.clone(),
             Arc::clone(&app.tray_hwnd),
@@ -702,6 +733,9 @@ impl AdvancedMetaApp {
         if let Some(spec) = self.symbol_specs.get(symbol) {
             return Some(*spec);
         }
+        if self.unavailable_symbols.contains(symbol) {
+            return None;
+        }
         let stale = self
             .symbol_spec_pending
             .get(symbol)
@@ -755,6 +789,7 @@ impl eframe::App for AdvancedMetaApp {
         let pal = self.palette();
 
         self.render_top_toolbar(ui);
+        self.hovered_alarm_id = None;
         self.render_right_rail_and_drawer(ui, &pal, &all_symbols);
         self.render_drawing_toolbar_panel(ui, &pal);
         self.render_status_bar(ui, &pal);
@@ -792,11 +827,13 @@ impl eframe::App for AdvancedMetaApp {
         self.render_restricted_warning(&ctx);
         self.render_algo_trading_warning(&ctx);
         self.render_about_modal(&ctx);
+        self.render_mt5_connecting_popup(&ctx, &pal);
         self.render_welcome_changelog_modal(&ctx, &pal);
-        self.render_settings_window(&ctx);
         self.render_restricted_disclaimer(&ctx);
         self.render_faster_meta_copy_warning(&ctx);
         self.render_pair_match_window(&ctx, &pal);
+        self.render_symbol_scan_window(&ctx, &pal);
+        self.render_tray_exit_warning(&ctx, &pal);
         self.render_symbol_search(&ctx, &all_symbols, &pal);
         self.render_timeframe_search(&ctx, &pal);
         if let Some(sym) = self.pending_focus_alarm_symbol.take() {

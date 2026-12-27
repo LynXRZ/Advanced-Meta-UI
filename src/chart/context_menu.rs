@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::drawings::{
-    build_setup_orders, trade_setup_summary, DrawingGeometry, DrawingTool, RiskMode,
+    build_setup_orders, trade_setup_summary, DrawingGeometry, DrawingTool, PlannedOrder, RiskMode,
     SetupOrderType, TfRange, TimeframeVisibility, ToolDrawingDefaults,
 };
 use crate::i18n::{
@@ -130,8 +130,46 @@ pub(crate) fn show_chart_context_menu(
             ui.separator();
         }
         if let Some(p) = hover_price {
+            let ref_price = params
+                .latest_tick
+                .map(|t| 0.5 * (t.bid + t.ask))
+                .filter(|&x| x.is_finite() && x > 0.0)
+                .or_else(|| params.bars.last().map(|b| b.close))
+                .unwrap_or(p);
+            let is_buy = p <= ref_price;
+            let side = if is_buy { "BUY" } else { "SELL" };
+            let lots = state.quick_order.lots.max(0.01);
+            let price_txt = fmt_price(p, params.digits);
+            let limit_lbl = match lang {
+                Language::English => {
+                    if is_buy {
+                        format!("Enter Buy Limit {lots:.2} @ {price_txt}")
+                    } else {
+                        format!("Enter Sell Limit {lots:.2} @ {price_txt}")
+                    }
+                }
+                Language::Turkish => {
+                    if is_buy {
+                        format!("Buy Limit Gir {lots:.2} @ {price_txt}")
+                    } else {
+                        format!("Sell Limit Gir {lots:.2} @ {price_txt}")
+                    }
+                }
+            };
+            if ui.button(limit_lbl).clicked() {
+                out.place_setup_orders.push(PlannedOrder {
+                    symbol: params.symbol.to_string(),
+                    side,
+                    order_kind: "LIMIT",
+                    volume: lots,
+                    price: p,
+                    sl: 0.0,
+                    tp: 0.0,
+                });
+                ui.close();
+            }
             if ui
-                .button(add_alarm_at_label(lang, &fmt_price(p, params.digits)))
+                .button(add_alarm_at_label(lang, &price_txt))
                 .clicked()
             {
                 out.add_alert = Some(p);

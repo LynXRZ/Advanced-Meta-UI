@@ -2,36 +2,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum BridgeMode {
-    /// Try Rust Native named pipe first (verified via health check); fall back to Python MT5 RPC on error.
-    Auto,
-    /// Require the native named-pipe bridge only (default).
+    /// Native Rust named-pipe bridge to MetaTrader 5.
     #[default]
-    #[serde(alias = "RustOnly", alias = "rust_only")]
+    #[serde(alias = "RustOnly", alias = "rust_only", alias = "Auto", alias = "PythonOnly")]
     NativeBridge,
-    /// Force Python MetaTrader5 bridge only.
-    PythonOnly,
 }
 
 impl BridgeMode {
-    pub const ALL: [BridgeMode; 3] = [
-        BridgeMode::Auto,
-        BridgeMode::NativeBridge,
-        BridgeMode::PythonOnly,
-    ];
+    #[allow(dead_code)]
+    pub const ALL: [BridgeMode; 1] = [BridgeMode::NativeBridge];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            BridgeMode::Auto => "Auto (NativeBridge -> Python Fallback)",
             BridgeMode::NativeBridge => "NativeBridge",
-            BridgeMode::PythonOnly => "Python",
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            BridgeMode::Auto => "Auto",
             BridgeMode::NativeBridge => "NativeBridge",
-            BridgeMode::PythonOnly => "Python",
         }
     }
 }
@@ -41,17 +31,14 @@ pub enum ActiveBridge {
     #[default]
     None,
     Rust,
-    Python,
-    PythonFallback,
 }
 
 impl ActiveBridge {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             ActiveBridge::None => "Offline",
-            ActiveBridge::Rust => "Rust (Native)",
-            ActiveBridge::Python => "Python",
-            ActiveBridge::PythonFallback => "Python (Fallback)",
+            ActiveBridge::Rust => "Online",
         }
     }
 }
@@ -723,6 +710,27 @@ pub enum DriverEvent {
         symbol: String,
         ref_price: f64,
     },
+    /// Symbol does not exist / has no info on the active broker (e.g. status=-4).
+    SymbolUnavailable {
+        symbol: String,
+    },
+    /// Result of scanning the active broker's symbols to find a replacement for a missing symbol.
+    BrokerSymbolScanResult {
+        missing_symbol: String,
+        target_price: Option<f64>,
+        candidates: Vec<BrokerSymbolCandidate>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokerSymbolCandidate {
+    pub symbol: String,
+    pub bid: f64,
+    pub ask: f64,
+    pub digits: i32,
+    pub price_diff_pct: Option<f64>,
+    pub name_score: f32,
 }
 
 /// Previous completed D1 close, or today's D1 open when it is the only bar.
@@ -819,6 +827,10 @@ pub enum DriverCommand {
         request_id: String,
         symbol: String,
     },
+    ScanBrokerSymbols {
+        missing_symbol: String,
+        target_price: Option<f64>,
+    },
 }
 
 #[cfg(test)]
@@ -829,6 +841,8 @@ mod tests {
         assert_eq!(BridgeMode::default(), BridgeMode::NativeBridge);
         let m: BridgeMode = serde_json::from_str("\"RustOnly\"").unwrap();
         assert_eq!(m, BridgeMode::NativeBridge);
+        let m2: BridgeMode = serde_json::from_str("\"PythonOnly\"").unwrap();
+        assert_eq!(m2, BridgeMode::NativeBridge);
     }
 
     use super::*;

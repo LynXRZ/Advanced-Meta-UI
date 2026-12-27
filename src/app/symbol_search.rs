@@ -154,7 +154,6 @@ impl AdvancedMetaApp {
         if self.symbol_search.is_some()
             || self.timeframe_search.is_some()
             || self.show_about_modal
-            || self.show_settings_modal
             || self.show_order_window
             || egui::Popup::is_any_open(ctx)
         {

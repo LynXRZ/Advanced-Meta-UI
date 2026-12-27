@@ -1,8 +1,8 @@
-use crate::copy_trader::types::{
+use crate::multi_account::copier::types::{
     AccountInfo, ActiveBridge, BridgeMode, CopierConfig, Order, Position, SymbolInfo, TerminalInfo,
     POS_TYPE_BUY,
 };
-use crate::copy_trader::worker::{
+use crate::multi_account::copier::worker::{
     resolve_worker_script, Mt5Worker, SnapshotResponse, SubprocessMt5Worker, TradeResult,
 };
 use std::thread;
@@ -1776,7 +1776,7 @@ mod tests {
     #[test]
     #[ignore]
     fn test_live_mt5_pipes_readonly() {
-        let terminals = crate::copy_trader::worker::discover_terminals();
+        let terminals = crate::multi_account::copier::worker::discover_terminals();
         println!("Discovered {} terminals", terminals.len());
         let mut workers = Vec::new();
         for t in &terminals {

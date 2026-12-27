@@ -1,10 +1,10 @@
-use crate::copy_trader::types::{
+use crate::multi_account::copier::types::{
     AccountInfo, CopierConfig, CopierSnapshotView, LotMode, OrdMapRecord, Order, PosMapRecord,
     Position, PositionViewRow, SymbolInfo, MARGIN_MODE_HEDGING, ORD_TYPE_BUY_LIMIT,
     ORD_TYPE_BUY_STOP, ORD_TYPE_SELL_LIMIT, ORD_TYPE_SELL_STOP, POS_TYPE_BUY, STATE_ACTIVE,
     STATE_IGNORED,
 };
-use crate::copy_trader::worker::{Mt5Worker, TradeResult};
+use crate::multi_account::copier::worker::{Mt5Worker, TradeResult};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1368,8 +1368,10 @@ impl<W: Mt5Worker> CopierEngine<W> {
 
         let mut status_text = if self.master_login == self.copier_login {
             "ERROR: Master and Copier are on the same login!".to_string()
-        } else if !c_snap.terminal.trade_allowed || !c_snap.account.trade_allowed {
+        } else if !c_snap.terminal.trade_allowed {
             "WARNING: Algo Trading is disabled in Copier MT5!".to_string()
+        } else if !c_snap.account.trade_allowed {
+            "WARNING: Broker trading disabled on Copier account!".to_string()
         } else if self.paused_new_entries {
             "PAUSED (New entries paused; closes/SL still synced)".to_string()
         } else {
@@ -1492,8 +1494,8 @@ impl<W: Mt5Worker> CopierEngine<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::copy_trader::types::TerminalInfo;
-    use crate::copy_trader::worker::SnapshotResponse;
+    use crate::multi_account::copier::types::TerminalInfo;
+    use crate::multi_account::copier::worker::SnapshotResponse;
 
     struct MockWorker {
         account: AccountInfo,

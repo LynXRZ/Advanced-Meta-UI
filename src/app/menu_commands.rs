@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use crate::chart::ChartStyle;
+use crate::chart::ChartLayout;
 use crate::config::RightDrawerTab;
 use crate::menubar::MenuCommand;
 
@@ -353,7 +353,7 @@ impl AdvancedMetaApp {
                 self.focus_watchlist_filter = true;
             }
             MenuCommand::SetTheme(theme) => self.set_theme(theme, ctx),
-            MenuCommand::OpenSettings => self.show_settings_modal = true,
+            MenuCommand::OpenSettings => self.open_settings_drawer(),
             MenuCommand::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
@@ -506,7 +506,6 @@ impl AdvancedMetaApp {
                 || self.show_algo_trading_warning
                 || self.show_restricted_warning
                 || self.show_order_window
-                || self.show_settings_modal
                 || self.show_about_modal
                 || self.show_welcome_changelog)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -520,8 +519,6 @@ impl AdvancedMetaApp {
                 self.show_restricted_warning = false;
             } else if self.show_order_window {
                 self.show_order_window = false;
-            } else if self.show_settings_modal {
-                self.show_settings_modal = false;
             } else if self.show_about_modal {
                 self.show_about_modal = false;
             } else if self.show_welcome_changelog {
@@ -543,6 +540,7 @@ impl AdvancedMetaApp {
             return;
         }
         let mut cmd: Option<MenuCommand> = None;
+        let mut chart_count: Option<usize> = None;
         ctx.input(|i| {
             if i.key_pressed(egui::Key::F11) {
                 cmd = Some(MenuCommand::ToggleFullscreen);
@@ -564,16 +562,30 @@ impl AdvancedMetaApp {
                 cmd = Some(MenuCommand::FocusSymbols);
             } else if i.modifiers.ctrl && i.key_pressed(egui::Key::L) {
                 cmd = Some(MenuCommand::ToggleVolume);
-            } else if i.modifiers.alt && i.key_pressed(egui::Key::Num1) {
-                cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Bars));
-            } else if i.modifiers.alt && i.key_pressed(egui::Key::Num2) {
-                cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Candlesticks));
-            } else if i.modifiers.alt && i.key_pressed(egui::Key::Num3) {
-                cmd = Some(MenuCommand::SetChartStyle(ChartStyle::Line));
+            } else if i.modifiers.alt && !i.modifiers.ctrl {
+                const ALT_LAYOUT_KEYS: [(egui::Key, usize); 8] = [
+                    (egui::Key::Num1, 1),
+                    (egui::Key::Num2, 2),
+                    (egui::Key::Num3, 3),
+                    (egui::Key::Num4, 4),
+                    (egui::Key::Num5, 5),
+                    (egui::Key::Num6, 6),
+                    (egui::Key::Num7, 7),
+                    (egui::Key::Num8, 8),
+                ];
+                for (key, count) in ALT_LAYOUT_KEYS {
+                    if i.key_pressed(key) {
+                        chart_count = Some(count);
+                        break;
+                    }
+                }
             } else if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
                 cmd = Some(MenuCommand::ZoomIn);
             }
         });
+        if let Some(count) = chart_count {
+            self.set_chart_layout(ChartLayout::for_count(count));
+        }
         let tab_dir = ctx.input_mut(|i| {
             if i.consume_key(
                 egui::Modifiers::CTRL | egui::Modifiers::SHIFT,

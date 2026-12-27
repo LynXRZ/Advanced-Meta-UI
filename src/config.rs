@@ -25,6 +25,7 @@ pub enum RightDrawerTab {
     Guardian,
     Agenda,
     News,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]

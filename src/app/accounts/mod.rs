@@ -11,25 +11,16 @@ use crate::i18n::{
     terminal_label_masked, terminal_label_with_login,
 };
 use crate::multi_account::{BroadcastLotMode, MultiCommand};
-use crate::protocol::{ActiveBridge, BridgeMode, DriverCommand};
+use crate::protocol::{BridgeMode, DriverCommand};
 use crate::theme::ThemePalette;
 
 use super::AdvancedMetaApp;
 
-#[derive(Default)]
-pub(super) struct PairMatchUiState {
-    pub open: bool,
-    pub exe_a: String,
-    pub exe_b: String,
-    pub scanning: bool,
-    pub error: Option<String>,
-    pub filter: String,
-    pub candidates: Vec<crate::multi_account::PairMatchCandidate>,
-    pub last_price_refresh: Option<std::time::Instant>,
-    pub saved_notice: Option<String>,
-}
+mod pair_match_ui;
+pub(super) use pair_match_ui::PairMatchUiState;
 
 impl AdvancedMetaApp {
+    #[allow(dead_code)]
     pub(super) fn apply_bridge_mode(&mut self, mode: BridgeMode) {
         if self.bridge_mode == mode {
             return;
@@ -352,6 +343,7 @@ impl AdvancedMetaApp {
         self.selected_terminal = path.clone();
         self.mt5_connected = false;
         self.terminal_switching = true;
+        self.mt5_wait_dismissed = false;
         for pane in &mut self.panes {
             pane.bars.clear();
             pane.magnifier_bars.clear();
@@ -488,7 +480,12 @@ impl AdvancedMetaApp {
                 continue;
             }
             if let Some(acct) = &slot.account {
-                if !(slot.terminal_trade_allowed && acct.trade_allowed) {
+                // Skip accounts still logging into the trade server (login == 0),
+                // where `acct.trade_allowed` is temporarily false during MT5 boot.
+                if acct.login <= 0 {
+                    continue;
+                }
+                if !slot.terminal_trade_allowed {
                     disabled.push(terminal_display_label(lang, &slot.label, idx, hidden));
                 }
             }
@@ -496,13 +493,30 @@ impl AdvancedMetaApp {
         disabled
     }
 
+    fn slot_login_for(&self, exe: &str) -> i64 {
+        self.multi_slots
+            .iter()
+            .find(|s| s.connected && s.exe_path.eq_ignore_ascii_case(exe))
+            .and_then(|s| s.account.as_ref().map(|a| a.login))
+            .unwrap_or(0)
+    }
+
     fn build_symbol_map_for_pair(
         saved: &[crate::multi_account::SavedPairMatch],
         master_exe: &str,
+        master_login: i64,
         slave_exe: &str,
+        slave_login: i64,
     ) -> std::collections::HashMap<String, String> {
         let mut map = std::collections::HashMap::new();
         for m in saved {
+            if !m.verification_hash.is_empty()
+                && master_login > 0
+                && slave_login > 0
+                && !crate::multi_account::is_pair_match_verified(m, master_login, slave_login)
+            {
+                continue;
+            }
             if m.exe_a.eq_ignore_ascii_case(master_exe) && m.exe_b.eq_ignore_ascii_case(slave_exe) {
                 map.insert(m.sym_a.clone(), m.sym_b.clone());
             } else if m.exe_b.eq_ignore_ascii_case(master_exe)
@@ -514,311 +528,38 @@ impl AdvancedMetaApp {
         map
     }
 
-    pub(super) fn render_pair_match_window(
-        &mut self,
-        ctx: &egui::Context,
-        pal: &crate::theme::ThemePalette,
-    ) {
-        if !self.pair_match_ui.open {
-            return;
-        }
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
-        let title = if tr {
-            "Parite Eşleştirme Sistemi"
-        } else {
-            "Pair Matching System"
-        };
-
-        if self.pair_match_ui.exe_a.is_empty() {
-            let p_exe = self.active_terminal_exe();
-            if !p_exe.is_empty() {
-                self.pair_match_ui.exe_a = p_exe;
-            } else if let Some(first) = self.multi_slots.first() {
-                self.pair_match_ui.exe_a = first.exe_path.clone();
+    fn replace_missing_symbol(&mut self, old_sym: &str, new_sym: &str) {
+        self.unavailable_symbols.remove(old_sym);
+        self.unavailable_symbols.remove(new_sym);
+        self.symbol_spec_pending.remove(old_sym);
+        for w in &mut self.watchlist {
+            if w == old_sym {
+                *w = new_sym.to_string();
             }
         }
-        if self.pair_match_ui.exe_b.is_empty() {
-            if let Some(other) = self
-                .multi_slots
-                .iter()
-                .find(|s| !s.exe_path.eq_ignore_ascii_case(&self.pair_match_ui.exe_a))
-            {
-                self.pair_match_ui.exe_b = other.exe_path.clone();
+        let mut to_reload = Vec::new();
+        for (idx, pane) in self.panes.iter_mut().enumerate() {
+            if pane.symbol == old_sym {
+                pane.symbol = new_sym.to_string();
+                pane.bars.clear();
+                pane.bars_error = None;
+                pane.pending_bars_req = None;
+                pane.has_more_history = true;
+                to_reload.push(idx);
             }
         }
-
-        if !self.pair_match_ui.scanning
-            && !self.pair_match_ui.candidates.is_empty()
-            && self
-                .pair_match_ui
-                .last_price_refresh
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(700))
-        {
-            self.pair_match_ui.last_price_refresh = Some(std::time::Instant::now());
-            let pairs: Vec<(String, String)> = self
-                .pair_match_ui
-                .candidates
-                .iter()
-                .take(80)
-                .map(|c| (c.sym_a.clone(), c.sym_b.clone()))
-                .collect();
-            self.multi_bridge
-                .send(MultiCommand::RefreshPairMatchPrices {
-                    exe_a: self.pair_match_ui.exe_a.clone(),
-                    exe_b: self.pair_match_ui.exe_b.clone(),
-                    pairs,
-                });
-        }
-
-        let mut open = self.pair_match_ui.open;
-        let mut do_scan = false;
-        let mut do_save = false;
-        let slot_choices: Vec<(String, String, bool)> = self
-            .multi_slots
-            .iter()
-            .enumerate()
-            .map(|(idx, s)| {
-                let lbl = terminal_display_label(
-                    self.language,
-                    &s.label,
-                    idx,
-                    self.hide_sensitive_info,
-                );
-                (s.exe_path.clone(), lbl, s.connected)
-            })
-            .collect();
-
-        let label_for = |exe: &str| -> String {
-            slot_choices
-                .iter()
-                .find(|(p, _, _)| p.eq_ignore_ascii_case(exe))
-                .map(|(_, lbl, conn)| {
-                    if *conn {
-                        lbl.clone()
-                    } else {
-                        format!("{lbl} (offline)")
-                    }
-                })
-                .unwrap_or_else(|| exe.to_string())
-        };
-
-        egui::Window::new(title)
-            .id(egui::Id::unique("pair_matching_system_window"))
-            .order(egui::Order::Foreground)
-            .title_bar(false)
-            .open(&mut open)
-            .default_size([660.0, 480.0])
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .show(ctx, |ui| {
-                let mut bar_open = true;
-                super::modal_title_bar(ui, title, &mut bar_open);
-                if !bar_open {
-                    self.pair_match_ui.open = false;
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label(if tr { "Hesap A:" } else { "Account A:" });
-                    egui::ComboBox::from_id_salt("pair_match_acct_a")
-                        .width(170.0)
-                        .selected_text(label_for(&self.pair_match_ui.exe_a))
-                        .show_ui(ui, |ui| {
-                            for (exe, lbl, conn) in &slot_choices {
-                                let txt = if *conn {
-                                    lbl.clone()
-                                } else {
-                                    format!("{lbl} (offline)")
-                                };
-                                ui.selectable_value(
-                                    &mut self.pair_match_ui.exe_a,
-                                    exe.clone(),
-                                    txt,
-                                );
-                            }
-                        });
-
-                    ui.label(if tr { "Hesap B:" } else { "Account B:" });
-                    egui::ComboBox::from_id_salt("pair_match_acct_b")
-                        .width(170.0)
-                        .selected_text(label_for(&self.pair_match_ui.exe_b))
-                        .show_ui(ui, |ui| {
-                            for (exe, lbl, conn) in &slot_choices {
-                                let txt = if *conn {
-                                    lbl.clone()
-                                } else {
-                                    format!("{lbl} (offline)")
-                                };
-                                ui.selectable_value(
-                                    &mut self.pair_match_ui.exe_b,
-                                    exe.clone(),
-                                    txt,
-                                );
-                            }
-                        });
-
-                    let scan_lbl = if self.pair_match_ui.scanning {
-                        if tr { "Taranıyor..." } else { "Scanning..." }
-                    } else if tr {
-                        "Tara"
-                    } else {
-                        "Scan"
-                    };
-                    if ui
-                        .add_enabled(!self.pair_match_ui.scanning, egui::Button::new(scan_lbl))
-                        .clicked()
-                    {
-                        do_scan = true;
-                    }
-                });
-
-                if let Some(err) = &self.pair_match_ui.error {
-                    ui.colored_label(pal.err_fg, err);
-                }
-                if let Some(notice) = &self.pair_match_ui.saved_notice {
-                    ui.colored_label(pal.ok_fg, notice);
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label(if tr { "Filtre:" } else { "Filter:" });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.pair_match_ui.filter)
-                            .hint_text("NAS100 / USTEC / EURUSD...")
-                            .desired_width(220.0),
-                    );
-                    let confirmed_cnt = self
-                        .pair_match_ui
-                        .candidates
-                        .iter()
-                        .filter(|c| c.confirmed)
-                        .count();
-                    ui.weak(if tr {
-                        format!(
-                            "{} aday • {} onaylı • {} kayıtlı",
-                            self.pair_match_ui.candidates.len(),
-                            confirmed_cnt,
-                            self.saved_pair_matches.len()
-                        )
-                    } else {
-                        format!(
-                            "{} candidates • {} confirmed • {} saved",
-                            self.pair_match_ui.candidates.len(),
-                            confirmed_cnt,
-                            self.saved_pair_matches.len()
-                        )
-                    });
-                });
-                ui.separator();
-
-                let q = self.pair_match_ui.filter.trim().to_lowercase();
-                egui::ScrollArea::vertical()
-                    .max_height(310.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Grid::new("pair_match_grid")
-                            .striped(true)
-                            .num_columns(6)
-                            .spacing([12.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.strong(if tr { "Onay" } else { "Match" });
-                                ui.strong(if tr { "Sembol A" } else { "Symbol A" });
-                                ui.strong(if tr { "Canlı Fiyat A" } else { "Live Price A" });
-                                ui.strong(if tr { "Sembol B" } else { "Symbol B" });
-                                ui.strong(if tr { "Canlı Fiyat B" } else { "Live Price B" });
-                                ui.strong(if tr { "Benzerlik" } else { "Similarity" });
-                                ui.end_row();
-
-                                for cand in &mut self.pair_match_ui.candidates {
-                                    if !q.is_empty()
-                                        && !cand.sym_a.to_lowercase().contains(&q)
-                                        && !cand.sym_b.to_lowercase().contains(&q)
-                                    {
-                                        continue;
-                                    }
-                                    ui.checkbox(&mut cand.confirmed, "");
-                                    ui.monospace(&cand.sym_a);
-                                    ui.monospace(format!("{:.5} / {:.5}", cand.bid_a, cand.ask_a));
-                                    ui.monospace(&cand.sym_b);
-                                    ui.monospace(format!("{:.5} / {:.5}", cand.bid_b, cand.ask_b));
-                                    let sim_txt = match cand.bar_similarity {
-                                        Some(s) => format!(
-                                            "{:.0}% (Δ{:.2}%)",
-                                            s * 100.0,
-                                            cand.price_diff_pct * 100.0
-                                        ),
-                                        None => format!("Δ{:.2}%", cand.price_diff_pct * 100.0),
-                                    };
-                                    let sim_col = if cand.bar_similarity.is_some_and(|s| s >= 0.85) {
-                                        pal.ok_fg
-                                    } else {
-                                        pal.warn_fg
-                                    };
-                                    ui.colored_label(sim_col, sim_txt);
-                                    ui.end_row();
-                                }
-                            });
-                    });
-
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let save_lbl = if tr {
-                        "Eşleşmeleri Kaydet"
-                    } else {
-                        "Save Matches"
-                    };
-                    if ui
-                        .add_enabled(
-                            !self.pair_match_ui.candidates.is_empty(),
-                            egui::Button::new(save_lbl),
-                        )
-                        .clicked()
-                    {
-                        do_save = true;
-                    }
-                    let close_lbl = if tr { "Kapat" } else { "Close" };
-                    if ui.button(close_lbl).clicked() {
-                        self.pair_match_ui.open = false;
-                    }
-                });
-            });
-
-        if !open {
-            self.pair_match_ui.open = false;
-        }
-        if do_scan {
-            self.pair_match_ui.scanning = true;
-            self.pair_match_ui.error = None;
-            self.pair_match_ui.saved_notice = None;
-            self.multi_bridge.send(MultiCommand::ScanPairMatches {
-                exe_a: self.pair_match_ui.exe_a.clone(),
-                exe_b: self.pair_match_ui.exe_b.clone(),
-            });
-        }
-        if do_save {
-            let ea = self.pair_match_ui.exe_a.clone();
-            let eb = self.pair_match_ui.exe_b.clone();
-            self.saved_pair_matches.retain(|m| {
-                !((m.exe_a.eq_ignore_ascii_case(&ea) && m.exe_b.eq_ignore_ascii_case(&eb))
-                    || (m.exe_b.eq_ignore_ascii_case(&ea) && m.exe_a.eq_ignore_ascii_case(&eb)))
-            });
-            for c in &self.pair_match_ui.candidates {
-                if c.confirmed {
-                    self.saved_pair_matches.push(crate::multi_account::SavedPairMatch {
-                        exe_a: ea.clone(),
-                        exe_b: eb.clone(),
-                        sym_a: c.sym_a.clone(),
-                        sym_b: c.sym_b.clone(),
-                        similarity: c.bar_similarity.unwrap_or(1.0),
-                    });
+        for tab in &mut self.chart_tabs {
+            for pane in &mut tab.panes {
+                if pane.symbol == old_sym {
+                    pane.symbol = new_sym.to_string();
+                    pane.bars.clear();
+                    pane.bars_error = None;
                 }
             }
-            crate::multi_account::save_pair_matches(&self.saved_pair_matches);
-            self.multi_bridge
-                .send(MultiCommand::SetPairMatches(self.saved_pair_matches.clone()));
-            self.pair_match_ui.saved_notice = Some(if tr {
-                "Eşleşmeler pair_matches.json dosyasına kaydedildi.".into()
-            } else {
-                "Saved matches to pair_matches.json.".into()
-            });
+        }
+        self.sync_subscriptions();
+        for idx in to_reload {
+            self.request_pane_bars(idx, 0);
         }
     }
 
@@ -903,11 +644,53 @@ impl AdvancedMetaApp {
             .then(|| self.s().settings.restricted_warning.to_string());
         self.copy_trader_panel
             .set_poll_interval_ms(if self.faster_meta_copy { 15 } else { 100 });
+        let master_login = self.slot_login_for(&primary_exe);
+        if self.multi_copy_enabled && master_login > 0 {
+            for slave_exe in &slaves {
+                let slave_login = self.slot_login_for(slave_exe);
+                if slave_login <= 0 {
+                    continue;
+                }
+                let pair_hash =
+                    crate::multi_account::compute_account_pair_hash(master_login, slave_login);
+                if !self.pair_match_ui.auto_scanned_hashes.contains(&pair_hash)
+                    && !crate::multi_account::has_verified_matches_for_accounts(
+                        &self.saved_pair_matches,
+                        &primary_exe,
+                        master_login,
+                        slave_exe,
+                        slave_login,
+                    )
+                {
+                    self.pair_match_ui.auto_scanned_hashes.insert(pair_hash);
+                    self.pair_match_ui.auto_scan_queue.push_back((
+                        primary_exe.clone(),
+                        slave_exe.clone(),
+                        master_login,
+                        slave_login,
+                    ));
+                }
+            }
+        }
+        if !self.pair_match_ui.scanning && self.pair_match_ui.auto_scan_active.is_none() {
+            if let Some((ea, eb, la, lb)) = self.pair_match_ui.auto_scan_queue.pop_front() {
+                self.pair_match_ui.scanning = true;
+                self.pair_match_ui.auto_scan_active = Some((ea.clone(), eb.clone(), la, lb));
+                self.multi_bridge.send(MultiCommand::ScanPairMatches {
+                    exe_a: ea,
+                    exe_b: eb,
+                });
+            }
+        }
+
         if let Some(first_slave) = slaves.first() {
+            let slave_login = self.slot_login_for(first_slave);
             let smap = Self::build_symbol_map_for_pair(
                 &self.saved_pair_matches,
                 &primary_exe,
+                master_login,
                 first_slave,
+                slave_login,
             );
             self.copy_trader_panel.set_symbol_map(smap);
         }
@@ -932,16 +715,19 @@ impl AdvancedMetaApp {
                 }
             });
             for slave_exe in extra_keys {
-                let panel = self
-                    .extra_copiers
-                    .entry(slave_exe.clone())
-                    .or_insert_with(|| crate::copy_trader::gui::CopyTraderPanel::new(false));
-                panel.sync_as_slave(&primary_exe, &slave_exe, &self.copy_trader_panel);
+                let slave_login = self.slot_login_for(&slave_exe);
                 let smap = Self::build_symbol_map_for_pair(
                     &self.saved_pair_matches,
                     &primary_exe,
+                    master_login,
                     &slave_exe,
+                    slave_login,
                 );
+                let panel = self
+                    .extra_copiers
+                    .entry(slave_exe.clone())
+                    .or_insert_with(|| crate::multi_account::copier::gui::CopyTraderPanel::new(false));
+                panel.sync_as_slave(&primary_exe, &slave_exe, &self.copy_trader_panel);
                 panel.set_symbol_map(smap);
                 if !panel.is_running() {
                     panel.start(ctx);
@@ -994,14 +780,6 @@ impl AdvancedMetaApp {
             &pal,
         );
         ui.separator();
-        let pm_lbl = match lang {
-            crate::i18n::Language::English => "Pair Matching System",
-            crate::i18n::Language::Turkish => "Parite Eşleştirme Sistemi",
-        };
-        if ui.button(pm_lbl).clicked() {
-            self.pair_match_ui.open = true;
-            self.pair_match_ui.saved_notice = None;
-        }
         self.render_trade_match_panel(ui, "tm_accounts", false);
         let algo_disabled = self.accounts_with_algo_trading_disabled();
         if !algo_disabled.is_empty() {
@@ -1130,21 +908,81 @@ impl AdvancedMetaApp {
                 }
             }
         });
+        let pm_lbl = match lang {
+            crate::i18n::Language::English => "Symbol Matching System",
+            crate::i18n::Language::Turkish => "Sembol Eşleştirme Sistemi",
+        };
+        let tr = matches!(lang, crate::i18n::Language::Turkish);
         ui.horizontal(|ui| {
-            ui.small(s.accounts.bridge_label);
-            let mut next_mode = None;
-            for mode in BridgeMode::ALL {
-                if ui
-                    .selectable_label(self.bridge_mode == mode, mode.short_label())
-                    .on_hover_text(mode.label())
-                    .clicked()
-                {
-                    next_mode = Some(mode);
+            if ui.button(pm_lbl).clicked() {
+                self.pair_match_ui.open = true;
+                self.pair_match_ui.saved_notice = None;
+            }
+            if self.pair_match_ui.auto_scan_active.is_some() {
+                let msg = self
+                    .pair_match_ui
+                    .auto_scan_progress
+                    .as_deref()
+                    .unwrap_or(if tr {
+                        "Otomatik taranıyor..."
+                    } else {
+                        "Auto-scanning..."
+                    });
+                ui.small(RichText::new(msg).color(pal.warn_fg));
+            } else {
+                let p_exe = self.active_terminal_exe();
+                let m_login = self.slot_login_for(&p_exe);
+                if m_login > 0 {
+                    let mut total_slaves = 0usize;
+                    let mut verified_slaves = 0usize;
+                    for slot in &self.multi_slots {
+                        if slot.connected
+                            && !slot.exe_path.eq_ignore_ascii_case(&p_exe)
+                            && self.multi_enabled.get(&slot.exe_path).copied().unwrap_or(true)
+                        {
+                            let s_login = slot.account.as_ref().map(|a| a.login).unwrap_or(0);
+                            if s_login > 0 {
+                                total_slaves += 1;
+                                if crate::multi_account::has_verified_matches_for_accounts(
+                                    &self.saved_pair_matches,
+                                    &p_exe,
+                                    m_login,
+                                    &slot.exe_path,
+                                    s_login,
+                                ) {
+                                    verified_slaves += 1;
+                                }
+                            }
+                        }
+                    }
+                    if total_slaves > 0 {
+                        let total_accts = total_slaves + 1;
+                        let verified_accts = if verified_slaves > 0 {
+                            verified_slaves + 1
+                        } else {
+                            0
+                        };
+                        let all_ok = verified_slaves == total_slaves;
+                        let col = if all_ok { pal.ok_fg } else { pal.warn_fg };
+                        let txt = if tr {
+                            format!("{verified_accts}/{total_accts} hesap doğrulandı")
+                        } else {
+                            format!("{verified_accts}/{total_accts} accounts verified")
+                        };
+                        ui.small(RichText::new(txt).color(col));
+                    }
                 }
             }
-            if let Some(m) = next_mode {
-                self.apply_bridge_mode(m);
-            }
+        });
+        ui.horizontal(|ui| {
+            ui.small(s.accounts.bridge_label);
+            let tr = matches!(lang, crate::i18n::Language::Turkish);
+            let (col, txt) = if self.mt5_connected {
+                (pal.ok_fg, if tr { "Çevrimiçi" } else { "Online" })
+            } else {
+                (pal.err_fg, if tr { "Çevrimdışı" } else { "Offline" })
+            };
+            ui.colored_label(col, RichText::new(txt).strong());
         });
         ui.separator();
 
@@ -1282,12 +1120,7 @@ impl AdvancedMetaApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let (col, txt) = if slot.connected {
-                                        let c = if slot.active_bridge == ActiveBridge::PythonFallback {
-                                            pal.warn_fg
-                                        } else {
-                                            pal.ok_fg
-                                        };
-                                        (c, slot.active_bridge.label())
+                                        (pal.ok_fg, slot.active_bridge.label())
                                     } else {
                                         (pal.muted_fg, s.accounts.offline_badge)
                                     };
@@ -1536,10 +1369,10 @@ mod tests {
         m.insert("C:/a/terminal64.exe".to_string(), true);
         m.insert("C:/b/terminal64.exe".to_string(), false);
         let (on, _) = effective_sync_config(true, false, &m);
-        let got = crate::worker::startup_launch_exes(BridgeMode::Auto, "c:/A/terminal64.exe", &on);
+        let got = crate::worker::startup_launch_exes(BridgeMode::NativeBridge, "c:/A/terminal64.exe", &on);
         assert_eq!(got, vec!["c:/A/terminal64.exe"]); // enabled dup of main collapsed, disabled skipped
         let (off, _) = effective_sync_config(false, false, &m);
-        assert!(crate::worker::startup_launch_exes(BridgeMode::Auto, "", &off).is_empty());
+        assert!(crate::worker::startup_launch_exes(BridgeMode::NativeBridge, "", &off).is_empty());
     }
 
     #[test]

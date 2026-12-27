@@ -26,6 +26,7 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) orders: &'a [OrderItem],
     pub(super) history_deals: &'a [HistoryDealItem],
     pub(super) alerts: &'a [PriceAlert],
+    pub(super) hovered_alarm_id: Option<u64>,
     pub(super) alarm_display: crate::toolbox::AlarmDisplay,
     pub(super) synced_crosshair: Option<&'a SharedCrosshair>,
     pub(super) ticks: &'a HashMap<String, TickItem>,
@@ -194,18 +195,12 @@ impl AdvancedMetaApp {
             });
         {
             let updated = self.active_pane().chart_state.drawings.drawings_for(&active_sym).to_vec();
-            for p in &mut self.panes {
-                if p.symbol == active_sym && p.chart_state.drawings.drawings_for(&active_sym).len() != updated.len() {
-                    p.chart_state
-                        .drawings
-                        .drawings_by_symbol
-                        .insert(active_sym.clone(), updated.clone());
-                    if let Some(sel) = p.chart_state.drawings.selected_id {
-                        if !updated.iter().any(|d| d.id == sel) {
-                            p.chart_state.drawings.selected_id = None;
-                        }
-                    }
-                }
+            let differs = self
+                .universal_drawings
+                .get(&active_sym)
+                .map_or(!updated.is_empty(), |u| u.len() != updated.len());
+            if differs {
+                self.sync_drawings_for_symbol(&active_sym, &updated);
             }
         }
         if let Some(tool) = next_tool {
@@ -340,19 +335,7 @@ impl AdvancedMetaApp {
 
         if cleared {
             let updated = self.active_pane().chart_state.drawings.drawings_for(&active_sym).to_vec();
-            for p in &mut self.panes {
-                if p.symbol == active_sym {
-                    p.chart_state
-                        .drawings
-                        .drawings_by_symbol
-                        .insert(active_sym.clone(), updated.clone());
-                    if let Some(sel) = p.chart_state.drawings.selected_id {
-                        if !updated.iter().any(|d| d.id == sel) {
-                            p.chart_state.drawings.selected_id = None;
-                        }
-                    }
-                }
-            }
+            self.sync_drawings_for_symbol(&active_sym, &updated);
         }
         if let Some(tool) = next_tool {
             for pane in &mut self.panes {
@@ -708,7 +691,6 @@ impl AdvancedMetaApp {
         let grid_pointer_pos = if over_other_window { None } else { pointer_pos };
         let modal_open = self.show_about_modal
             || self.show_welcome_changelog
-            || self.show_settings_modal
             || self.show_order_window
             || self.show_restricted_warning
             || self.show_restricted_disclaimer
@@ -909,6 +891,7 @@ impl AdvancedMetaApp {
             orders: &self.orders,
             history_deals: &self.history_deals,
             alerts: &self.alerts,
+            hovered_alarm_id: self.hovered_alarm_id,
             alarm_display: self.alarm_display,
             synced_crosshair: self.shared_crosshair.as_ref(),
             ticks: &self.ticks,
@@ -1138,23 +1121,7 @@ impl AdvancedMetaApp {
             ui.ctx().request_repaint();
         }
         if let Some((symbol, list)) = drawing_sync {
-            let max_id = list.iter().map(|d| d.id).max();
-            for pane in &mut self.panes {
-                if pane.symbol == symbol {
-                    pane.chart_state
-                        .drawings
-                        .drawings_by_symbol
-                        .insert(symbol.clone(), list.clone());
-                    if let Some(id) = max_id {
-                        pane.chart_state.drawings.observe_external_id(id);
-                    }
-                    if let Some(sel) = pane.chart_state.drawings.selected_id {
-                        if !list.iter().any(|d| d.id == sel) {
-                            pane.chart_state.drawings.selected_id = None;
-                        }
-                    }
-                }
-            }
+            self.sync_drawings_for_symbol(&symbol, &list);
         }
 
         let clicked_pane = acts.clicked_pane;
@@ -1196,9 +1163,8 @@ impl AdvancedMetaApp {
         if let Some(idx) = clicked_pane {
             self.active_pane = idx.min(self.panes.len().saturating_sub(1));
         }
-        if let Some(idx) = open_settings_pane {
-            self.active_pane = idx.min(self.panes.len().saturating_sub(1));
-            self.show_settings_modal = true;
+        if open_settings_pane.is_some() {
+            self.open_settings_drawer();
         }
         if let Some(idx) = open_order_pane {
             self.active_pane = idx.min(self.panes.len().saturating_sub(1));
@@ -1769,6 +1735,7 @@ fn render_chart_pane_cell(
                                 orders: shared.orders,
                                 history_deals: shared.history_deals,
                                 alerts: shared.alerts,
+                                hovered_alarm_id: shared.hovered_alarm_id,
                                 alarm_display: shared.alarm_display,
                                 synced_crosshair: shared.synced_crosshair,
                                 chart_style: shared.chart_style,

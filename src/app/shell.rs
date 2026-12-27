@@ -5,7 +5,6 @@ use eframe::egui::{self, Color32, Stroke};
 use crate::chart::{ChartLayout, ChartStyle};
 use crate::config::{ChartHoverStyle, FontPreset, RightDrawerTab};
 use crate::i18n::{status_balance_line, status_pl_line, Language};
-use crate::protocol::BridgeMode;
 use crate::theme::{
     apply_fonts, apply_native_window_theme, apply_theme, save_theme,AppTheme, CustomThemeConfig, LineStyle,
     ThemePalette,
@@ -73,8 +72,21 @@ impl AdvancedMetaApp {
         let hwnd = self.tray_hwnd.load(std::sync::atomic::Ordering::SeqCst);
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         let mut settings = self.overlay_settings();
-        let apply = self.overlay_focus.update(&mut settings, focused);
+        let mut apply = self.overlay_focus.update(&mut settings, focused);
         self.set_overlay_settings(settings);
+        if self.mt5_startup_aot_active {
+            let multi_ready = !self.multi_slots.is_empty()
+                && self.multi_slots.iter().all(|slot| {
+                    let enabled = self.multi_enabled.get(&slot.exe_path).copied().unwrap_or(true);
+                    !enabled || slot.connected
+                });
+            let timed_out = Instant::now() >= self.mt5_startup_aot_deadline;
+            if (self.mt5_connected && multi_ready) || timed_out {
+                self.mt5_startup_aot_active = false;
+            } else {
+                apply.on = true;
+            }
+        }
         let changed = self.last_applied_overlay != Some(apply);
         super::tray::apply_window_overlay_style(ctx, hwnd, apply.on, apply.opacity, apply.click_through, changed);
         self.last_applied_overlay = Some(apply);
@@ -418,6 +430,7 @@ impl AdvancedMetaApp {
                             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
                             RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
                             RightDrawerTab::News => s.shell.drawer_news_title,
+                            RightDrawerTab::Settings => s.settings.window_title,
                             RightDrawerTab::None => "",
                         };
                         ui.strong(title);
@@ -448,6 +461,7 @@ impl AdvancedMetaApp {
                         RightDrawerTab::Guardian => self.render_right_guardian(ui),
                         RightDrawerTab::Agenda => self.render_right_agenda(ui),
                         RightDrawerTab::News => self.render_right_news(ui),
+                        RightDrawerTab::Settings => self.render_right_settings(ui),
                         RightDrawerTab::None => {}
                     }
                 });
@@ -699,19 +713,33 @@ impl AdvancedMetaApp {
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.add_space(4.0);
+            let settings_active = self.right_drawer == RightDrawerTab::Settings
+                || self.right_overlay_tab == Some(RightDrawerTab::Settings);
             let settings_resp = draw_right_rail_button(
                 ui,
-                self.show_settings_modal,
+                settings_active,
                 pal,
                 egui::include_image!("../../assets/icons/settings.svg"),
                 None,
             )
             .on_hover_text(s.settings.window_title);
+            if settings_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Settings);
+            }
             if settings_resp.clicked() {
-                self.show_settings_modal = !self.show_settings_modal;
+                self.handle_right_rail_click(RightDrawerTab::Settings, docked);
             }
         });
         hovered_tab
+    }
+
+    pub(super) fn open_settings_drawer(&mut self) {
+        if self.wide_mode && self.wide_mode_hide_right && self.right_drawer == RightDrawerTab::None {
+            self.right_overlay_tab = Some(RightDrawerTab::Settings);
+            self.right_overlay_locked = true;
+        } else {
+            self.right_drawer = RightDrawerTab::Settings;
+        }
     }
 
     /// Click handling for a single rail icon. When `docked` (something is
@@ -879,6 +907,7 @@ impl AdvancedMetaApp {
             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
             RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
             RightDrawerTab::News => s.shell.drawer_news_title,
+            RightDrawerTab::Settings => s.settings.window_title,
             RightDrawerTab::None => "",
         };
         let locked = self.right_overlay_locked;
@@ -923,6 +952,7 @@ impl AdvancedMetaApp {
                     RightDrawerTab::Guardian => self.render_right_guardian(ui),
                     RightDrawerTab::Agenda => self.render_right_agenda(ui),
                     RightDrawerTab::News => self.render_right_news(ui),
+                    RightDrawerTab::Settings => self.render_right_settings(ui),
                     RightDrawerTab::None => {}
                 }
             },
@@ -1116,6 +1146,110 @@ impl AdvancedMetaApp {
             });
         if !open {
             self.show_about_modal = false;
+        }
+    }
+
+    pub(super) fn render_mt5_connecting_popup(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &ThemePalette,
+    ) {
+        if self.mt5_connected || self.mt5_wait_dismissed || self.show_welcome_changelog {
+            return;
+        }
+        let tr = matches!(self.language, Language::Turkish);
+        let target_exe = crate::worker::resolve_rust_target_exe(&self.selected_terminal, &self.terminals);
+        let pipe_open = !target_exe.is_empty() && crate::mt5_pipe::pipe_exists_in_namespace(&target_exe);
+        let title = if tr {
+            "MetaTrader 5 Bağlantısı"
+        } else {
+            "MetaTrader 5 Status"
+        };
+        let (headline, detail) = if pipe_open || self.terminal_switching {
+            if tr {
+                (
+                    "MetaTrader 5 hazırlanıyor...",
+                    "Terminal başlatılıyor ve piyasa verileri hazırlanıyor.",
+                )
+            } else {
+                (
+                    "Getting ready MetaTrader 5...",
+                    "Initializing terminal and preparing market data.",
+                )
+            }
+        } else if tr {
+            (
+                "MetaTrader 5 çalışmıyor — hazırlanıyor...",
+                "MetaTrader 5 henüz çalışmıyor veya başlatılıyor.",
+            )
+        } else {
+            (
+                "MetaTrader 5 is not running — getting ready...",
+                "MetaTrader 5 is not running yet or is still starting up.",
+            )
+        };
+
+        let mut open = true;
+        egui::Window::new(title)
+            .id(egui::Id::NULL.with("mt5_connecting_popup"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .auto_sized()
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                super::modal_title_bar(ui, title, &mut open);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    // Rotating circle spinner.
+                    let (spin_rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(28.0), egui::Sense::hover());
+                    let center = spin_rect.center();
+                    let radius = 11.0;
+                    let t = ui.input(|i| i.time) as f32;
+                    let start = t * 4.5;
+                    let sweep = std::f32::consts::PI * 1.35;
+                    let segs = 20;
+                    let pts: Vec<egui::Pos2> = (0..=segs)
+                        .map(|k| {
+                            let a = start + sweep * (k as f32 / segs as f32);
+                            egui::Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                        })
+                        .collect();
+                    ui.painter().circle_stroke(
+                        center,
+                        radius,
+                        Stroke::new(2.5, pal.muted_fg.gamma_multiply(0.25)),
+                    );
+                    ui.painter()
+                        .add(egui::Shape::line(pts, Stroke::new(2.5, pal.accent)));
+                    ctx.request_repaint_after(Duration::from_millis(33));
+
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(headline).strong());
+                        ui.small(egui::RichText::new(detail).color(pal.muted_fg));
+                    });
+                });
+                if !pipe_open && !target_exe.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let btn_lbl = if tr {
+                            "MetaTrader 5'i Başlat"
+                        } else {
+                            "Launch MetaTrader 5"
+                        };
+                        if ui.button(btn_lbl).clicked() {
+                            crate::worker::relaunch_mt5(&target_exe);
+                        }
+                    });
+                }
+                ui.add_space(2.0);
+            });
+        if !open {
+            self.mt5_wait_dismissed = true;
         }
     }
 
@@ -1343,40 +1477,31 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
         });
     }
 
-    pub(super) fn render_settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_settings_modal {
-            return;
-        }
-        let mut open = true;
+    pub(super) fn render_right_settings(&mut self, ui: &mut egui::Ui) {
         let mut chosen_theme: Option<AppTheme> = None;
         let mut chosen_language: Option<Language> = None;
-        let mut chosen_bridge_mode: Option<BridgeMode> = None;
         let s = self.s();
-        egui::Window::new(s.settings.window_title)
-            .id(egui::Id::NULL.with("settings_modal"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .show(ctx, |ui| {
-                super::modal_title_bar(ui, s.settings.window_title, &mut open);
-                ui.horizontal(|ui| {
-                    for tab in SettingsTab::ALL {
-                        let lbl = match tab {
-                            SettingsTab::General => s.settings.tab_general,
-                            SettingsTab::Theme => s.settings.tab_theme,
-                            SettingsTab::Chart => s.settings.tab_chart,
-                            SettingsTab::Workspace => s.settings.tab_workspace,
-                            SettingsTab::Connection => s.settings.tab_connection,
-                        };
-                        if ui.selectable_label(self.settings_tab == tab, lbl).clicked() {
-                            self.settings_tab = tab;
-                        }
-                    }
-                });
-                ui.separator();
-                ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for tab in SettingsTab::ALL {
+                let lbl = match tab {
+                    SettingsTab::General => s.settings.tab_general,
+                    SettingsTab::Theme => s.settings.tab_theme,
+                    SettingsTab::Chart => s.settings.tab_chart,
+                    SettingsTab::Workspace => s.settings.tab_workspace,
+                    SettingsTab::Connection => s.settings.tab_connection,
+                };
+                if ui.selectable_label(self.settings_tab == tab, lbl).clicked() {
+                    self.settings_tab = tab;
+                }
+            }
+        });
+        ui.separator();
+        ui.add_space(4.0);
 
+        egui::ScrollArea::vertical()
+            .id_salt("right_settings_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 match self.settings_tab {
                     SettingsTab::General => {
                         ui.strong(s.settings.theme_heading);
@@ -1738,36 +1863,32 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                         });
                     }
                     SettingsTab::Connection => {
-                        ui.strong(s.settings.bridge_engine_heading);
-                        ui.add_space(4.0);
-                        for mode in BridgeMode::ALL {
-                            if ui
-                                .radio(self.bridge_mode == mode, mode.label())
-                                .clicked()
-                            {
-                                chosen_bridge_mode = Some(mode);
+                        let tr = matches!(self.language, Language::Turkish);
+                        let pal = self.palette();
+                        ui.horizontal(|ui| {
+                            ui.strong(self.s().accounts.bridge_label);
+                            let (col, txt) = if self.mt5_connected {
+                                (pal.ok_fg, if tr { "Çevrimiçi" } else { "Online" })
+                            } else {
+                                (pal.err_fg, if tr { "Çevrimdışı" } else { "Offline" })
+                            };
+                            ui.colored_label(col, egui::RichText::new(txt).strong());
+                        });
+                        if let Some(h) = &self.hello {
+                            if !self.hide_sensitive_info && !h.broker.is_empty() {
+                                ui.small(format!("{} | {}", h.broker, h.server));
                             }
                         }
-                        ui.small(crate::i18n::settings_active_bridge_line(
-                            self.language,
-                            self.active_primary_bridge.label(),
-                        ));
                     }
                 }
             });
 
         if let Some(theme) = chosen_theme {
-            self.set_theme(theme, ctx);
+            self.set_theme(theme, ui.ctx());
         }
         if let Some(lang) = chosen_language {
             self.language = lang;
             self.refresh_tray_language();
-        }
-        if let Some(mode) = chosen_bridge_mode {
-            self.apply_bridge_mode(mode);
-        }
-        if !open {
-            self.show_settings_modal = false;
         }
     }
 }

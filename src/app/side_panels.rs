@@ -697,14 +697,23 @@ impl AdvancedMetaApp {
             );
 
             let tr = lang == crate::i18n::Language::Turkish;
+            let priority_roman = |p: u8| match p {
+                1 => "I",
+                2 => "II",
+                3 => "III",
+                _ => "II",
+            };
+            let priority_color = |p: u8| match p {
+                1 => pal.err_fg,
+                2 => Color32::from_rgb(245, 140, 30),
+                _ => Color32::from_rgb(230, 200, 60),
+            };
             ui.horizontal(|ui| {
                 ui.small(if tr { "Öncelik:" } else { "Priority:" });
                 for p in [1u8, 2, 3] {
-                    let lbl = format!("P{p}");
-                    if ui
-                        .selectable_label(self.toolbox_state.alert_priority == p, lbl)
-                        .clicked()
-                    {
+                    let selected = self.toolbox_state.alert_priority == p;
+                    let lbl = RichText::new(priority_roman(p)).strong().color(priority_color(p));
+                    if ui.selectable_label(selected, lbl).clicked() {
                         self.toolbox_state.alert_priority = p;
                         self.toolbox_state.alert_sound =
                             crate::sound::AlarmSoundKind::default_for_priority(p);
@@ -769,11 +778,7 @@ impl AdvancedMetaApp {
             });
             ui.checkbox(
                 &mut self.toolbox_state.alert_focus_chart,
-                if tr {
-                    "Tetiklenince öne getir & grafiği aç"
-                } else {
-                    "Bring to front & open chart on trigger"
-                },
+                if tr { "Öne Getir" } else { "Bring to front" },
             );
 
             if ui
@@ -869,133 +874,151 @@ impl AdvancedMetaApp {
 
         let mut alerts_modified = false;
         let tr = lang == crate::i18n::Language::Turkish;
+        let priority_roman = |p: u8| match p {
+            1 => "I",
+            2 => "II",
+            3 => "III",
+            _ => "II",
+        };
+        let priority_color = |p: u8| match p {
+            1 => pal.err_fg,
+            2 => Color32::from_rgb(245, 140, 30),
+            _ => Color32::from_rgb(230, 200, 60),
+        };
         egui::ScrollArea::vertical()
             .id_salt("right_alarms_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for a in &mut self.alerts {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let p_col = match a.priority {
-                                3 => pal.err_fg,
-                                1 => pal.accent,
-                                _ => pal.warn_fg,
-                            };
-                            ui.colored_label(p_col, format!("P{}", a.priority));
-                            ui.strong(&a.symbol);
-                            ui.monospace(format!("{} {}", a.condition.label(lang), a.value));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let card = egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    priority_color(a.priority),
+                                    RichText::new(priority_roman(a.priority)).strong(),
+                                );
+                                ui.strong(&a.symbol);
+                                ui.monospace(format!("{} {}", a.condition.label(lang), a.value));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if crate::ui_icons::small_icon_button(
+                                        ui,
+                                        crate::ui_icons::UiIcon::Close,
+                                        11.0,
+                                        ui.visuals().text_color(),
+                                    )
+                                    .on_hover_text(s.alarms.delete_alarm_hover)
+                                    .clicked()
+                                    {
+                                        actions.push(ToolboxAction::DeleteAlert(a.id));
+                                    }
+                                    let state_lbl = if a.enabled { s.alarms.armed_label } else { s.alarms.paused_label };
+                                    let state_col = if a.enabled {
+                                        pal.ok_fg
+                                    } else {
+                                        pal.muted_fg
+                                    };
+                                    if ui
+                                        .small_button(RichText::new(state_lbl).color(state_col))
+                                        .clicked()
+                                    {
+                                        actions.push(ToolboxAction::ToggleAlert(a.id));
+                                    }
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                for p in [1u8, 2, 3] {
+                                    let lbl = RichText::new(priority_roman(p))
+                                        .strong()
+                                        .color(priority_color(p));
+                                    if ui.selectable_label(a.priority == p, lbl).clicked()
+                                        && a.priority != p
+                                    {
+                                        a.priority = p;
+                                        alerts_modified = true;
+                                    }
+                                }
+                                egui::ComboBox::from_id_salt(("alarm_snd", a.id))
+                                    .selected_text(a.sound.label(tr))
+                                    .width(72.0)
+                                    .show_ui(ui, |ui| {
+                                        for kind in crate::sound::AlarmSoundKind::ALL {
+                                            if ui.selectable_value(&mut a.sound, kind, kind.label(tr)).changed() {
+                                                alerts_modified = true;
+                                            }
+                                        }
+                                    });
                                 if crate::ui_icons::small_icon_button(
                                     ui,
-                                    crate::ui_icons::UiIcon::Close,
+                                    crate::ui_icons::UiIcon::Play,
                                     11.0,
                                     ui.visuals().text_color(),
                                 )
-                                .on_hover_text(s.alarms.delete_alarm_hover)
                                 .clicked()
                                 {
-                                    actions.push(ToolboxAction::DeleteAlert(a.id));
-                                }
-                                let state_lbl = if a.enabled { s.alarms.armed_label } else { s.alarms.paused_label };
-                                let state_col = if a.enabled {
-                                    pal.ok_fg
-                                } else {
-                                    pal.muted_fg
-                                };
-                                if ui
-                                    .small_button(RichText::new(state_lbl).color(state_col))
-                                    .clicked()
-                                {
-                                    actions.push(ToolboxAction::ToggleAlert(a.id));
+                                    crate::sound::play_alarm_sound_kind(a.sound);
                                 }
                             });
-                        });
-                        ui.horizontal(|ui| {
-                            for p in [1u8, 2, 3] {
-                                if ui.selectable_label(a.priority == p, format!("P{p}")).clicked()
-                                    && a.priority != p
-                                {
-                                    a.priority = p;
+                            ui.horizontal(|ui| {
+                                use crate::toolbox::AlarmRepeatMode;
+                                let is_once = matches!(a.repeat_mode, AlarmRepeatMode::Once);
+                                let mut times = a.repeat_times.max(1);
+                                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, tr);
+                                if nx_clicked || nx_changed {
+                                    a.repeat_times = times;
+                                    a.repeat_mode = AlarmRepeatMode::Once;
                                     alerts_modified = true;
                                 }
-                            }
-                            egui::ComboBox::from_id_salt(("alarm_snd", a.id))
-                                .selected_text(a.sound.label(tr))
-                                .width(72.0)
-                                .show_ui(ui, |ui| {
-                                    for kind in crate::sound::AlarmSoundKind::ALL {
-                                        if ui.selectable_value(&mut a.sound, kind, kind.label(tr)).changed() {
-                                            alerts_modified = true;
-                                        }
-                                    }
-                                });
-                            if crate::ui_icons::small_icon_button(
-                                ui,
-                                crate::ui_icons::UiIcon::Play,
-                                11.0,
-                                ui.visuals().text_color(),
-                            )
-                            .clicked()
-                            {
-                                crate::sound::play_alarm_sound_kind(a.sound);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            use crate::toolbox::AlarmRepeatMode;
-                            let is_once = matches!(a.repeat_mode, AlarmRepeatMode::Once);
-                            let mut times = a.repeat_times.max(1);
-                            let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, tr);
-                            if nx_clicked || nx_changed {
-                                a.repeat_times = times;
-                                a.repeat_mode = AlarmRepeatMode::Once;
-                                alerts_modified = true;
-                            }
-                            let is_m = matches!(a.repeat_mode, AlarmRepeatMode::EveryMinutes(_));
-                            let mut mins = match a.repeat_mode {
-                                AlarmRepeatMode::EveryMinutes(m) => m.max(1),
-                                _ => 5,
-                            };
-                            let (m_clicked, m_changed) = repeat_mins_chip(ui, is_m, &mut mins, tr);
-                            if m_clicked || m_changed {
-                                a.repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
-                                alerts_modified = true;
-                            }
-                            if ui
-                                .selectable_label(
-                                    matches!(a.repeat_mode, AlarmRepeatMode::Constant),
-                                    if tr { "Sürekli" } else { "Const" },
-                                )
-                                .clicked()
-                            {
-                                a.repeat_mode = AlarmRepeatMode::Constant;
-                                alerts_modified = true;
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut a.focus_chart,
-                                    if tr { "Öne Getir" } else { "Focus" },
-                                )
-                                .changed()
-                            {
-                                alerts_modified = true;
-                            }
-                        });
-                        if !a.note.is_empty() || a.hits > 0 {
-                            ui.horizontal(|ui| {
-                                if a.hits > 0 {
-                                    ui.small(alarm_hits_line(
-                                        lang,
-                                        a.hits,
-                                        if a.last_triggered.is_empty() { "—" } else { &a.last_triggered },
-                                    ));
+                                let is_m = matches!(a.repeat_mode, AlarmRepeatMode::EveryMinutes(_));
+                                let mut mins = match a.repeat_mode {
+                                    AlarmRepeatMode::EveryMinutes(m) => m.max(1),
+                                    _ => 5,
+                                };
+                                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_m, &mut mins, tr);
+                                if m_clicked || m_changed {
+                                    a.repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
+                                    alerts_modified = true;
                                 }
-                                if !a.note.is_empty() {
-                                    ui.small(&a.note);
+                                if ui
+                                    .selectable_label(
+                                        matches!(a.repeat_mode, AlarmRepeatMode::Constant),
+                                        if tr { "Sürekli" } else { "Const" },
+                                    )
+                                    .clicked()
+                                {
+                                    a.repeat_mode = AlarmRepeatMode::Constant;
+                                    alerts_modified = true;
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut a.focus_chart,
+                                        if tr { "Öne Getir" } else { "Bring to front" },
+                                    )
+                                    .changed()
+                                {
+                                    alerts_modified = true;
                                 }
                             });
-                        }
-                    });
-                    ui.add_space(3.0);
+                            if !a.note.is_empty() || a.hits > 0 {
+                                ui.horizontal(|ui| {
+                                    if a.hits > 0 {
+                                        ui.small(alarm_hits_line(
+                                            lang,
+                                            a.hits,
+                                            if a.last_triggered.is_empty() { "—" } else { &a.last_triggered },
+                                        ));
+                                    }
+                                    if !a.note.is_empty() {
+                                        ui.small(&a.note);
+                                    }
+                                });
+                            }
+                        });
+                    if card.response.hovered() || ui.rect_contains_pointer(card.response.rect) {
+                        self.hovered_alarm_id = Some(a.id);
+                    }
+                    ui.add_space(2.0);
                 }
             });
         if alerts_modified {
@@ -1580,12 +1603,14 @@ impl AdvancedMetaApp {
                 }
             }
         }
+        let mut drawings_changed = false;
         if let Some(g) = delete_group {
             for pane in &mut self.panes {
                 if pane.symbol == active_sym {
                     pane.chart_state.drawings.delete_group(&active_sym, &g);
                 }
             }
+            drawings_changed = true;
         }
         if let Some((old, new_name)) = rename_group {
             for pane in &mut self.panes {
@@ -1593,6 +1618,7 @@ impl AdvancedMetaApp {
                     pane.chart_state.drawings.rename_group(&active_sym, &old, &new_name);
                 }
             }
+            drawings_changed = true;
         }
         if let Some((id, target_group)) = move_to_group {
             for pane in &mut self.panes {
@@ -1602,6 +1628,7 @@ impl AdvancedMetaApp {
                         .set_drawing_group(&active_sym, id, target_group.clone());
                 }
             }
+            drawings_changed = true;
         }
         if let Some((src_id, dst_id, insert_after, target_group)) = reorder_to {
             for pane in &mut self.panes {
@@ -1615,6 +1642,7 @@ impl AdvancedMetaApp {
                     );
                 }
             }
+            drawings_changed = true;
         }
         if let Some(id) = select_id {
             for pane in &mut self.panes {
@@ -1635,6 +1663,7 @@ impl AdvancedMetaApp {
                     pane.chart_state.drawings.active_drag = None;
                 }
             }
+            drawings_changed = true;
         }
         if clear_active {
             for pane in &mut self.panes {
@@ -1642,6 +1671,16 @@ impl AdvancedMetaApp {
                     pane.chart_state.drawings.clear_symbol(&active_sym);
                 }
             }
+            drawings_changed = true;
+        }
+        if drawings_changed {
+            let updated = self
+                .active_pane()
+                .chart_state
+                .drawings
+                .drawings_for(&active_sym)
+                .to_vec();
+            self.sync_drawings_for_symbol(&active_sym, &updated);
         }
     }
 }

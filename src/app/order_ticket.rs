@@ -73,7 +73,7 @@ impl AdvancedMetaApp {
                 open_settings = ui.button(btn).clicked();
             });
         if open_settings {
-            self.show_settings_modal = true;
+            self.open_settings_drawer();
         }
         self.show_restricted_warning = open && !open_settings;
     }

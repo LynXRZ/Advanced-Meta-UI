@@ -90,6 +90,8 @@ impl AdvancedMetaApp {
                 DriverEvent::Hello(h) => {
                     self.mt5_connected = true;
                     self.terminal_switching = false;
+                    self.mt5_wait_dismissed = false;
+                    self.unavailable_symbols.clear();
                     let bridge_tag = self.active_primary_bridge.label();
                     let msg = if self.hide_sensitive_info {
                         format!("Connected ({}, {bridge_tag})", h.trade_mode)
@@ -395,16 +397,24 @@ impl AdvancedMetaApp {
                         self.calendar_loading = false;
                     }
                     let worker_tag = self.s().tags.worker;
-                    self.push_log(worker_tag, message.clone(), false, true);
-                    self.notify(
-                        NotificationKind::System,
-                        NotificationSeverity::Error,
-                        worker_tag,
-                        message,
-                        "",
-                        None,
-                        8,
-                    );
+                    let is_pipe_boot = !self.mt5_connected
+                        && message.starts_with("NativeBridge pipe failed:");
+                    let is_sym_unavail = message.contains("status=-4")
+                        || message.contains("symbol info unavailable")
+                        || message.contains("symbol_not_found");
+                    let suppress_toast = is_pipe_boot || is_sym_unavail;
+                    self.push_log(worker_tag, message.clone(), false, !suppress_toast);
+                    if !suppress_toast {
+                        self.notify(
+                            NotificationKind::System,
+                            NotificationSeverity::Error,
+                            worker_tag,
+                            message,
+                            "",
+                            None,
+                            8,
+                        );
+                    }
                 }
                 DriverEvent::SymbolSpec {
                     symbol,
@@ -431,6 +441,49 @@ impl AdvancedMetaApp {
                 }
                 DriverEvent::DailyRef { symbol, ref_price } => {
                     self.daily_ref_prices.insert(symbol, ref_price);
+                }
+                DriverEvent::SymbolUnavailable { symbol } => {
+                    self.symbol_spec_pending.remove(&symbol);
+                    if self.unavailable_symbols.insert(symbol.clone()) {
+                        let target_price = self
+                            .ticks
+                            .get(&symbol)
+                            .map(|t| 0.5 * (t.bid + t.ask))
+                            .filter(|&p| p > 0.0)
+                            .or_else(|| {
+                                self.panes
+                                    .iter()
+                                    .find(|p| p.symbol == symbol)
+                                    .and_then(|p| p.bars.last().map(|b| b.close))
+                                    .filter(|&p| p > 0.0)
+                            });
+                        self.symbol_scan_ui = super::SymbolScanUiState {
+                            open: true,
+                            missing_symbol: symbol,
+                            target_price,
+                            confirmed_prompt: false,
+                            scanning: false,
+                            filter: String::new(),
+                            selected_symbol: None,
+                            candidates: Vec::new(),
+                            error: None,
+                        };
+                    }
+                }
+                DriverEvent::BrokerSymbolScanResult {
+                    missing_symbol,
+                    target_price,
+                    candidates,
+                    error,
+                } => {
+                    if self.symbol_scan_ui.missing_symbol == missing_symbol {
+                        self.symbol_scan_ui.scanning = false;
+                        self.symbol_scan_ui.target_price = target_price;
+                        self.symbol_scan_ui.selected_symbol =
+                            candidates.first().map(|c| c.symbol.clone());
+                        self.symbol_scan_ui.candidates = candidates;
+                        self.symbol_scan_ui.error = error;
+                    }
                 }
                 DriverEvent::Pong { .. } => {}
             }
@@ -485,6 +538,27 @@ impl AdvancedMetaApp {
                         }
                     }
                 }
+                MultiEvent::PairMatchScanPartial {
+                    exe_a,
+                    exe_b,
+                    candidates,
+                    progress,
+                } => {
+                    let is_auto = self.pair_match_ui.auto_scan_active.as_ref().is_some_and(
+                        |(aa, ab, _, _)| {
+                            aa.eq_ignore_ascii_case(&exe_a) && ab.eq_ignore_ascii_case(&exe_b)
+                        },
+                    );
+                    if is_auto {
+                        self.pair_match_ui.auto_scan_progress = progress.clone();
+                    }
+                    if self.pair_match_ui.exe_a.eq_ignore_ascii_case(&exe_a)
+                        && self.pair_match_ui.exe_b.eq_ignore_ascii_case(&exe_b)
+                    {
+                        self.pair_match_ui.candidates = candidates;
+                        self.pair_match_ui.progress_text = progress;
+                    }
+                }
                 MultiEvent::PairMatchScanResult {
                     exe_a,
                     exe_b,
@@ -492,11 +566,42 @@ impl AdvancedMetaApp {
                     error,
                 } => {
                     self.pair_match_ui.scanning = false;
-                    self.pair_match_ui.exe_a = exe_a;
-                    self.pair_match_ui.exe_b = exe_b;
-                    self.pair_match_ui.candidates = candidates;
-                    self.pair_match_ui.error = error;
-                    self.pair_match_ui.last_price_refresh = Some(std::time::Instant::now());
+                    self.pair_match_ui.progress_text = None;
+                    let is_auto = self.pair_match_ui.auto_scan_active.as_ref().is_some_and(
+                        |(aa, ab, _, _)| {
+                            aa.eq_ignore_ascii_case(&exe_a) && ab.eq_ignore_ascii_case(&exe_b)
+                        },
+                    );
+                    if is_auto {
+                        self.pair_match_ui.auto_scan_progress = None;
+                        let (_, _, login_a, login_b) =
+                            self.pair_match_ui.auto_scan_active.take().unwrap();
+                        if error.is_none() && login_a > 0 && login_b > 0 {
+                            crate::multi_account::replace_matches_for_pair(
+                                &mut self.saved_pair_matches,
+                                &exe_a,
+                                login_a,
+                                &exe_b,
+                                login_b,
+                                &candidates,
+                            );
+                            crate::multi_account::save_pair_matches(&self.saved_pair_matches);
+                            self.multi_bridge.send(
+                                crate::multi_account::MultiCommand::SetPairMatches(
+                                    self.saved_pair_matches.clone(),
+                                ),
+                            );
+                        }
+                    }
+                    let same_ui_pair = self.pair_match_ui.exe_a.eq_ignore_ascii_case(&exe_a)
+                        && self.pair_match_ui.exe_b.eq_ignore_ascii_case(&exe_b);
+                    if !is_auto || !self.pair_match_ui.open || same_ui_pair {
+                        self.pair_match_ui.exe_a = exe_a;
+                        self.pair_match_ui.exe_b = exe_b;
+                        self.pair_match_ui.candidates = candidates;
+                        self.pair_match_ui.error = error;
+                        self.pair_match_ui.last_price_refresh = Some(std::time::Instant::now());
+                    }
                 }
                 MultiEvent::PairMatchPricesUpdated {
                     exe_a,
