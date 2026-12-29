@@ -79,7 +79,7 @@ impl AdvancedMetaApp {
         let lang = self.language;
         let s = self.s();
         let hidden = self.hide_sensitive_info;
-        let primary_exe = self.active_terminal_exe();
+        let primary_exe = self.primary_terminal_exe();
 
         let mut rows: Vec<PrimaryRow> = Vec::new();
         // (account label, ticket, symbol, side, exe): positions/orders on other accounts with no match.

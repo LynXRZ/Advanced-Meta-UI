@@ -1,53 +1,56 @@
 # Advanced Meta UI
 
-![version](https://img.shields.io/badge/version-v0.1.2.3--Alpha-orange)
+![version](https://img.shields.io/badge/version-v0.2.0--Beta-orange)
 ![platform](https://img.shields.io/badge/platform-Windows-blue)
 ![rust](https://img.shields.io/badge/Rust-eframe%20%2F%20egui-b7410e)
 ![license](https://img.shields.io/badge/license-Apache--2.0-green)
 
 A native Rust desktop charting and trading front end for MetaTrader 5, built with `eframe` / `egui`. No Node.js, no WebView and no Expert Advisors.
 
-> **Alpha software that can place real orders.** Try it on a demo account first.
+> **Beta software that can place real orders.** Try it on a demo account first.
 
 ## Features
 
-- GPU candlestick, bar and line charts with chart tabs, split layouts and a lower-timeframe Magnifier.
+- GPU candlestick, bar and line charts with live Ask/Bid price lines, chart tabs, split layouts and a lower-timeframe Magnifier.
 - Customizable timeframes, including `45m` and custom ones.
 - Drawing tools with magnet and angle snapping, undo and redo.
-- One-click Quick Order and a full order ticket (market, limit, stop, SL/TP).
+- One-click Quick Order, Setup tool with SL/TP snap-to-box, and a full order ticket (market, limit, stop, SL/TP).
+- Watchlist with collapsible symbol groups, card drag-and-drop, and unified `SymbolSearch` modal.
+- Multi-Accounts & Copy Trader (`src/multi_account/`): account-hashed `H4` Pair Matching, Trade Match System, proportional equity sizing, and isolated MT5 terminal copies.
+- Guardian risk rules: pre-trade max-risk blocking, Protect SL, daily loss/drawdown limits, and cooldowns.
 - Agenda: monthly PnL calendar and performance metrics.
-- Economic news from ForexFactory, TradingView or FXStreet, with chart markers and high-impact alerts.
-- Price alarms with optional chart lines.
-- Guardian risk rules, an integrated copy trader, and a transparency / click-through overlay.
+- Economic news from ForexFactory, TradingView or FXStreet, with day boxes, red live-time line, automatic post-release `Actual` enrichment, chart markers, and high-impact alerts.
+- Price alarms with priority colors (`I` red / `II` orange / `III` yellow), custom sounds, and chart lines.
+- Native Windows notifications, Notification Center, Hide MT5 taskbar windows, and transparency / click-through overlay.
 - English and Turkish interface.
 
-See the [CHANGELOG](CHANGELOG.md) for release details.
+Community: [Discord](https://discord.gg/DVaUtwcwG) · See [CHANGELOG.md](CHANGELOG.md) for release details.
 
 ## Architecture
 
 ```text
-MetaTrader 5 terminal (terminal64.exe)
-   ▲                         ▲
-   │ named pipe              │ official MetaTrader5 Python IPC
-   │ (src/mt5_pipe.rs)       │ (python/mt5_worker.py, stdin/stdout JSON lines)
-   ▲                         ▲
-   └──── advanced-meta-ui (bridge: NativeBridge, Auto or Python) ────┘
-              └── src/copy_trader (engine and panel, in the same process)
+MetaTrader 5 terminal(s) (terminal64.exe)
+   ▲
+   │ native named-pipe IPC
+   │ (src/mt5_pipe.rs & src/multi_account/)
+   ▼
+advanced-meta-ui (NativeBridge)
+   └── src/multi_account/ (copy trader, pair matching & sync in the same process)
 ```
 
-The default `NativeBridge` mode uses the native Rust pipe only; choose `Auto` to fall back to Python.
+`NativeBridge` communicates directly with MetaTrader 5 over native Windows named pipes (no Python runtime required).
 
 | Path | Contents |
 |------|----------|
 | `src/` | `advanced-meta-ui`, the main application |
-| `src/copy_trader/` | Copy trader engine and panel, a module of the main crate |
-| `python/mt5_worker.py` | Python MT5 worker, also embedded into the app at build time |
+| `src/multi_account/` | Multi-account manager, copy trader engine, pair matching, and pipe sync |
 
-## Prerequisites
+## Prerequisites to run
 
 - Windows with MetaTrader 5 installed and logged in to an account.
+
+## Prerequisites to build
 - Rust, stable `x86_64-pc-windows-msvc` toolchain.
-- Python 3.12+ with `pip install MetaTrader5` (for the Python bridge).
 
 ## Build and run
 
@@ -56,8 +59,6 @@ cargo test
 cargo build --release
 .\target\release\advanced-meta-ui.exe
 ```
-
-Python syntax check: `python -m py_compile python/mt5_worker.py`
 
 ## Keyboard shortcuts
 

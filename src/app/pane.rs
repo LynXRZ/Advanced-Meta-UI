@@ -51,6 +51,7 @@ pub(super) struct ChartPane {
     pub(super) empty_retry: Option<Instant>,
     pub(super) empty_retry_count: u32,
     pub(super) last_verified_bucket: Option<i64>,
+    #[allow(dead_code)]
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,
     pub(super) last_rect: Option<egui::Rect>,

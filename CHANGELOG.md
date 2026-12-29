@@ -1,5 +1,27 @@
 # Changelog
 
+## [v0.2.0-Beta] - 2026-12-29
+
+### Added
+- **Ask & Bid Price Lines**: Added live Ask and Bid horizontal price lines on the chart (enabled by default, toggleable in Settings).
+- **Hide MT5 Taskbar Windows**: Added an option to hide connected MetaTrader 5 windows from the taskbar, with per-account `Show MT5` / `Hide MT5` overrides in Multi Accounts.
+- **Account-Hashed Pair Matching & Auto-Scan**: Verified scanned symbols with `H4` candle similarity bound to `(master, slave)` account login hashes, automatic master-slave scanning on connection, and auto-unchecking sub-100% similarity pairs.
+- **Native Windows Notifications**: Replaced PowerShell toast scripts with native Win32 `Shell_NotifyIconW` notifications owned by Advanced Meta UI, plus in-app Notification Center forwarding for Copy Trader.
+- **Guardian Pre-Trade Risk Checks**: Added pre-trade per-trade risk validation and blocking before orders are sent, along with expanded edge-case protections.
+
+### Changed
+- **Removed Python Bridge Permanently**: Removed the legacy Python bridge and standardized on `NativeBridge`.
+- **Viewed Account vs. Primary Account**: The top-bar account selector now switches only the viewed chart/account feed without changing the Primary Account used by Multi Accounts, Copy Trader, or Order Ticket.
+- **News Drawer Overhaul**: Grouped events into day boxes with visible card borders, a red current-time separator line, today's past/revealed news kept visible even when `Show past news` is unchecked, automatic post-release `Actual` polling with cross-source enrichment (FXStreet/TradingView), and a per-event website reading icon.
+- **Bottom Status Bar & Toolbox**: Moved the full account summary (`Balance`, `Equity`, `Margin`, `Free Margin`, `Margin Level`, and neutral/green/red `PnL`) into the bottom status bar, removed the duplicate Toolbox summary row, removed the Toolbox News tab and bottom-bar Toolbox button, and wired the notification icon (uniform size when active or inactive) to open the Toolbox Notifications tab.
+- **Chart Symbol Search**: Clicking a chart pane's symbol button now opens the full `SymbolSearch` modal.
+- **Alarm Priority Colors & Sounds**: Updated alarm notifications to use `I` (red), `II` (orange), `III` (yellow) without `[PX]` prefixes, and set default sounds to `I -> Pulse`, `II -> Chime`, `III -> Bell`.
+- **SL/TP Snap-to-Box & Settings Cleanup**: Dragging an SL or TP handle onto another order's SL/TP box snaps both to the same price level; removed redundant window overlay options from Settings.
+
+### Fixed
+- **Guardian & Protect SL**: Fixed Protect SL enforcement, false daily-limit blocks, reverting SL loosened while Guardian was off upon re-enabling, and rejecting oversized initial SLs from being approved.
+- **Pair Match & Multi-Account Stability**: Refactored Multi Accounts modules, fixed UI freezes during scanning/exit, fixed Algo Trading false-offline / high-CPU polling, and updated verified account counts (`N/N accounts verified`).
+
 ## [v0.1.2.3-Alpha] - 2026-12-24
 
 ### Added

@@ -558,7 +558,7 @@ pub(crate) fn draw_alarm_lines<FY: Fn(f64) -> f32>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
+pub(crate) fn draw_live_bid_ask_lines<FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
     painter: &egui::Painter,
     plot_rect: Rect,
@@ -574,41 +574,66 @@ pub(crate) fn draw_live_bid_line<FY: Fn(f64) -> f32>(
     pal: &ThemePalette,
     lang: Language,
 ) {
-    if let Some(tk) = tick {
-        if tk.bid >= min_p && tk.bid <= max_p {
-            let y = price_to_y(tk.bid);
-            draw_dashed_hline(plot_painter, plot_rect.min.x, plot_rect.max.x, y, Stroke::new(1.0, pal.bid_line));
-            let show_countdown = y + 26.0 <= plot_rect.max.y;
-            let box_bottom = if show_countdown { y + 26.0 } else { y + 10.0 };
-            let badge_rect = Rect::from_min_max(
-                Pos2::new(plot_rect.max.x + 1.0, y - 10.0),
-                Pos2::new(full_rect.max.x, box_bottom),
-            );
-            painter.rect_filled(badge_rect, CornerRadius::same(3), pal.bid_badge_bg);
+    let Some(tk) = tick else { return };
+    let bid_visible = tk.bid > 0.0 && tk.bid >= min_p && tk.bid <= max_p;
+    let ask_visible = tk.ask > 0.0 && tk.ask >= min_p && tk.ask <= max_p;
+    let y_bid = price_to_y(tk.bid);
+
+    if ask_visible {
+        let y_ask = price_to_y(tk.ask);
+        let ask_col = Color32::from_rgba_unmultiplied(239, 68, 68, 175);
+        draw_dashed_hline(plot_painter, plot_rect.min.x, plot_rect.max.x, y_ask, Stroke::new(1.0, ask_col));
+        let badge_y = if bid_visible && (y_bid - y_ask).abs() < 20.0 {
+            y_bid - 20.0
+        } else {
+            y_ask
+        };
+        let badge_rect = Rect::from_min_max(
+            Pos2::new(plot_rect.max.x + 1.0, badge_y - 9.0),
+            Pos2::new(full_rect.max.x, badge_y + 9.0),
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(3), Color32::from_rgb(220, 38, 38));
+        painter.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            fmt_price(tk.ask, digits),
+            FontId::monospace(11.5),
+            Color32::WHITE,
+        );
+    }
+
+    if bid_visible {
+        draw_dashed_hline(plot_painter, plot_rect.min.x, plot_rect.max.x, y_bid, Stroke::new(1.0, pal.bid_line));
+        let show_countdown = y_bid + 26.0 <= plot_rect.max.y;
+        let box_bottom = if show_countdown { y_bid + 26.0 } else { y_bid + 10.0 };
+        let badge_rect = Rect::from_min_max(
+            Pos2::new(plot_rect.max.x + 1.0, y_bid - 10.0),
+            Pos2::new(full_rect.max.x, box_bottom),
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(3), pal.bid_badge_bg);
+        painter.text(
+            Pos2::new(badge_rect.center().x, y_bid),
+            Align2::CENTER_CENTER,
+            fmt_price(tk.bid, digits),
+            FontId::monospace(12.0),
+            pal.bid_badge_fg,
+        );
+        if show_countdown {
+            let cd_text = if is_market_closed(tk.time_msc, server_now_sec) {
+                chart_market_closed_label(lang).to_string()
+            } else {
+                let rem_sec =
+                    candle_countdown_seconds(timeframe, bars.last().map(|b| b.time), server_now_sec);
+                format_candle_countdown(timeframe, rem_sec)
+            };
+            let cd_font = if cd_text.len() > 8 { 10.5 } else { 11.5 };
             painter.text(
-                Pos2::new(badge_rect.center().x, y),
+                Pos2::new(badge_rect.center().x, y_bid + 16.0),
                 Align2::CENTER_CENTER,
-                fmt_price(tk.bid, digits),
-                FontId::monospace(12.0),
+                cd_text,
+                FontId::monospace(cd_font),
                 pal.bid_badge_fg,
             );
-            if show_countdown {
-                let cd_text = if is_market_closed(tk.time_msc, server_now_sec) {
-                    chart_market_closed_label(lang).to_string()
-                } else {
-                    let rem_sec =
-                        candle_countdown_seconds(timeframe, bars.last().map(|b| b.time), server_now_sec);
-                    format_candle_countdown(timeframe, rem_sec)
-                };
-                let cd_font = if cd_text.len() > 8 { 10.5 } else { 11.5 };
-                painter.text(
-                    Pos2::new(badge_rect.center().x, y + 16.0),
-                    Align2::CENTER_CENTER,
-                    cd_text,
-                    FontId::monospace(cd_font),
-                    pal.bid_badge_fg,
-                );
-            }
         }
     }
 }
@@ -654,6 +679,7 @@ pub(crate) struct MagnifierLayer<'a> {
     pub symbol: &'a str,
     pub drawings: &'a DrawingManager,
     pub show_trade_lines: bool,
+    pub show_bid_ask_lines: bool,
     pub positions: &'a [PositionItem],
     pub orders: &'a [OrderItem],
     pub history_deals: &'a [HistoryDealItem],
@@ -1062,10 +1088,21 @@ pub(crate) fn draw_magnifier(painter: &egui::Painter, layer: &MagnifierLayer<'_>
         }
     }
 
-    // 5. Live Bid line on the LTF layer
-    if let Some(tk) = layer.latest_tick {
-        if tk.bid > 0.0 {
-            draw_lens_hline(tk.bid, pal.bid_line, LineStyle::Dashed, 1.0, None);
+    // 5. Live Bid & Ask lines on the LTF layer
+    if layer.show_bid_ask_lines {
+        if let Some(tk) = layer.latest_tick {
+            if tk.ask > 0.0 {
+                draw_lens_hline(
+                    tk.ask,
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 175),
+                    LineStyle::Dashed,
+                    1.0,
+                    None,
+                );
+            }
+            if tk.bid > 0.0 {
+                draw_lens_hline(tk.bid, pal.bid_line, LineStyle::Dashed, 1.0, None);
+            }
         }
     }
 

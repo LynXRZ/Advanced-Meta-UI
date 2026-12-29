@@ -1104,7 +1104,10 @@ pub fn render_chart(
         if let Some(pointer) = response.interact_pointer_pos().or(hover_pos) {
             if let Some(td) = state.trade_drag.as_mut() {
                 let clamped_y = pointer.y.clamp(plot_rect.min.y, plot_rect.max.y);
-                td.preview_price = round_price(y_to_price(clamped_y), params.digits);
+                let raw_price = y_to_price(clamped_y);
+                let snapped = snap_trade_drag_to_box(pointer, td, raw_price, &state.trade_pill_hits)
+                    .unwrap_or(raw_price);
+                td.preview_price = round_price(snapped, params.digits);
             }
         }
     } else if state.drag_mode == DragMode::AlarmLine && response.dragged() {
@@ -1760,22 +1763,24 @@ pub fn render_chart(
         params.alarm_display,
     );
 
-    draw::draw_live_bid_line(
-        &plot_painter,
-        &painter,
-        plot_rect,
-        full_rect,
-        params.latest_tick,
-        min_p,
-        max_p,
-        params.digits,
-        params.timeframe,
-        series_bars,
-        params.server_now_sec,
-        price_to_y,
-        &pal,
-        params.lang,
-    );
+    if params.show_bid_ask_lines {
+        draw::draw_live_bid_ask_lines(
+            &plot_painter,
+            &painter,
+            plot_rect,
+            full_rect,
+            params.latest_tick,
+            min_p,
+            max_p,
+            params.digits,
+            params.timeframe,
+            series_bars,
+            params.server_now_sec,
+            price_to_y,
+            &pal,
+            params.lang,
+        );
+    }
 
     if let Some(news) = params.news {
         super::news::draw_news(&painter, plot_rect, time_axis_rect, &cur_xf, params.symbol, news, hover_pos, &pal);
@@ -1921,6 +1926,7 @@ pub fn render_chart(
                             symbol: params.symbol,
                             drawings: &state.drawings,
                             show_trade_lines: params.show_trade_lines,
+                            show_bid_ask_lines: params.show_bid_ask_lines,
                             positions: params.positions,
                             orders: params.orders,
                             history_deals: params.history_deals,
@@ -2107,4 +2113,42 @@ fn localize_note(mut geometry: DrawingGeometry, lang: crate::i18n::Language) -> 
         *text = crate::i18n::drawing_note_default(lang).to_string();
     }
     geometry
+}
+
+pub(super) fn snap_trade_drag_to_box(
+    pointer: Pos2,
+    td: &TradeDragState,
+    raw_price: f64,
+    hits: &[(Rect, TradeDragState)],
+) -> Option<f64> {
+    let target_kind = match td.kind {
+        TradeDragKind::Sl => TradeDragKind::Sl,
+        TradeDragKind::Tp => TradeDragKind::Tp,
+        TradeDragKind::FromEntry => {
+            let is_tp = if td.is_buy {
+                raw_price > td.open_price
+            } else {
+                raw_price < td.open_price
+            };
+            if is_tp {
+                TradeDragKind::Tp
+            } else {
+                TradeDragKind::Sl
+            }
+        }
+    };
+    hits.iter().rev().find_map(|(rect, other)| {
+        if (other.ticket == td.ticket && other.is_order == td.is_order)
+            || other.kind != target_kind
+            || !rect.contains(pointer)
+        {
+            return None;
+        }
+        let p = match target_kind {
+            TradeDragKind::Sl => other.orig_sl,
+            TradeDragKind::Tp => other.orig_tp,
+            TradeDragKind::FromEntry => return None,
+        };
+        (p > 0.0).then_some(p)
+    })
 }

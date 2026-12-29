@@ -19,12 +19,15 @@ enum RunnerCmd {
     Stop,
     SetPaused(bool),
     SetPollMs(u64),
+    SetGuardianLimits(bool, Option<f64>),
+    SetTickSpecs(HashMap<String, (f64, f64)>),
 }
 
 struct SharedUiState {
     view: CopierSnapshotView,
     logs: Vec<String>,
     last_error: Option<String>,
+    pending_notifications: Vec<(String, String)>,
 }
 
 impl Default for SharedUiState {
@@ -36,6 +39,7 @@ impl Default for SharedUiState {
             },
             logs: Vec::new(),
             last_error: None,
+            pending_notifications: Vec::new(),
         }
     }
 }
@@ -196,6 +200,9 @@ pub struct CopyTraderPanel {
     cmd_tx: Option<Sender<RunnerCmd>>,
     worker_thread: Option<JoinHandle<()>>,
     paused_new_entries: bool,
+    guardian_blocked: bool,
+    guardian_remaining_budget: Option<f64>,
+    tick_specs: HashMap<String, (f64, f64)>,
     save_banner: Option<String>,
     /// Warning text set by the host app while Restricted Mode is on; blocks `start`.
     pub restricted: Option<String>,
@@ -222,6 +229,9 @@ impl CopyTraderPanel {
             cmd_tx: None,
             worker_thread: None,
             paused_new_entries: false,
+            guardian_blocked: false,
+            guardian_remaining_budget: None,
+            tick_specs: HashMap::new(),
             save_banner: None,
             restricted: None,
         }
@@ -326,40 +336,33 @@ impl CopyTraderPanel {
 
     /// Syncs an additional slave `CopyTraderPanel` with the primary template rules and master/slave paths.
     pub fn sync_as_slave(&mut self, master_exe: &str, slave_exe: &str, template: &CopyTraderPanel) {
-        let rules_changed = self.cfg.lot_mode != template.cfg.lot_mode
-            || (self.cfg.risk_multiplier - template.cfg.risk_multiplier).abs() > 1e-9
-            || (self.cfg.fixed_lot - template.cfg.fixed_lot).abs() > 1e-9
-            || self.cfg.copy_sl_tp != template.cfg.copy_sl_tp
-            || self.cfg.copy_pending_orders != template.cfg.copy_pending_orders
-            || self.cfg.close_on_master_close != template.cfg.close_on_master_close
-            || self.cfg.copy_existing_on_start != template.cfg.copy_existing_on_start
-            || !self.cfg.master_terminal_path.eq_ignore_ascii_case(master_exe)
-            || !self.cfg.copier_terminal_path.eq_ignore_ascii_case(slave_exe);
-
         self.discovered = template.discovered.clone();
         self.restricted = template.restricted.clone();
-        self.cfg.enabled = true;
+        // Every rule comes from the template; only per-slave identity stays our own.
+        let mut cfg = template.cfg.clone();
+        cfg.enabled = true;
+        cfg.copier_portable = self.cfg.copier_portable;
+        cfg.symbol_map = self.cfg.symbol_map.clone(); // set per pair by set_symbol_map
         // Give each extra slave its own channel name so state files never collide.
         let mut h: u64 = 0xcbf29ce484222325;
         for b in slave_exe.to_lowercase().as_bytes() {
             h ^= *b as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
-        self.cfg.channel_name = format!("slave_{h:016x}");
-        self.cfg.master_terminal_path = master_exe.to_string();
-        self.cfg.copier_terminal_path = slave_exe.to_string();
-        self.cfg.lot_mode = template.cfg.lot_mode;
-        self.cfg.risk_multiplier = template.cfg.risk_multiplier;
-        self.cfg.fixed_lot = template.cfg.fixed_lot;
-        self.cfg.copy_sl_tp = template.cfg.copy_sl_tp;
-        self.cfg.copy_pending_orders = template.cfg.copy_pending_orders;
-        self.cfg.close_on_master_close = template.cfg.close_on_master_close;
-        self.cfg.copy_existing_on_start = template.cfg.copy_existing_on_start;
-        self.cfg.bridge_mode = template.cfg.bridge_mode;
-        self.cfg.language = template.cfg.language;
-        if self.cfg.poll_interval_ms != template.cfg.poll_interval_ms {
-            self.set_poll_interval_ms(template.cfg.poll_interval_ms);
-        }
+        cfg.channel_name = format!("slave_{h:016x}");
+        cfg.master_terminal_path = master_exe.to_string();
+        cfg.copier_terminal_path = slave_exe.to_string();
+        // Poll interval and language apply without a restart.
+        let mut old = self.cfg.clone();
+        old.poll_interval_ms = cfg.poll_interval_ms;
+        old.language = cfg.language;
+        let rules_changed = serde_json::to_value(&old).ok() != serde_json::to_value(&cfg).ok();
+
+        self.magic_filter_text = cfg.magic_filter.map(|v| v.to_string()).unwrap_or_default();
+        let poll_ms = cfg.poll_interval_ms;
+        cfg.poll_interval_ms = self.cfg.poll_interval_ms;
+        self.cfg = cfg;
+        self.set_poll_interval_ms(poll_ms);
         if rules_changed && self.is_running() {
             self.stop();
         }
@@ -500,6 +503,11 @@ impl CopyTraderPanel {
         if self.is_running() || !self.cfg.enabled {
             return;
         }
+        // Never run two workers on one pair: retry once the stopped one has exited.
+        if self.worker_thread.as_ref().is_some_and(|h| !h.is_finished()) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
         let s = tr(self.cfg.language);
         if let Some(msg) = &self.restricted {
             if let Ok(mut st) = self.shared.lock() {
@@ -532,6 +540,8 @@ impl CopyTraderPanel {
         let repaint_ctx = ctx.clone();
         let (tx, rx): (Sender<RunnerCmd>, Receiver<RunnerCmd>) = mpsc::channel();
         let initial_pause = self.paused_new_entries;
+        let initial_guardian = (self.guardian_blocked, self.guardian_remaining_budget);
+        let initial_specs = self.tick_specs.clone();
         let status_file = status_path(&cfg.state_dir, &cfg.channel_name);
 
         if let Ok(mut st) = shared.lock() {
@@ -556,16 +566,16 @@ impl CopyTraderPanel {
             }) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    crate::multi_account::copier::notify::send_toast(
-                        "Copy Trader — Account Closed",
-                        "Copy trader account is closed — paused until program opened.",
-                    );
+                    let title = "Copy Trader — Account Closed".to_string();
+                    let body = "Copy trader account is closed — paused until program opened.".to_string();
+                    crate::multi_account::copier::notify::send_toast(&title, &body);
                     if let Ok(mut st) = shared.lock() {
                         st.last_error = Some(e.clone());
                         st.view.running = false;
                         st.view.bridge_type = ActiveBridge::None;
                         st.view.status_text = "Stopped (Master connect error)".to_string();
                         st.logs.push(format!("[ERROR] {}", e));
+                        st.pending_notifications.push((title, body));
                     }
                     write_disconnected_status(&status_file, &format!("Stopped (Master connect error): {e}"));
                     repaint_ctx.request_repaint();
@@ -581,6 +591,8 @@ impl CopyTraderPanel {
             let mut poll_ms = cfg.poll_interval_ms.clamp(10, 5000);
             let mut engine = CopierEngine::new(cfg, master, copier);
             engine.paused_new_entries = initial_pause;
+            (engine.guardian_blocked, engine.guardian_remaining_budget) = initial_guardian;
+            engine.tick_specs = initial_specs;
 
             if let Err(e) = engine.initialize() {
                 if let Ok(mut st) = shared.lock() {
@@ -620,17 +632,26 @@ impl CopyTraderPanel {
                         RunnerCmd::SetPollMs(ms) => {
                             poll_ms = ms.clamp(10, 5000);
                         }
+                        RunnerCmd::SetGuardianLimits(blocked, budget) => {
+                            engine.guardian_blocked = blocked;
+                            engine.guardian_remaining_budget = budget;
+                        }
+                        RunnerCmd::SetTickSpecs(specs) => {
+                            engine.tick_specs = specs;
+                        }
                     }
                 }
 
                 engine.step();
                 let new_logs = engine.drain_logs();
-                for (title, body) in engine.drain_notifications() {
-                    crate::multi_account::copier::notify::send_toast(&title, &body);
+                let new_notifs = engine.drain_notifications();
+                for (title, body) in &new_notifs {
+                    crate::multi_account::copier::notify::send_toast(title, body);
                 }
                 let mut view = engine.last_view.clone();
                 view.bridge_type = active_bridge;
                 let ui_changed = !new_logs.is_empty()
+                    || !new_notifs.is_empty()
                     || view.status_text != prev_status_text
                     || view.running != prev_running
                     || view.master_positions_count != prev_master_pos
@@ -644,6 +665,9 @@ impl CopyTraderPanel {
 
                 if let Ok(mut st) = shared.lock() {
                     st.view = view.clone();
+                    if !new_notifs.is_empty() {
+                        st.pending_notifications.extend(new_notifs);
+                    }
                     if !new_logs.is_empty() {
                         st.logs.extend(new_logs);
                         if st.logs.len() > 500 {
@@ -684,7 +708,7 @@ impl CopyTraderPanel {
                 if ui_changed {
                     repaint_ctx.request_repaint();
                 }
-                thread::sleep(Duration::from_millis(poll_ms));
+                thread::park_timeout(Duration::from_millis(poll_ms)); // stop() unparks
             }
         });
 
@@ -700,6 +724,35 @@ impl CopyTraderPanel {
             if let Some(tx) = &self.cmd_tx {
                 let _ = tx.send(RunnerCmd::SetPollMs(clamped));
             }
+        }
+    }
+
+    /// Safe to call every frame; applies to a running worker and to the next `start`.
+    pub fn set_guardian_limits(&mut self, blocked: bool, remaining_budget: Option<f64>) {
+        if (self.guardian_blocked, self.guardian_remaining_budget) == (blocked, remaining_budget) {
+            return;
+        }
+        self.guardian_blocked = blocked;
+        self.guardian_remaining_budget = remaining_budget;
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(RunnerCmd::SetGuardianLimits(blocked, remaining_budget));
+        }
+    }
+
+    pub fn drain_notifications(&self) -> Vec<(String, String)> {
+        self.shared
+            .lock()
+            .map(|mut st| std::mem::take(&mut st.pending_notifications))
+            .unwrap_or_default()
+    }
+
+    /// Copier symbol -> (tick_value, tick_size), needed for the remaining-budget check.
+    pub fn set_tick_specs(&mut self, specs: HashMap<String, (f64, f64)>) {
+        if self.tick_specs != specs {
+            if let Some(tx) = &self.cmd_tx {
+                let _ = tx.send(RunnerCmd::SetTickSpecs(specs.clone()));
+            }
+            self.tick_specs = specs;
         }
     }
 
@@ -719,8 +772,20 @@ impl CopyTraderPanel {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.send(RunnerCmd::Stop);
         }
-        // Detach: the worker exits on its own after Stop; joining here froze the UI thread.
-        self.worker_thread.take();
+        // Wait for the worker, but bounded so a hung terminal cannot freeze the UI. If it is
+        // still busy the handle is kept and start() holds off until it exits.
+        if let Some(h) = self.worker_thread.take() {
+            h.thread().unpark();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !h.is_finished() && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                self.worker_thread = Some(h);
+            }
+        }
         if let Ok(mut st) = self.shared.lock() {
             st.view.running = false;
             st.view.bridge_type = ActiveBridge::None;
@@ -1197,6 +1262,9 @@ mod tests {
             cmd_tx: None,
             worker_thread: None,
             paused_new_entries: false,
+            guardian_blocked: false,
+            guardian_remaining_budget: None,
+            tick_specs: HashMap::new(),
             save_banner: None,
             restricted: None,
         }

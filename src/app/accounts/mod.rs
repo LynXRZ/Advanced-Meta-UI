@@ -35,12 +35,13 @@ impl AdvancedMetaApp {
 
     pub(super) fn sync_multi_config_if_changed(&mut self) {
         self.sync_manual_links();
-        let primary_exe = self.active_terminal_exe();
+        let primary_exe = self.primary_terminal_exe();
         let (enabled_exes, sync_linked) = effective_sync_config(
             self.multi_copy_enabled,
             self.sync_linked_sltp_close,
             &self.multi_enabled,
         );
+        let sync_linked = sync_linked && !self.restricted_mode;
         let auto_copy_active = self.multi_copy_enabled
             && self.auto_copy_enabled
             && !self.restricted_mode;
@@ -60,6 +61,13 @@ impl AdvancedMetaApp {
                 auto_copy_active,
             });
         }
+    }
+
+    pub(super) fn primary_terminal_exe(&self) -> String {
+        if !self.primary_terminal.is_empty() {
+            return self.primary_terminal.clone();
+        }
+        self.active_terminal_exe()
     }
 
     pub(super) fn active_terminal_exe(&self) -> String {
@@ -166,22 +174,23 @@ impl AdvancedMetaApp {
         entries
     }
 
-    pub(super) fn render_primary_account_combo(
-        &mut self,
+    fn render_account_combo_inner(
+        &self,
         ui: &mut egui::Ui,
         id_salt: &str,
         width: f32,
         detailed: bool,
-    ) {
+        current_path: &str,
+        fallback_exe: &str,
+    ) -> Option<String> {
         let lang = self.language;
         let auto_mt5_terminal = self.s().accounts.auto_mt5_terminal;
-        let primary_exe = self.active_terminal_exe();
         let entries = self.collect_terminal_entries(detailed);
 
-        let selected_text = if self.selected_terminal.is_empty() {
+        let selected_text = if current_path.is_empty() {
             if let Some((_, lbl)) = entries
                 .iter()
-                .find(|(exe, _)| !primary_exe.is_empty() && exe.eq_ignore_ascii_case(&primary_exe))
+                .find(|(exe, _)| !fallback_exe.is_empty() && exe.eq_ignore_ascii_case(fallback_exe))
             {
                 auto_terminal_with_label(lang, lbl)
             } else {
@@ -190,13 +199,13 @@ impl AdvancedMetaApp {
         } else {
             entries
                 .iter()
-                .find(|(exe, _)| exe.eq_ignore_ascii_case(&self.selected_terminal))
+                .find(|(exe, _)| exe.eq_ignore_ascii_case(current_path))
                 .map(|(_, lbl)| lbl.clone())
                 .unwrap_or_else(|| {
                     if self.hide_sensitive_info {
                         "Terminal".to_string()
                     } else {
-                        self.selected_terminal.clone()
+                        current_path.to_string()
                     }
                 })
         };
@@ -206,10 +215,10 @@ impl AdvancedMetaApp {
             .selected_text(selected_text)
             .width(width)
             .show_ui(ui, |ui| {
-                let auto_item = if !primary_exe.is_empty() {
+                let auto_item = if !fallback_exe.is_empty() {
                     if let Some((_, lbl)) = entries
                         .iter()
-                        .find(|(exe, _)| exe.eq_ignore_ascii_case(&primary_exe))
+                        .find(|(exe, _)| exe.eq_ignore_ascii_case(fallback_exe))
                     {
                         auto_terminal_with_label(lang, lbl)
                     } else {
@@ -219,23 +228,22 @@ impl AdvancedMetaApp {
                     auto_mt5_terminal.to_string()
                 };
                 if ui
-                    .selectable_label(self.selected_terminal.is_empty(), auto_item)
+                    .selectable_label(current_path.is_empty(), auto_item)
                     .clicked()
                 {
                     chosen = Some(String::new());
                 }
                 for (exe, lbl) in &entries {
-                    let is_primary =
-                        !primary_exe.is_empty() && primary_exe.eq_ignore_ascii_case(exe);
-                    let row_lbl = if is_primary && self.selected_terminal.is_empty() {
+                    let is_active =
+                        !fallback_exe.is_empty() && fallback_exe.eq_ignore_ascii_case(exe);
+                    let row_lbl = if is_active && current_path.is_empty() {
                         active_terminal_label(lang, lbl)
                     } else {
                         lbl.clone()
                     };
                     if ui
                         .selectable_label(
-                            !self.selected_terminal.is_empty()
-                                && self.selected_terminal.eq_ignore_ascii_case(exe),
+                            !current_path.is_empty() && current_path.eq_ignore_ascii_case(exe),
                             row_lbl,
                         )
                         .clicked()
@@ -244,8 +252,38 @@ impl AdvancedMetaApp {
                     }
                 }
             });
-        if let Some(path) = chosen {
-            self.select_terminal(path);
+        chosen
+    }
+
+    pub(super) fn render_viewed_account_combo(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        width: f32,
+        detailed: bool,
+    ) {
+        let current = self.selected_terminal.clone();
+        let fallback = self.active_terminal_exe();
+        if let Some(path) =
+            self.render_account_combo_inner(ui, id_salt, width, detailed, &current, &fallback)
+        {
+            self.view_terminal(path);
+        }
+    }
+
+    pub(super) fn render_primary_account_combo(
+        &mut self,
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        width: f32,
+        detailed: bool,
+    ) {
+        let current = self.primary_terminal.clone();
+        let fallback = self.primary_terminal_exe();
+        if let Some(path) =
+            self.render_account_combo_inner(ui, id_salt, width, detailed, &current, &fallback)
+        {
+            self.set_primary_terminal(path);
         }
     }
 
@@ -259,7 +297,7 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn sync_account_order(&mut self) {
-        let primary_exe = self.active_terminal_exe();
+        let primary_exe = self.primary_terminal_exe();
         self.multi_account_order.retain(|p| {
             self.multi_slots
                 .iter()
@@ -331,15 +369,34 @@ impl AdvancedMetaApp {
         self.multi_account_order.insert(insert_idx, moved);
 
         if let Some(top_exe) = self.multi_account_order.first().cloned() {
-            let cur_primary = self.active_terminal_exe();
+            let cur_primary = self.primary_terminal_exe();
             if !cur_primary.eq_ignore_ascii_case(&top_exe) {
-                self.select_terminal(top_exe);
+                self.set_primary_terminal(top_exe);
             }
         }
     }
 
-    pub(super) fn select_terminal(&mut self, path: String) {
+    /// Switch only the viewed chart/account feed without altering `primary_terminal`
+    /// or `multi_account_order`. If `primary_terminal` was still Auto (`""`), freeze
+    /// the previously active terminal as Primary so viewing another account doesn't
+    /// silently reassign Primary.
+    pub(super) fn view_terminal(&mut self, path: String) {
+        if self.primary_terminal.is_empty() {
+            let cur = self.active_terminal_exe();
+            if !cur.is_empty() {
+                self.primary_terminal = cur;
+            }
+        }
+        self.switch_viewed_terminal(path);
+    }
+
+    pub(super) fn set_primary_terminal(&mut self, path: String) {
         self.promote_terminal_to_top(&path);
+        self.primary_terminal = path.clone();
+        self.switch_viewed_terminal(path);
+    }
+
+    fn switch_viewed_terminal(&mut self, path: String) {
         self.selected_terminal = path.clone();
         self.mt5_connected = false;
         self.terminal_switching = true;
@@ -468,7 +525,7 @@ impl AdvancedMetaApp {
         if !self.multi_copier_running() {
             return Vec::new();
         }
-        let primary_exe = self.active_terminal_exe();
+        let primary_exe = self.primary_terminal_exe();
         let lang = self.language;
         let hidden = self.hide_sensitive_info;
         let mut disabled = Vec::new();
@@ -616,8 +673,65 @@ impl AdvancedMetaApp {
         }
     }
 
+    /// `(blocked, remaining daily budget)` the copier must respect on this slave.
+    fn slave_guardian_limits(&self, exe: &str) -> (bool, Option<f64>) {
+        let blocked = self
+            .guardian_block_reason_for_targets(&[exe.to_string()])
+            .is_some();
+        if !self.guardian_config.monitor_multi_accounts || !self.is_account_guarded(exe) {
+            return (blocked, None);
+        }
+        let slot = self
+            .multi_slots
+            .iter()
+            .find(|s| s.connected && s.exe_path.eq_ignore_ascii_case(exe));
+        let state = self.guardian_state.slot_states.get(&exe.to_lowercase());
+        let (Some(slot), Some(state)) = (slot, state) else {
+            return (blocked, None);
+        };
+        let ref_bal = state.day_start_balance.unwrap_or(0.0);
+        let realized = slot
+            .account
+            .as_ref()
+            .filter(|a| a.balance > 0.0 && ref_bal > 0.0)
+            .map_or(0.0, |a| a.balance - ref_bal);
+        let budget = super::guardian::remaining_daily_budget(
+            &self.guardian_config,
+            slot.account.as_ref().map(|a| a.equity),
+            ref_bal,
+            realized,
+            slot.positions.iter().map(|p| p.profit + p.swap).sum(),
+        );
+        (blocked, budget)
+    }
+
+    /// Copier symbol -> (tick_value, tick_size).
+    // shortcut: slots report no specs, so mapped symbols reuse the primary's values.
+    fn copier_tick_specs(
+        &self,
+        symbol_map: &std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, (f64, f64)> {
+        let mut specs: std::collections::HashMap<String, (f64, f64)> = self
+            .positions
+            .iter()
+            .map(|p| (p.symbol.clone(), (p.tick_value, p.tick_size)))
+            .chain(
+                self.symbol_specs
+                    .iter()
+                    .map(|(sym, s)| (sym.clone(), (s.tick_value, s.tick_size))),
+            )
+            .filter(|(_, (tv, ts))| *tv > 0.0 && *ts > 0.0)
+            .collect();
+        for (master, copy) in symbol_map {
+            if let Some(&spec) = specs.get(master) {
+                specs.entry(copy.clone()).or_insert(spec);
+            }
+        }
+        specs
+    }
+
     pub(super) fn sync_auto_copier(&mut self, ctx: &egui::Context) {
-        let primary_exe = self.active_terminal_exe();
+        let primary_exe = self.primary_terminal_exe();
         self.sync_account_order();
         let ordered_indices = self.ordered_multi_slot_indices();
         let slaves: Vec<String> = ordered_indices
@@ -645,6 +759,15 @@ impl AdvancedMetaApp {
         self.copy_trader_panel
             .set_poll_interval_ms(if self.faster_meta_copy { 15 } else { 100 });
         let master_login = self.slot_login_for(&primary_exe);
+        // Failed auto-scans become eligible again after a pause, so a broken terminal isn't rescanned every frame.
+        let pair_ui = &mut self.pair_match_ui;
+        pair_ui.auto_scan_failed.retain(|(at, hash)| {
+            let waiting = at.elapsed() < std::time::Duration::from_secs(30);
+            if !waiting {
+                pair_ui.auto_scanned_hashes.remove(hash);
+            }
+            waiting
+        });
         if self.multi_copy_enabled && master_login > 0 {
             for slave_exe in &slaves {
                 let slave_login = self.slot_login_for(slave_exe);
@@ -692,6 +815,10 @@ impl AdvancedMetaApp {
                 first_slave,
                 slave_login,
             );
+            let (blocked, budget) = self.slave_guardian_limits(first_slave);
+            let specs = self.copier_tick_specs(&smap);
+            self.copy_trader_panel.set_guardian_limits(blocked, budget);
+            self.copy_trader_panel.set_tick_specs(specs);
             self.copy_trader_panel.set_symbol_map(smap);
         }
 
@@ -723,12 +850,16 @@ impl AdvancedMetaApp {
                     &slave_exe,
                     slave_login,
                 );
+                let (blocked, budget) = self.slave_guardian_limits(&slave_exe);
+                let specs = self.copier_tick_specs(&smap);
                 let panel = self
                     .extra_copiers
                     .entry(slave_exe.clone())
                     .or_insert_with(|| crate::multi_account::copier::gui::CopyTraderPanel::new(false));
                 panel.sync_as_slave(&primary_exe, &slave_exe, &self.copy_trader_panel);
                 panel.set_symbol_map(smap);
+                panel.set_guardian_limits(blocked, budget);
+                panel.set_tick_specs(specs);
                 if !panel.is_running() {
                     panel.start(ctx);
                 }
@@ -759,6 +890,30 @@ impl AdvancedMetaApp {
                 ),
                 false,
                 true,
+            );
+        }
+
+        let mut copier_notifs = self.copy_trader_panel.drain_notifications();
+        for panel in self.extra_copiers.values() {
+            copier_notifs.extend(panel.drain_notifications());
+        }
+        for (title, body) in copier_notifs {
+            let lower = title.to_ascii_lowercase();
+            let sev = if lower.contains("error") || lower.contains("closed") || lower.contains("fail") {
+                super::notifications::NotificationSeverity::Error
+            } else if lower.contains("warn") || lower.contains("skip") || lower.contains("pause") {
+                super::notifications::NotificationSeverity::Warning
+            } else {
+                super::notifications::NotificationSeverity::Success
+            };
+            self.notify(
+                super::notifications::NotificationKind::Trade,
+                sev,
+                title,
+                body,
+                "",
+                None,
+                8,
             );
         }
     }
@@ -821,7 +976,7 @@ impl AdvancedMetaApp {
                                 self.new_account_name.clear();
                                 self.multi_enabled.insert(info.exe_path.clone(), true);
                                 self.terminals = crate::worker::discover_mt5_terminals();
-                                let primary_exe = self.active_terminal_exe();
+                                let primary_exe = self.primary_terminal_exe();
                                 self.copy_trader_panel.sync_terminals(
                                     &self.terminals,
                                     &primary_exe,
@@ -930,7 +1085,7 @@ impl AdvancedMetaApp {
                     });
                 ui.small(RichText::new(msg).color(pal.warn_fg));
             } else {
-                let p_exe = self.active_terminal_exe();
+                let p_exe = self.primary_terminal_exe();
                 let m_login = self.slot_login_for(&p_exe);
                 if m_login > 0 {
                     let mut total_slaves = 0usize;
@@ -992,11 +1147,18 @@ impl AdvancedMetaApp {
         }
 
         self.sync_account_order();
-        let primary_exe = self.active_terminal_exe();
+        let primary_exe = self.primary_terminal_exe();
         let ordered_indices = self.ordered_multi_slot_indices();
-        ui.checkbox(&mut self.lock_account_order, s.accounts.lock_account_order);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.lock_account_order, s.accounts.lock_account_order);
+            if ui.checkbox(&mut self.hide_mt5_windows, s.settings.hide_mt5_windows).changed() {
+                self.last_mt5_hide_sweep = None;
+                self.sync_mt5_window_visibility();
+            }
+        });
         let locked = self.lock_account_order;
         let mut switch_to_exe: Option<String> = None;
+        let mut toggle_mt5_vis: Option<(String, bool)> = None;
         let mut reorder_req: Option<(String, String, bool)> = None;
         let mut drag_preview_idx: Option<(usize, String, bool, egui::Vec2)> = None;
         let dragging_exe = if locked {
@@ -1169,6 +1331,18 @@ impl AdvancedMetaApp {
                                 if ui.radio(is_primary, radio_lbl).clicked() && !is_primary {
                                     switch_to_exe = Some(slot.exe_path.clone());
                                 }
+                                if self.hide_mt5_windows {
+                                    let key = slot.exe_path.to_ascii_lowercase();
+                                    let shown = self.shown_mt5_overrides.contains(&key);
+                                    let btn_lbl = if shown {
+                                        if matches!(lang, crate::i18n::Language::Turkish) { "MT5 Gizle" } else { "Hide MT5" }
+                                    } else {
+                                        if matches!(lang, crate::i18n::Language::Turkish) { "MT5 Göster" } else { "Show MT5" }
+                                    };
+                                    if ui.small_button(btn_lbl).clicked() {
+                                        toggle_mt5_vis = Some((key, !shown));
+                                    }
+                                }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.small(trade_line);
                                 });
@@ -1332,8 +1506,17 @@ impl AdvancedMetaApp {
                 self.reorder_multi_account(&src, &dst, after);
             }
         }
+        if let Some((key, show)) = toggle_mt5_vis {
+            if show {
+                self.shown_mt5_overrides.insert(key);
+            } else {
+                self.shown_mt5_overrides.remove(&key);
+            }
+            self.last_mt5_hide_sweep = None;
+            self.sync_mt5_window_visibility();
+        }
         if let Some(exe) = switch_to_exe {
-            self.select_terminal(exe);
+            self.set_primary_terminal(exe);
         }
         });
     }

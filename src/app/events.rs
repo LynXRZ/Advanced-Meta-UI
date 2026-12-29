@@ -35,9 +35,9 @@ impl AdvancedMetaApp {
             let msg = alert_triggered_msg(lang, &f.symbol, f.condition.label(lang), f.value, f.bid, f.ask);
             self.push_log(tag, msg.clone(), true, false);
             let sev = match f.priority {
-                3 => NotificationSeverity::Error,
-                1 => NotificationSeverity::Info,
-                _ => NotificationSeverity::Warning,
+                1 => NotificationSeverity::Error,
+                2 => NotificationSeverity::Warning,
+                _ => NotificationSeverity::Info,
             };
             self.notify(
                 NotificationKind::PriceAlarm {
@@ -46,7 +46,7 @@ impl AdvancedMetaApp {
                     priority: f.priority,
                 },
                 sev,
-                format!("[P{}] {}", f.priority, f.symbol),
+                f.symbol.clone(),
                 msg.clone(),
                 f.note.clone(),
                 Some(f.symbol.clone()),
@@ -506,7 +506,9 @@ impl AdvancedMetaApp {
                             self.show_algo_trading_warning = true;
                         }
                         if self.hide_sensitive_info {
-                            let label = format!("Terminal {}", idx + 1);
+                            // Results skip terminals, so number by slot; `idx` only if the slot is gone.
+                            let slot_idx = self.multi_slots.iter().position(|s| s.label == r.label);
+                            let label = format!("Terminal {}", slot_idx.unwrap_or(idx) + 1);
                             let status = if r.ok { "OK" } else { "Failed" };
                             self.push_log(
                                 &multi_log_tag(lang, &label),
@@ -576,7 +578,10 @@ impl AdvancedMetaApp {
                         self.pair_match_ui.auto_scan_progress = None;
                         let (_, _, login_a, login_b) =
                             self.pair_match_ui.auto_scan_active.take().unwrap();
-                        if error.is_none() && login_a > 0 && login_b > 0 {
+                        if error.is_some() {
+                            let hash = crate::multi_account::compute_account_pair_hash(login_a, login_b);
+                            self.pair_match_ui.auto_scan_failed.push((std::time::Instant::now(), hash));
+                        } else if login_a > 0 && login_b > 0 {
                             crate::multi_account::replace_matches_for_pair(
                                 &mut self.saved_pair_matches,
                                 &exe_a,

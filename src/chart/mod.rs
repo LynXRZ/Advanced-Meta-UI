@@ -384,6 +384,7 @@ pub struct ChartParams<'a> {
     pub show_volume: bool,
     pub indicators: &'a [crate::indicators::ChartIndicator],
     pub show_trade_lines: bool,
+    pub show_bid_ask_lines: bool,
     pub hide_sensitive_info: bool,
     pub empty_status: Option<&'a str>,
     pub can_retry: bool,

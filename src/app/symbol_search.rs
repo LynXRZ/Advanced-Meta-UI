@@ -18,6 +18,16 @@ pub(super) struct SymbolSearch {
     query: String,
     selected: usize,
     cursor_placed: bool,
+    pub(super) add_to_watchlist: bool,
+}
+
+impl SymbolSearch {
+    pub(super) fn for_watchlist() -> Self {
+        Self {
+            add_to_watchlist: true,
+            ..Default::default()
+        }
+    }
 }
 
 fn is_symbol_char(c: char) -> bool {
@@ -223,7 +233,15 @@ impl AdvancedMetaApp {
                 ui.set_width(480.0);
                 let total = filter_symbols(symbols, &state.query).len();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(s.symbol_search.title).size(16.0).strong());
+                    let title = if state.add_to_watchlist {
+                        match self.language {
+                            crate::i18n::Language::English => "Add Symbol to Watchlist",
+                            crate::i18n::Language::Turkish => "İzleme Listesine Sembol Ekle",
+                        }
+                    } else {
+                        s.symbol_search.title
+                    };
+                    ui.label(RichText::new(title).size(16.0).strong());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         pill(ui, pal, &total.to_string(), pal.muted_fg);
                         if let Some((sym, tf)) = &current {
@@ -355,6 +373,9 @@ impl AdvancedMetaApp {
             });
 
         if let Some(symbol) = picked {
+            if state.add_to_watchlist {
+                self.add_watchlist_symbol(symbol.clone());
+            }
             if let Some(tf) = self.panes.get(self.active_pane).map(|p| p.timeframe) {
                 self.switch_symbol_or_tf(symbol, tf);
             }

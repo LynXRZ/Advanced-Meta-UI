@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::mt5_pipe::{
     connect_slot_with_fallback, normalize_lot, resolve_symbol_for_account, round_to_digits,
-    AnyMt5Client, DirectMt5Client, PipePosition, PipeOrder, PipeTradeResult, MAGIC_MULTI_TRADER,
+    AnyMt5Client, DirectMt5Client, PipeTradeResult, MAGIC_MULTI_TRADER,
     ORDER_TYPE_BUY_LIMIT, ORDER_TYPE_BUY_STOP, ORDER_TYPE_SELL_LIMIT, ORDER_TYPE_SELL_STOP,
     POS_TYPE_BUY, POS_TYPE_SELL,
 };
@@ -67,6 +67,17 @@ impl MultiAccountBridge {
         }
     }
 
+    /// No thread, no terminal; sends are dropped.
+    #[cfg(test)]
+    pub fn inert() -> Self {
+        Self {
+            cmd_tx: mpsc::channel().0,
+            event_rx: mpsc::channel().1,
+            shutdown: Arc::default(),
+            handle: None,
+        }
+    }
+
     pub fn send(&self, cmd: MultiCommand) {
         let _ = self.cmd_tx.send(cmd);
     }
@@ -95,6 +106,35 @@ fn format_trade_msg(action: &str, symbol: &str, vol: Option<f64>, res: &PipeTrad
     }
 }
 
+/// Followers a manual close/cancel-all cannot reach, so the user knows to check them.
+fn skipped_follower_logs(
+    pipes: &[ManagedPipe],
+    sync_cfg: &SyncConfigState,
+    comment_links: &HashMap<String, Vec<LinkedEntry>>,
+    primary_exe: &str,
+    targets: &[LinkedEntry],
+) -> Vec<AccountExecLog> {
+    pipes
+        .iter()
+        .filter(|p| {
+            let exe = &p.info.exe_path;
+            let targeted = targets.iter().any(|t| t.exe_path.eq_ignore_ascii_case(exe));
+            let follower = targeted
+                || sync_cfg.enabled_exes.iter().any(|e| e.eq_ignore_ascii_case(exe))
+                || comment_links.values().flatten().any(|e| e.exe_path.eq_ignore_ascii_case(exe));
+            let offline = !p.state.connected || !p.state.terminal_connected;
+            !exe.eq_ignore_ascii_case(primary_exe)
+                && follower
+                && (p.client.is_none() || (offline && !targeted))
+        })
+        .map(|p| AccountExecLog {
+            label: p.state.label.clone(),
+            ok: false,
+            message: "Skipped: account disconnected or busy, check it manually".to_string(),
+        })
+        .collect()
+}
+
 fn apply_slot_connect_result(
     p: &mut ManagedPipe,
     mode: BridgeMode,
@@ -113,6 +153,7 @@ fn apply_slot_connect_result(
         Err(err) => {
             p.client = None;
             p.state.connected = false;
+            p.state.terminal_connected = false;
             p.state.active_bridge = ActiveBridge::None;
             p.state.status = if err.contains("Offline") || err.contains("pipe") {
                 if mode == BridgeMode::NativeBridge {
@@ -167,6 +208,7 @@ fn run_multi_loop(
                 exe_path: t.exe_path.clone(),
                 label: t.label.clone(),
                 connected: false,
+                terminal_connected: false,
                 active_bridge: ActiveBridge::None,
                 status: "Scanning bridge...".to_string(),
                 account: None,
@@ -231,6 +273,7 @@ fn run_multi_loop(
                                     exe_path: term.exe_path,
                                     label: term.label,
                                     connected: false,
+                                    terminal_connected: false,
                                     active_bridge: ActiveBridge::None,
                                     status: "Not connected".into(),
                                     account: None,
@@ -250,8 +293,21 @@ fn run_multi_loop(
                     force_poll = true;
                 }
                 MultiCommand::SetManualLinks(links) => {
+                    let new_links = manual_to_comment_links(&links);
+                    let key = |e: &LinkedEntry| (e.exe_path.to_lowercase(), e.ticket);
+                    let kept: HashSet<Vec<(String, i64)>> =
+                        new_links.values().map(|v| v.iter().map(key).collect()).collect();
+                    // Forget unlinked pairs so a later primary close never touches them.
+                    for (_, v) in comment_links.iter().filter(|(k, _)| k.starts_with("MANUAL:")) {
+                        if !kept.contains(&v.iter().map(key).collect::<Vec<_>>()) {
+                            for e in v {
+                                tracked_linked_pos.remove(&key(e));
+                                tracked_linked_orders.remove(&key(e));
+                            }
+                        }
+                    }
                     comment_links.retain(|k, _| !k.starts_with("MANUAL:"));
-                    comment_links.extend(manual_to_comment_links(&links));
+                    comment_links.extend(new_links);
                     sltp_retry.clear();
                     ord_retry.clear();
                     force_poll = true;
@@ -265,6 +321,7 @@ fn run_multi_loop(
                             p.client = None;
                             p.connecting = false;
                             p.state.connected = false;
+                            p.state.terminal_connected = false;
                             p.state.active_bridge = ActiveBridge::None;
                             p.state.status = format!("Switching to {}...", bridge_mode.short_label());
                             p.next_connect_at = Instant::now();
@@ -282,6 +339,12 @@ fn run_multi_loop(
                         sltp_retry.clear();
                         ord_retry.clear();
                     }
+                    // Paused or disabled followers must never be closed later for what happened meanwhile.
+                    let still_synced = |exe: &str| {
+                        sync_linked && enabled_exes.iter().any(|e| e.eq_ignore_ascii_case(exe))
+                    };
+                    tracked_linked_pos.retain(|k, _| still_synced(&k.0));
+                    tracked_linked_orders.retain(|k, _| still_synced(&k.0));
                     // Auto-launch enabled multi-account terminals (once per exe, see LAUNCHED_TERMINALS).
                     crate::worker::launch_extra_terminals(bridge_mode, &enabled_exes);
                     sync_cfg = SyncConfigState {
@@ -491,7 +554,7 @@ fn run_multi_loop(
                         );
                         logs.push(AccountExecLog {
                             label: lbl,
-                            ok: res.ok && res.error.is_empty(),
+                            ok: res.ok,
                             message: msg,
                         });
                     }
@@ -655,6 +718,11 @@ fn run_multi_loop(
                         "",
                         sync_linked,
                     );
+                    let mut logs = if sync_linked {
+                        skipped_follower_logs(&pipes, &sync_cfg, &comment_links, &primary_exe, &targets)
+                    } else {
+                        Vec::new()
+                    };
                     let mut to_close: Vec<(usize, AnyMt5Client, String, i64, String, i32, f64)> = Vec::new();
                     for t in targets {
                         if let Some(idx) = pipes
@@ -691,7 +759,6 @@ fn run_multi_loop(
                             }
                             handles.into_iter().filter_map(|h| h.join().ok()).collect()
                         });
-                    let mut logs = Vec::new();
                     for (idx, client, lbl, sym, res) in results {
                         pipes[idx].client = Some(client);
                         logs.push(AccountExecLog {
@@ -722,6 +789,11 @@ fn run_multi_loop(
                         "",
                         sync_linked,
                     );
+                    let mut logs = if sync_linked {
+                        skipped_follower_logs(&pipes, &sync_cfg, &comment_links, &primary_exe, &targets)
+                    } else {
+                        Vec::new()
+                    };
                     let mut active = checkout_clients(&mut pipes, &targets);
                     let results: Vec<(usize, AnyMt5Client, String, String, PipeTradeResult)> =
                         thread::scope(|s| {
@@ -734,7 +806,6 @@ fn run_multi_loop(
                             }
                             handles.into_iter().filter_map(|h| h.join().ok()).collect()
                         });
-                    let mut logs = Vec::new();
                     for (idx, client, lbl, sym, res) in results {
                         pipes[idx].client = Some(client);
                         logs.push(AccountExecLog {
@@ -780,6 +851,34 @@ fn run_multi_loop(
                                     label: lbl,
                                     ok: res.ok && res.error.is_empty(),
                                     message: format_trade_msg("Close", &pm.symbol, None, &res),
+                                }],
+                            });
+                            force_poll = true;
+                            fast_poll_until = Instant::now() + Duration::from_secs(2);
+                        }
+                    }
+                }
+                MultiCommand::CancelSlotOrder { exe_path, ticket } => {
+                    if let Some(idx) = pipes
+                        .iter()
+                        .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_path))
+                    {
+                        let ord_match = pipes[idx]
+                            .state
+                            .orders
+                            .iter()
+                            .find(|o| o.ticket == ticket as i64)
+                            .cloned();
+                        if let (Some(om), Some(mut client)) = (ord_match, pipes[idx].client.take()) {
+                            let res = client.cancel_pending(om.ticket);
+                            let lbl = pipes[idx].state.label.clone();
+                            pipes[idx].client = Some(client);
+                            let _ = event_tx.send(MultiEvent::BatchLog {
+                                title: format!("Guardian Cancel #{ticket}"),
+                                results: vec![AccountExecLog {
+                                    label: lbl,
+                                    ok: res.ok && res.error.is_empty(),
+                                    message: format_trade_msg("Cancel Order", &om.symbol, None, &res),
                                 }],
                             });
                             force_poll = true;
@@ -908,7 +1007,8 @@ fn run_multi_loop(
             for p in &mut pipes {
                 if let Some(c) = p.client.as_mut() {
                     match c.fetch_snapshot() {
-                        Ok((acct, term_trade_allowed, positions, orders)) => {
+                        Ok((acct, term_trade_allowed, term_connected, positions, orders)) => {
+                            p.state.terminal_connected = term_connected;
                             p.state.account = Some(acct);
                             p.state.terminal_trade_allowed = term_trade_allowed;
                             p.state.positions = positions;
@@ -919,6 +1019,7 @@ fn run_multi_loop(
                         Err(err) => {
                             p.client = None;
                             p.state.connected = false;
+                            p.state.terminal_connected = false;
                             p.state.active_bridge = ActiveBridge::None;
                             p.state.status = err;
                             p.state.account = None;
@@ -1002,12 +1103,12 @@ fn run_multi_loop(
             }
 
             if !fast_work.is_empty() {
-                let fast_results: Vec<(usize, AnyMt5Client, Result<(Vec<PipePosition>, Vec<PipeOrder>), String>)> =
+                let fast_results: Vec<(usize, AnyMt5Client, Result<_, String>)> =
                     thread::scope(|s| {
                         let mut handles = Vec::with_capacity(fast_work.len());
                         for (idx, mut client) in fast_work {
                             handles.push(s.spawn(move || {
-                                let res = client.fetch_positions_orders();
+                                let res = client.fetch_snapshot();
                                 (idx, client, res)
                             }));
                         }
@@ -1017,7 +1118,10 @@ fn run_multi_loop(
                 let mut any_changed = false;
                 for (idx, client, res) in fast_results {
                     match res {
-                        Ok((pos, ord)) => {
+                        Ok((acct, trade_allowed, term_connected, pos, ord)) => {
+                            pipes[idx].state.account = Some(acct);
+                            pipes[idx].state.terminal_trade_allowed = trade_allowed;
+                            pipes[idx].state.terminal_connected = term_connected;
                             if positions_or_orders_changed(
                                 &pipes[idx].state.positions,
                                 &pos,
@@ -1031,6 +1135,8 @@ fn run_multi_loop(
                             pipes[idx].client = Some(client);
                         }
                         Err(_) => {
+                            // Stale lists; the next full poll drops the client.
+                            pipes[idx].state.terminal_connected = false;
                             pipes[idx].client = Some(client);
                         }
                     }
@@ -1096,7 +1202,7 @@ fn run_multi_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mt5_pipe::strip_common_suffix;
+    use crate::mt5_pipe::{strip_common_suffix, PipeOrder, PipePosition};
     use crate::protocol::BarItem;
 
     fn mk_pipe(exe: &str, positions: Vec<PipePosition>) -> ManagedPipe {
@@ -1114,6 +1220,7 @@ mod tests {
                 exe_path: exe.into(),
                 label: exe.into(),
                 connected: true,
+                terminal_connected: true,
                 active_bridge: ActiveBridge::Rust,
                 status: "Connected".into(),
                 account: None,
@@ -1123,6 +1230,36 @@ mod tests {
                 orders: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn close_sync_waits_for_terminal_and_forgets_other_master_logins() {
+        let mut pipes = vec![mk_pipe("a", Vec::new()), mk_pipe("b", Vec::new())];
+        pipes[0].state.terminal_connected = false;
+        let cfg = SyncConfigState {
+            primary_exe: "a".into(),
+            enabled_exes: vec!["b".into()],
+            sync_linked: true,
+            auto_copy_active: false,
+        };
+        let entry = TrackedLinkedPosition {
+            master_login: 1,
+            primary_exe_lower: "a".into(),
+            primary_ticket: 10,
+            primary_pos_id: 10,
+            fail_count: 0,
+            last_attempt: Instant::now(),
+        };
+        let mut tracked = HashMap::from([(("b".to_string(), 20), entry)]);
+        let (tx, _rx) = mpsc::channel();
+
+        sync_linked_positions_close(&mut pipes, &HashMap::new(), &cfg, &mut tracked, &tx);
+        assert_eq!(tracked.len(), 1);
+
+        // Primary back, but logged into a different account (login 0 here).
+        pipes[0].state.terminal_connected = true;
+        sync_linked_positions_close(&mut pipes, &HashMap::new(), &cfg, &mut tracked, &tx);
+        assert!(tracked.is_empty());
     }
 
     #[test]

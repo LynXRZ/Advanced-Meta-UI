@@ -12,13 +12,13 @@ use crate::i18n::{
     no_sl_warning_msg, realized_today_line, realized_today_line_masked, sl_reverted_msg,
     terminal_display_label, Language,
 };
-use crate::mt5_pipe::POS_TYPE_BUY;
-use crate::multi_account::MultiCommand;
-use crate::protocol::{DriverCommand, HistoryDealItem, PositionItem};
+use crate::mt5_pipe::{normalize_lot, resolve_symbol_for_account, PipeOrder, PipePosition, POS_TYPE_BUY};
+use crate::multi_account::{resolve_pair_match_for_accounts, BroadcastLotMode, MultiCommand};
+use crate::protocol::{DriverCommand, HistoryDealItem, OrderItem, PositionItem};
 use crate::theme::ThemePalette;
 use crate::toolbox::ToolboxAction;
 
-use super::AdvancedMetaApp;
+use super::{AdvancedMetaApp, SymbolSpecCached};
 
 /// Grace period given to a stop-loss-less open position before Guardian closes it,
 /// when `require_sl_enabled` is on. Fixed rather than configurable -- "about 1 minute."
@@ -36,11 +36,14 @@ const CLOSE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 pub(super) struct SlotGuardianState {
     pub(super) label: String,
     pub(super) day_start_balance: Option<f64>,
+    /// `exe|login` the day-start balance belongs to, so an account switch re-latches it.
+    pub(super) day_start_key: String,
     pub(super) breaches: Vec<GuardianBreach>,
     pub(super) approved_sl: HashMap<u64, f64>,
     pub(super) no_sl_warned_at: HashMap<u64, Instant>,
     pub(super) close_requested: HashMap<u64, Instant>,
     pub(super) sl_revert_sent_at: HashMap<u64, Instant>,
+    pub(super) order_cancel_requested: HashMap<u64, Instant>,
 }
 
 /// Runtime-only Guardian state -- not persisted (unlike `GuardianConfig`, which
@@ -62,6 +65,8 @@ pub(super) struct GuardianRuntimeState {
     pub(super) no_sl_warned_at: HashMap<u64, Instant>,
     /// Tickets a close was last requested for -- allows retry after backoff if rejected.
     pub(super) close_requested: HashMap<u64, Instant>,
+    /// Pending orders a cancel was last requested for -- same retry backoff as closes.
+    pub(super) order_cancel_requested: HashMap<u64, Instant>,
     /// Last time an SL revert was sent for a ticket -- debounces repeated reverts.
     pub(super) sl_revert_sent_at: HashMap<u64, Instant>,
     /// Last Guardian-tagged `GetHistory` request ID awaiting a response, so stale
@@ -69,6 +74,31 @@ pub(super) struct GuardianRuntimeState {
     pub(super) pending_guardian_req_id: Option<String>,
     /// Per-multi-slot Guardian runtime state (keyed by lowercase `exe_path`).
     pub(super) slot_states: HashMap<String, SlotGuardianState>,
+    /// Secondary day-start balances, persisted across restarts. Loaded on first use.
+    pub(super) slot_day_starts: Option<DayStarts>,
+}
+
+/// `exe|login` -> (local date, balance at first sight that day).
+type DayStarts = HashMap<String, (String, f64)>;
+
+fn day_starts_file_path() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = std::path::PathBuf::from(appdata).join("AdvancedMetaUI");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("guardian_day_start.json");
+    }
+    std::env::temp_dir().join("advanced_meta_ui_guardian_day_start.json")
+}
+
+/// Returns today's stored balance for `key`, or latches `balance` (second value `true`: needs saving).
+fn latch_day_start(map: &mut DayStarts, key: &str, today: &str, balance: f64) -> (f64, bool) {
+    if let Some((date, stored)) = map.get(key) {
+        if date == today {
+            return (*stored, false);
+        }
+    }
+    map.insert(key.to_string(), (today.to_string(), balance));
+    (balance, true)
 }
 
 /// A currently-active Guardian breach, used both for the right-drawer status
@@ -199,7 +229,8 @@ fn compute_breaches(
                 breaches.push(GuardianBreach::DailyLoss { limit, current });
             }
         }
-        if cfg.daily_drawdown_enabled {
+        // Zero equity is an account that hasn't loaded yet, not a total loss.
+        if cfg.daily_drawdown_enabled && equity > 0.0 {
             let limit = resolve_limit_dollar(cfg.daily_drawdown_mode, reference_balance);
             let current = reference_balance - equity;
             if check_breach(current, limit) {
@@ -226,6 +257,175 @@ fn breach_triggers_closure(breaches: &[GuardianBreach]) -> bool {
     breaches
         .iter()
         .any(|b| matches!(b, GuardianBreach::DailyLoss { .. } | GuardianBreach::DailyDrawdown { .. }))
+}
+
+/// Remaining daily risk budget in account currency (minimum of remaining daily
+/// drawdown and remaining daily loss), or `None` when Guardian Block mode /
+/// max-risk-per-trade / limits are not active.
+pub(super) fn remaining_daily_budget(
+    cfg: &GuardianConfig,
+    equity: Option<f64>,
+    reference_balance: f64,
+    realized_pnl: f64,
+    floating_pnl: f64,
+) -> Option<f64> {
+    if !cfg.enabled
+        || cfg.mode != GuardianMode::Block
+        || !cfg.max_risk_per_trade_enabled
+        || reference_balance <= 0.0
+    {
+        return None;
+    }
+    let mut min_rem: Option<f64> = None;
+    if cfg.daily_drawdown_enabled {
+        let limit_dd = resolve_limit_dollar(cfg.daily_drawdown_mode, reference_balance);
+        // Negative when in profit: open SL risk is measured from current price, so the
+        // headroom has to include the profit that risk would give back.
+        let cur_dd = equity.filter(|&eq| eq > 0.0).map(|eq| reference_balance - eq).unwrap_or(0.0);
+        let rem_dd = (limit_dd - cur_dd).max(0.0);
+        min_rem = Some(min_rem.map_or(rem_dd, |m| m.min(rem_dd)));
+    }
+    if cfg.daily_loss_enabled {
+        let limit_loss = resolve_limit_dollar(cfg.daily_loss_mode, reference_balance);
+        let rem_loss = (limit_loss + realized_pnl + floating_pnl).max(0.0);
+        min_rem = Some(min_rem.map_or(rem_loss, |m| m.min(rem_loss)));
+    }
+    min_rem
+}
+
+/// Estimates the dollar SL risk of a market or pending order (`None` if SL or spec is missing).
+pub(super) fn estimate_trade_sl_risk_usd(
+    side_or_type: &str,
+    entry_price: f64,
+    sl: f64,
+    volume: f64,
+    tick_value: f64,
+    tick_size: f64,
+) -> Option<f64> {
+    if sl <= 0.0 || entry_price <= 0.0 || volume <= 0.0 || tick_value <= 0.0 || tick_size <= 0.0 {
+        return None;
+    }
+    let is_buy = side_or_type.to_ascii_uppercase().contains("BUY");
+    let loss_dist = if is_buy {
+        (entry_price - sl).max(0.0)
+    } else {
+        (sl - entry_price).max(0.0)
+    };
+    Some((loss_dist / tick_size) * tick_value * volume)
+}
+
+/// SL risk an open position still carries: from the current price, since the move from
+/// the open price is already in equity/floating P&L and would be counted twice.
+fn position_sl_risk(pos: &PositionItem, tick_value: f64, tick_size: f64) -> Option<f64> {
+    let price = if pos.current_price > 0.0 { pos.current_price } else { pos.open_price };
+    estimate_trade_sl_risk_usd(&pos.side, price, pos.sl, pos.volume, tick_value, tick_size)
+}
+
+/// Total SL risk already committed by open positions and pending orders.
+/// `spec_for` supplies `(tick_value, tick_size)` for items that don't carry their own.
+// shortcut: legs with no SL or no symbol spec count as 0; the no-SL rules deal with those.
+fn open_and_pending_sl_risk(
+    positions: &[PositionItem],
+    orders: &[OrderItem],
+    spec_for: impl Fn(&str) -> (f64, f64),
+) -> f64 {
+    let pick = |tv: f64, ts: f64, sym: &str| if tv > 0.0 && ts > 0.0 { (tv, ts) } else { spec_for(sym) };
+    let open: f64 = positions
+        .iter()
+        .filter_map(|p| {
+            let (tv, ts) = pick(p.tick_value, p.tick_size, &p.symbol);
+            position_sl_risk(p, tv, ts)
+        })
+        .sum();
+    let pending: f64 = orders
+        .iter()
+        .filter_map(|o| {
+            let (tv, ts) = pick(o.tick_value, o.tick_size, &o.symbol);
+            estimate_trade_sl_risk_usd(&o.order_type, o.price, o.sl, o.volume, tv, ts)
+        })
+        .sum();
+    open + pending
+}
+
+fn lookup_spec(
+    specs: &HashMap<String, SymbolSpecCached>,
+    positions: &[PositionItem],
+    symbol: &str,
+) -> (f64, f64) {
+    specs
+        .get(symbol)
+        .map(|s| (s.tick_value, s.tick_size))
+        .filter(|&(tv, ts)| tv > 0.0 && ts > 0.0)
+        .or_else(|| {
+            positions
+                .iter()
+                .find(|p| p.symbol == symbol && p.tick_value > 0.0 && p.tick_size > 0.0)
+                .map(|p| (p.tick_value, p.tick_size))
+        })
+        .unwrap_or((0.0, 0.0))
+}
+
+fn slot_position_item(p: &PipePosition) -> PositionItem {
+    PositionItem {
+        ticket: p.ticket as u64,
+        symbol: p.symbol.clone(),
+        side: if p.pos_type == POS_TYPE_BUY { "BUY" } else { "SELL" }.into(),
+        volume: p.volume,
+        open_price: p.open_price,
+        current_price: p.current_price,
+        sl: p.sl,
+        tp: p.tp,
+        profit: p.profit,
+        swap: p.swap,
+        comment: p.comment.clone(),
+        open_time: p.open_time,
+        tick_value: 0.0,
+        tick_size: 0.0,
+    }
+}
+
+fn slot_order_item(o: &PipeOrder) -> OrderItem {
+    OrderItem {
+        ticket: o.ticket as u64,
+        symbol: o.symbol.clone(),
+        order_type: if o.ord_type % 2 == 0 { "BUY" } else { "SELL" }.into(),
+        volume: o.volume,
+        price: o.open_price,
+        sl: o.sl,
+        tp: o.tp,
+        time_setup: o.setup_time,
+        comment: o.comment.clone(),
+        tick_value: 0.0,
+        tick_size: 0.0,
+    }
+}
+
+/// `true` (and records `now`) when `ticket` hasn't been requested within `CLOSE_RETRY_BACKOFF`.
+fn claim_retry(requested: &mut HashMap<u64, Instant>, ticket: u64, now: Instant) -> bool {
+    if requested.get(&ticket).is_some_and(|at| now.duration_since(*at) < CLOSE_RETRY_BACKOFF) {
+        return false;
+    }
+    requested.insert(ticket, now);
+    true
+}
+
+/// Why a pending order must be cancelled, or `None` to leave it alone.
+fn order_cancel_reason(
+    order: &OrderItem,
+    cfg: &GuardianConfig,
+    breached: bool,
+    budget: Option<f64>,
+    (tick_value, tick_size): (f64, f64),
+) -> Option<String> {
+    if breached {
+        return Some("daily limit breached".into());
+    }
+    if cfg.max_risk_per_trade_enabled && order.sl == 0.0 {
+        return Some("no stop-loss".into());
+    }
+    let budget = budget?;
+    let risk = estimate_trade_sl_risk_usd(&order.order_type, order.price, order.sl, order.volume, tick_value, tick_size)?;
+    (risk > budget + 0.01).then(|| format!("SL risk ${risk:.2} exceeds remaining daily limit ${budget:.2}"))
 }
 
 /// Whether a position's stop-loss got riskier: removed entirely (`0.0`), or moved
@@ -415,22 +615,47 @@ impl AdvancedMetaApp {
             let slot_st = self.guardian_state.slot_states.entry(key).or_default();
             slot_st.label = display_lbl.clone();
 
-            if slot_st.day_start_balance.is_none() {
-                slot_st.day_start_balance = slot.account.as_ref().map(|a| a.balance);
+            // A zero balance means the account isn't loaded yet; don't latch it.
+            if let Some(acct) = slot.account.as_ref().filter(|a| a.balance > 0.0) {
+                let day_key = format!("{}|{}", slot.exe_path.to_lowercase(), acct.login);
+                if slot_st.day_start_balance.is_none() || slot_st.day_start_key != day_key {
+                    let map = self.guardian_state.slot_day_starts.get_or_insert_with(|| {
+                        std::fs::read_to_string(day_starts_file_path())
+                            .ok()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default()
+                    });
+                    let today = Local::now().date_naive().to_string();
+                    let (balance, changed) = latch_day_start(map, &day_key, &today, acct.balance);
+                    if changed {
+                        if let Ok(json) = serde_json::to_string(map) {
+                            crate::config::WorkspaceConfig::save_json_to_path(&json, &day_starts_file_path());
+                        }
+                    }
+                    slot_st.day_start_balance = Some(balance);
+                    slot_st.day_start_key = day_key;
+                }
             }
 
             let eq = slot.account.as_ref().map(|a| a.equity);
             let ref_bal = slot_st.day_start_balance.unwrap_or(0.0);
+            // shortcut: slots expose no deal history, so realized P&L is the balance change and
+            // counts deposits/withdrawals too; use deals once the bridge can fetch them per slot.
+            let realized = slot
+                .account
+                .as_ref()
+                .filter(|a| a.balance > 0.0 && ref_bal > 0.0)
+                .map_or(0.0, |a| a.balance - ref_bal);
             slot_st.breaches = compute_breaches(
                 &self.guardian_config,
                 eq,
                 ref_bal,
-                0.0,
+                realized,
                 None,
                 now,
             );
 
-            if self.guardian_config.mode != GuardianMode::Block {
+            if self.guardian_config.mode != GuardianMode::Block || self.restricted_mode {
                 continue;
             }
 
@@ -440,28 +665,10 @@ impl AdvancedMetaApp {
             slot_st.close_requested.retain(|t, _| live_tickets.contains(t));
             slot_st.sl_revert_sent_at.retain(|t, _| live_tickets.contains(t));
 
-            let pos_items: Vec<PositionItem> = slot
-                .positions
-                .iter()
-                .map(|p| PositionItem {
-                    ticket: p.ticket as u64,
-                    symbol: p.symbol.clone(),
-                    side: if p.pos_type == POS_TYPE_BUY { "BUY" } else { "SELL" }.into(),
-                    volume: p.volume,
-                    open_price: p.open_price,
-                    current_price: p.current_price,
-                    sl: p.sl,
-                    tp: p.tp,
-                    profit: p.profit,
-                    swap: p.swap,
-                    comment: p.comment.clone(),
-                    open_time: p.open_time,
-                    tick_value: 0.0,
-                    tick_size: 0.0,
-                })
-                .collect();
+            let pos_items: Vec<PositionItem> = slot.positions.iter().map(slot_position_item).collect();
 
             let breached = breach_triggers_closure(&slot_st.breaches);
+            let had_baseline: HashSet<u64> = slot_st.approved_sl.keys().copied().collect();
             let plan = plan_guardian_enforcement(
                 &pos_items,
                 &self.guardian_config,
@@ -494,6 +701,18 @@ impl AdvancedMetaApp {
                     ticket,
                 });
             }
+            let slot_floating: f64 = slot.positions.iter().map(|p| p.profit + p.swap).sum();
+            let slot_budget = remaining_daily_budget(
+                &self.guardian_config,
+                eq,
+                ref_bal,
+                realized,
+                slot_floating,
+            );
+            let live_order_tickets: HashSet<u64> = slot.orders.iter().map(|o| o.ticket as u64).collect();
+            slot_st.order_cancel_requested.retain(|t, _| live_order_tickets.contains(t));
+
+            let reverted_tickets: HashSet<u64> = plan.to_revert.iter().map(|(t, _, _)| *t).collect();
             for (ticket, sl, tp) in plan.to_revert {
                 let should_send = slot_st
                     .sl_revert_sent_at
@@ -510,6 +729,46 @@ impl AdvancedMetaApp {
                     ticket,
                     sl,
                     tp,
+                });
+            }
+
+            let spec_for = |sym: &str| lookup_spec(&self.symbol_specs, &self.positions, sym);
+            if let Some(budget) = slot_budget {
+                for p in &pos_items {
+                    let ticket = p.ticket;
+                    let (tv, ts) = spec_for(&p.symbol);
+                    let Some(risk) = position_sl_risk(p, tv, ts).filter(|&r| r > budget + 0.01) else {
+                        continue;
+                    };
+                    // An SL that is already over budget never becomes the protected baseline.
+                    if !had_baseline.contains(&ticket) {
+                        slot_st.approved_sl.remove(&ticket);
+                    }
+                    if reverted_tickets.contains(&ticket) || !claim_retry(&mut slot_st.close_requested, ticket, now) {
+                        continue;
+                    }
+                    logs_to_push.push(format!(
+                        "[{display_lbl}] Closing #{ticket} ({}): SL risk ${risk:.2} > remaining daily limit ${budget:.2}",
+                        p.symbol
+                    ));
+                    cmds_to_send.push(MultiCommand::CloseSlotPosition {
+                        exe_path: slot.exe_path.clone(),
+                        ticket,
+                    });
+                }
+            }
+            for o in slot.orders.iter().map(slot_order_item) {
+                let spec = spec_for(&o.symbol);
+                let Some(reason) = order_cancel_reason(&o, &self.guardian_config, breached, slot_budget, spec) else {
+                    continue;
+                };
+                if !claim_retry(&mut slot_st.order_cancel_requested, o.ticket, now) {
+                    continue;
+                }
+                logs_to_push.push(format!("[{display_lbl}] Cancelling order #{} ({}): {reason}", o.ticket, o.symbol));
+                cmds_to_send.push(MultiCommand::CancelSlotOrder {
+                    exe_path: slot.exe_path.clone(),
+                    ticket: o.ticket,
                 });
             }
         }
@@ -547,11 +806,14 @@ impl AdvancedMetaApp {
         self.guardian_state.no_sl_warned_at.retain(|t, _| live_tickets.contains(t));
         self.guardian_state.close_requested.retain(|t, _| live_tickets.contains(t));
         self.guardian_state.sl_revert_sent_at.retain(|t, _| live_tickets.contains(t));
+        let live_orders: HashSet<u64> = self.orders.iter().map(|o| o.ticket).collect();
+        self.guardian_state.order_cancel_requested.retain(|t, _| live_orders.contains(t));
 
         let breached = breach_triggers_closure(&self.guardian_state.breaches);
 
         let positions = self.positions.clone();
         let now = Instant::now();
+        let had_baseline: HashSet<u64> = self.guardian_state.approved_sl.keys().copied().collect();
         let plan = plan_guardian_enforcement(
             &positions,
             &self.guardian_config,
@@ -604,9 +866,10 @@ impl AdvancedMetaApp {
                 None,
                 10,
             );
-            self.handle_toolbox_action(ToolboxAction::ClosePosition(ticket));
+            self.apply_toolbox_action(ToolboxAction::ClosePosition(ticket));
         }
 
+        let reverted_tickets: HashSet<u64> = plan.to_revert.iter().map(|(t, _, _)| *t).collect();
         for (ticket, sl, tp) in plan.to_revert {
             let should_send = self
                 .guardian_state
@@ -629,7 +892,89 @@ impl AdvancedMetaApp {
                 None,
                 8,
             );
-            self.handle_toolbox_action(ToolboxAction::ModifyPosition { ticket, sl, tp });
+            self.apply_toolbox_action(ToolboxAction::ModifyPosition { ticket, sl, tp });
+        }
+
+        // Meta-to-Meta per-trade max risk enforcement: close positions and cancel pending
+        // orders whose SL risk exceeds the remaining daily drawdown / loss budget.
+        let primary_eq = self.account.as_ref().map(|a| a.equity);
+        let primary_ref = self
+            .guardian_state
+            .day_start_balance
+            .or_else(|| self.account.as_ref().map(|a| a.balance))
+            .unwrap_or(0.0);
+        let primary_floating: f64 = positions.iter().map(|p| p.profit + p.swap).sum();
+        let budget = remaining_daily_budget(
+            &self.guardian_config,
+            primary_eq,
+            primary_ref,
+            self.guardian_state.realized_pnl_today,
+            primary_floating,
+        );
+        if let Some(budget) = budget {
+            for pos in &positions {
+                if let Some(risk) = position_sl_risk(pos, pos.tick_value, pos.tick_size) {
+                    // An SL that is already over budget never becomes the protected baseline.
+                    if risk > budget + 0.01 && !had_baseline.contains(&pos.ticket) {
+                        self.guardian_state.approved_sl.remove(&pos.ticket);
+                    }
+                    if reverted_tickets.contains(&pos.ticket) {
+                        continue;
+                    }
+                    if risk > budget + 0.01 {
+                        let can_close = self
+                            .guardian_state
+                            .close_requested
+                            .get(&pos.ticket)
+                            .map(|at| now.duration_since(*at) >= CLOSE_RETRY_BACKOFF)
+                            .unwrap_or(true);
+                        if can_close {
+                            self.guardian_state.close_requested.insert(pos.ticket, now);
+                            let msg = format!(
+                                "Closing #{} ({}): SL risk ${risk:.2} exceeds remaining daily limit ${budget:.2}",
+                                pos.ticket, pos.symbol
+                            );
+                            self.push_log(tag, msg.clone(), false, true);
+                            self.notify(
+                                super::notifications::NotificationKind::Guardian,
+                                super::notifications::NotificationSeverity::Error,
+                                tag,
+                                msg,
+                                "",
+                                Some(pos.symbol.clone()),
+                                10,
+                            );
+                            self.apply_toolbox_action(ToolboxAction::ClosePosition(pos.ticket));
+                        }
+                    }
+                }
+            }
+        }
+
+        for ord in &self.orders.clone() {
+            let spec = if ord.tick_value > 0.0 && ord.tick_size > 0.0 {
+                (ord.tick_value, ord.tick_size)
+            } else {
+                lookup_spec(&self.symbol_specs, &positions, &ord.symbol)
+            };
+            let Some(reason) = order_cancel_reason(ord, &self.guardian_config, breached, budget, spec) else {
+                continue;
+            };
+            if !claim_retry(&mut self.guardian_state.order_cancel_requested, ord.ticket, now) {
+                continue;
+            }
+            let msg = format!("Cancelling order #{} ({}): {reason}", ord.ticket, ord.symbol);
+            self.push_log(tag, msg.clone(), false, true);
+            self.notify(
+                super::notifications::NotificationKind::Guardian,
+                super::notifications::NotificationSeverity::Error,
+                tag,
+                msg,
+                "",
+                Some(ord.symbol.clone()),
+                10,
+            );
+            self.apply_toolbox_action(ToolboxAction::CancelOrder(ord.ticket));
         }
     }
 
@@ -643,7 +988,7 @@ impl AdvancedMetaApp {
         let today = Local::now().date_naive();
         let todays = || deals.iter().filter(|d| deal_is_today(d, offset, today));
         self.guardian_state.realized_pnl_today = sum_net_realized_pnl(todays());
-        if let Some(acct) = &self.account {
+        if let Some(acct) = self.account.as_ref().filter(|a| a.balance > 0.0) {
             self.guardian_state.day_start_balance =
                 Some(acct.balance - self.guardian_state.realized_pnl_today - sum_balance_ops(todays()));
         }
@@ -745,6 +1090,146 @@ impl AdvancedMetaApp {
                         slot_st.label,
                         guardian_block_reason_msg(lang, &parts.join("; "))
                     ));
+                }
+            }
+        }
+        None
+    }
+
+    /// Program-to-Meta pre-trade risk check: blocks new orders before they reach the server
+    /// if the planned SL risk exceeds the remaining daily drawdown or daily loss budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn guardian_trade_risk_block_reason(
+        &self,
+        symbol: &str,
+        side: &str,
+        entry_price: f64,
+        sl: f64,
+        volume: f64,
+        tick_value: f64,
+        tick_size: f64,
+        targets: &[String],
+    ) -> Option<String> {
+        let risk = estimate_trade_sl_risk_usd(side, entry_price, sl, volume, tick_value, tick_size)?;
+        let tr = matches!(self.language, Language::Turkish);
+
+        let primary_eq = self.account.as_ref().map(|a| a.equity);
+        let primary_ref = self
+            .guardian_state
+            .day_start_balance
+            .or_else(|| self.account.as_ref().map(|a| a.balance))
+            .unwrap_or(0.0);
+        let primary_floating: f64 = self.positions.iter().map(|p| p.profit + p.swap).sum();
+        let spec_for = |sym: &str| lookup_spec(&self.symbol_specs, &self.positions, sym);
+        if let Some(budget) = remaining_daily_budget(
+            &self.guardian_config,
+            primary_eq,
+            primary_ref,
+            self.guardian_state.realized_pnl_today,
+            primary_floating,
+        ) {
+            let committed = open_and_pending_sl_risk(&self.positions, &self.orders, spec_for);
+            if risk + committed > budget + 0.01 {
+                return Some(if tr {
+                    format!(
+                        "Emir engellendi ({symbol}): günlük limit henüz dolmadı, ama SL riski (${risk:.2} + açık/bekleyen ${committed:.2}) kalan günlük limiti (${budget:.2}) aşıyor."
+                    )
+                } else {
+                    format!(
+                        "Order blocked ({symbol}): daily limit not hit yet, but SL risk (${risk:.2} + open/pending ${committed:.2}) exceeds remaining daily limit (${budget:.2})."
+                    )
+                });
+            }
+        }
+
+        if self.guardian_config.monitor_multi_accounts {
+            // Mirror the broadcast worker's per-target symbol and volume resolution.
+            let primary_exe = self.active_terminal_exe();
+            let primary_slot_account = self
+                .multi_slots
+                .iter()
+                .find(|s| s.exe_path.eq_ignore_ascii_case(&primary_exe))
+                .and_then(|s| s.account.as_ref());
+            let primary_login = primary_slot_account.map_or(0, |a| a.login);
+            let reference_equity = primary_eq
+                .filter(|&e| e > 0.0)
+                .or_else(|| primary_slot_account.map(|a| a.equity))
+                .unwrap_or(0.0);
+            for exe in targets {
+                if !self.is_account_guarded(exe) {
+                    continue;
+                }
+                let Some(slot) = self
+                    .multi_slots
+                    .iter()
+                    .find(|s| s.connected && s.exe_path.eq_ignore_ascii_case(exe))
+                else {
+                    continue;
+                };
+                let Some(slot_st) = self.guardian_state.slot_states.get(&exe.to_lowercase()) else {
+                    continue;
+                };
+                let eq = slot.account.as_ref().map(|a| a.equity);
+                let ref_bal = slot_st.day_start_balance.unwrap_or(0.0);
+                let realized = slot
+                    .account
+                    .as_ref()
+                    .filter(|a| a.balance > 0.0 && ref_bal > 0.0)
+                    .map_or(0.0, |a| a.balance - ref_bal);
+                let floating: f64 = slot.positions.iter().map(|p| p.profit + p.swap).sum();
+                if let Some(budget) = remaining_daily_budget(
+                    &self.guardian_config,
+                    eq,
+                    ref_bal,
+                    realized,
+                    floating,
+                ) {
+                    let target_symbol = resolve_pair_match_for_accounts(
+                        &self.saved_pair_matches,
+                        &primary_exe,
+                        primary_login,
+                        exe,
+                        slot.account.as_ref().map_or(0, |a| a.login),
+                        symbol,
+                        &slot.symbols,
+                    )
+                    .unwrap_or_else(|| resolve_symbol_for_account(symbol, &slot.symbols));
+                    let mut target_volume = volume;
+                    let target_eq = eq.unwrap_or(0.0);
+                    if self.broadcast_lot_mode == BroadcastLotMode::ProportionalEquity
+                        && reference_equity > 0.0
+                        && target_eq > 0.0
+                    {
+                        let raw = volume * (target_eq / reference_equity);
+                        target_volume = match self.symbol_specs.get(&target_symbol) {
+                            Some(s) => normalize_lot(raw, s.volume_min, s.volume_max, s.volume_step),
+                            None => (raw * 100.0).round() / 100.0,
+                        }
+                        .max(0.01);
+                    }
+                    // shortcut: slots carry no symbol specs; an unknown target symbol reuses the
+                    // primary's tick value/size until the bridge reports per-slot specs.
+                    let (mut tv, mut ts) = spec_for(&target_symbol);
+                    if tv <= 0.0 || ts <= 0.0 {
+                        (tv, ts) = (tick_value, tick_size);
+                    }
+                    let risk = estimate_trade_sl_risk_usd(side, entry_price, sl, target_volume, tv, ts).unwrap_or(0.0);
+                    let positions: Vec<PositionItem> = slot.positions.iter().map(slot_position_item).collect();
+                    let orders: Vec<OrderItem> = slot.orders.iter().map(slot_order_item).collect();
+                    let committed = open_and_pending_sl_risk(&positions, &orders, spec_for);
+                    if risk + committed > budget + 0.01 {
+                        return Some(if tr {
+                            format!(
+                                "[{}] Emir engellendi ({symbol}): günlük limit henüz dolmadı, ama SL riski (${risk:.2} + açık/bekleyen ${committed:.2}) kalan günlük limiti (${budget:.2}) aşıyor.",
+                                slot_st.label
+                            )
+                        } else {
+                            format!(
+                                "[{}] Order blocked ({symbol}): daily limit not hit yet, but SL risk (${risk:.2} + open/pending ${committed:.2}) exceeds remaining daily limit (${budget:.2}).",
+                                slot_st.label
+                            )
+                        });
+                    }
                 }
             }
         }
@@ -932,6 +1417,38 @@ impl AdvancedMetaApp {
         ui.label(RichText::new(s.guardian.protect_sl_heading).strong());
         ui.checkbox(&mut self.guardian_config.protect_sl_enabled, s.guardian.enabled_checkbox);
         ui.weak(s.guardian.protect_sl_hint);
+        if self.guardian_config.protect_sl_enabled && self.guardian_config.mode != GuardianMode::Block {
+            ui.colored_label(
+                pal.warn_fg,
+                if matches!(lang, Language::Turkish) {
+                    "Uyarı modunda pasif — yukarıdan Modu Engelle olarak değiştirin."
+                } else {
+                    "Inactive in Warning mode — switch Mode to Block above."
+                },
+            );
+        }
+        ui.add_space(4.0);
+        ui.separator();
+
+        // --- Max Risk Per Trade ---
+        let tr = matches!(lang, Language::Turkish);
+        ui.label(
+            RichText::new(if tr {
+                "İşlem Başı Maks. Risk (<= Günlük Limit)"
+            } else {
+                "Max Risk Per Trade (<= Daily Limit)"
+            })
+            .strong(),
+        );
+        ui.checkbox(
+            &mut self.guardian_config.max_risk_per_trade_enabled,
+            s.guardian.enabled_checkbox,
+        );
+        ui.weak(if tr {
+            "Sadece Engelle modunda: SL riski kalan günlük düşüş/kayıp limitini aşan uygulama emirlerini engeller; MT5'ten açılan piyasa/limit emirlerini kapatır veya iptal eder."
+        } else {
+            "Block mode only: blocks app orders and closes/cancels MT5 market/limit orders whose SL risk exceeds your remaining daily drawdown/loss budget."
+        });
         ui.add_space(4.0);
         ui.separator();
 
@@ -972,8 +1489,20 @@ impl AdvancedMetaApp {
 }
 
 #[cfg(test)]
+#[path = "guardian_live_tests.rs"]
+mod live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_start_is_latched_once_per_day() {
+        let mut map = DayStarts::new();
+        assert_eq!(latch_day_start(&mut map, "a|1", "2026-01-01", 100.0), (100.0, true));
+        assert_eq!(latch_day_start(&mut map, "a|1", "2026-01-01", 80.0), (100.0, false));
+        assert_eq!(latch_day_start(&mut map, "a|1", "2026-01-02", 80.0), (80.0, true));
+    }
 
     #[test]
     fn inactive_guardian_never_acts_on_checked_guarded_accounts() {
@@ -1488,6 +2017,21 @@ mod tests {
     }
 
     #[test]
+    fn unloaded_account_with_zero_equity_is_not_a_drawdown() {
+        let cfg = GuardianConfig {
+            enabled: true,
+            mode: GuardianMode::Block,
+            daily_drawdown_enabled: true,
+            daily_drawdown_mode: GuardianLimitMode::Percent(1.0),
+            daily_loss_enabled: false,
+            max_risk_per_trade_enabled: true,
+            ..Default::default()
+        };
+        assert!(compute_breaches(&cfg, Some(0.0), 10_000.0, 0.0, None, Instant::now()).is_empty());
+        assert_eq!(remaining_daily_budget(&cfg, Some(0.0), 10_000.0, 0.0, 0.0), Some(100.0));
+    }
+
+    #[test]
     fn no_account_means_no_loss_or_drawdown_breach_even_if_realized_pnl_is_very_negative() {
         let cfg = cfg_with_limits(true, true, false);
         let breaches = compute_breaches(&cfg, None, 10_000.0, -5_000.0, None, Instant::now());
@@ -1533,5 +2077,86 @@ mod tests {
         assert!(plan1.to_close.iter().all(|(_, r)| *r == CloseReason::Breach));
         assert!(plan1.to_revert.is_empty());
         assert!(plan1.new_no_sl_warnings.is_empty());
+    }
+
+    #[test]
+    fn open_risk_is_measured_from_current_price() {
+        // Opened 1.1000, now 1.0970, SL 1.0950: only 20 ticks ($2) are still at risk, not $5.
+        let mut p = pos(1, "BUY", 1.0950, 0.0);
+        p.current_price = 1.0970;
+        assert!((position_sl_risk(&p, 1.0, 0.0001).unwrap() - 2.0).abs() < 1e-6);
+        p.current_price = 0.0; // no quote yet: fall back to the open price
+        assert!((position_sl_risk(&p, 1.0, 0.0001).unwrap() - 5.0).abs() < 1e-6);
+    }
+
+    fn pending(sl: f64) -> OrderItem {
+        OrderItem {
+            ticket: 2,
+            symbol: "EURUSD".into(),
+            order_type: "BUY LIMIT".into(),
+            volume: 0.1,
+            price: 1.1000,
+            sl,
+            tp: 0.0,
+            time_setup: 0,
+            comment: String::new(),
+            tick_value: 0.0, // resolved through the spec fallback
+            tick_size: 0.0,
+        }
+    }
+
+    #[test]
+    fn stacked_orders_add_up_against_the_budget() {
+        let committed =
+            open_and_pending_sl_risk(&[pos(1, "BUY", 1.0950, 0.0)], &[pending(1.0950)], |_| (1.0, 0.0001));
+        assert!((committed - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pending_orders_are_cancelled_on_breach_missing_sl_or_oversize() {
+        let mut cfg = GuardianConfig::default();
+        cfg.max_risk_per_trade_enabled = true;
+        let spec = (1.0, 0.0001);
+        let ok = pending(1.0950);
+        assert!(order_cancel_reason(&ok, &cfg, false, Some(10.0), spec).is_none());
+        assert!(order_cancel_reason(&ok, &cfg, false, Some(1.0), spec).is_some());
+        assert!(order_cancel_reason(&ok, &cfg, true, None, spec).is_some());
+        assert!(order_cancel_reason(&pending(0.0), &cfg, false, None, spec).is_some());
+    }
+
+    #[test]
+    fn floating_profit_counts_toward_drawdown_headroom() {
+        let mut cfg = cfg_with_limits(false, true, false);
+        cfg.enabled = true;
+        cfg.mode = GuardianMode::Block;
+        cfg.max_risk_per_trade_enabled = true;
+        let budget = remaining_daily_budget(&cfg, Some(10_300.0), 10_000.0, 0.0, 300.0);
+        assert_eq!(budget, Some(500.0));
+    }
+
+    #[test]
+    fn per_trade_max_risk_budget_and_sl_estimation() {
+        let mut cfg = cfg_with_limits(true, true, false);
+        cfg.enabled = true;
+        cfg.mode = GuardianMode::Block;
+        cfg.max_risk_per_trade_enabled = true;
+
+        // Ref balance 10_000, equity 9_920 (dd=80 out of 200 -> rem=120),
+        // realized -30, floating -20 (loss=50 out of 100 -> rem=50). Min budget = 50.
+        let budget = remaining_daily_budget(&cfg, Some(9_920.0), 10_000.0, -30.0, -20.0).unwrap();
+        assert!((budget - 50.0).abs() < 1e-6);
+
+        // BUY at 50000 with SL at 49200 (800 pts), 0.10 lot, tick_size=0.01, tick_value=0.01 -> $80 risk (> $50).
+        let risk_buy = estimate_trade_sl_risk_usd("BUY", 50000.0, 49200.0, 0.10, 0.01, 0.01).unwrap();
+        assert!((risk_buy - 80.0).abs() < 1e-6);
+        assert!(risk_buy > budget);
+
+        // SL in profit on a BUY -> 0 risk.
+        let risk_profit = estimate_trade_sl_risk_usd("BUY_LIMIT", 50000.0, 50100.0, 0.10, 0.01, 0.01).unwrap();
+        assert_eq!(risk_profit, 0.0);
+
+        // Warning mode disables budget enforcement.
+        cfg.mode = GuardianMode::Warning;
+        assert!(remaining_daily_budget(&cfg, Some(9_920.0), 10_000.0, -30.0, -20.0).is_none());
     }
 }

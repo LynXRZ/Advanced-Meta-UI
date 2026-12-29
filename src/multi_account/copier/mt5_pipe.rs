@@ -25,6 +25,10 @@ const CMD_SYMBOLS_ALL: u32 = 0xae;
 const CMD_TERMINAL_INFO: u32 = 0xb4;
 const CMD_ACCOUNT_INFO: u32 = 0xbe;
 
+/// Longest wait for one whole read; generous because order_send waits on the broker.
+#[cfg(windows)]
+const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 const STATUS_NOT_FOUND: i32 = -4;
 const STATUS_AUTH_UNSUPPORTED: i32 = -7;
 const STATUS_AUTO_TRADING_DISABLED: i32 = -8;
@@ -725,11 +729,41 @@ impl DirectMt5Worker {
     fn read_exact_pipe(handle: windows_sys::Win32::Foundation::HANDLE, dst: &mut [u8]) -> Result<(), String> {
         use windows_sys::Win32::Foundation::GetLastError;
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
+        let start = Instant::now();
         let mut offset = 0usize;
         while offset < dst.len() {
+            // ReadFile blocks forever on a frozen terminal, so only read what is already there.
+            let mut avail: u32 = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(format!("Pipe PeekNamedPipe failed (Win32 error {})", err));
+            }
+            if avail == 0 {
+                if start.elapsed() >= PIPE_READ_TIMEOUT {
+                    return Err("Pipe read timed out".to_string());
+                }
+                // Spin briefly for fast replies, then back off.
+                if start.elapsed() < Duration::from_millis(2) {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                continue;
+            }
             let remain = &mut dst[offset..];
-            let chunk_len = remain.len().min(0x1_0000) as u32;
+            let chunk_len = remain.len().min(0x1_0000).min(avail as usize) as u32;
             let mut read: u32 = 0;
             let ok = unsafe {
                 ReadFile(
@@ -773,6 +807,7 @@ impl DirectMt5Worker {
         }
         let resp_len = u32::from_le_bytes(len_buf) as usize;
         if resp_len < 8 || resp_len > 64 * 1024 * 1024 {
+            self.pipe = None;
             return Err(format!("[{}] Invalid pipe frame length: {}", self.role, resp_len));
         }
 
@@ -784,6 +819,11 @@ impl DirectMt5Worker {
 
         let resp_cmd = read_u32_le(&resp, 0);
         let status = read_i32_le(&resp, 4);
+        // Every reply echoes its command id; anything else means the stream is out of step.
+        if body.get(..4) != Some(&resp[..4]) {
+            self.pipe = None;
+            return Err(format!("[{}] Pipe stream desync (reply cmd {})", self.role, resp_cmd));
+        }
         let payload = resp[8..].to_vec();
         Ok((resp_cmd, status, payload))
     }

@@ -499,6 +499,92 @@ pub(crate) fn resolve_rust_target_exe(selected: &str, terminals: &[Mt5TerminalIn
         .unwrap_or_default()
 }
 
+/// Shows or hides top-level MT5 windows for a batch of `(exe_path, visible)` pairs
+/// in a single `EnumWindows` pass. Returns the number of windows whose visibility changed.
+#[cfg(windows)]
+pub(crate) fn apply_mt5_window_visibility(targets: &[(String, bool)]) -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        ShowWindow, GW_OWNER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    };
+
+    struct Ctx {
+        targets: Vec<(String, bool)>,
+        changed: usize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = &mut *(lparam as *mut Ctx);
+        if !GetWindow(hwnd, GW_OWNER).is_null() || GetWindowTextLengthW(hwnd) <= 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return 1;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(hproc);
+        if ok == 0 || len == 0 {
+            return 1;
+        }
+        let proc_path = String::from_utf16_lossy(&buf[..len as usize])
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let Some(&(_, visible)) = ctx.targets.iter().find(|(t, _)| *t == proc_path) else {
+            return 1;
+        };
+        let is_vis = IsWindowVisible(hwnd) != 0;
+        if visible && !is_vis {
+            ShowWindow(hwnd, SW_SHOW);
+            ShowWindow(hwnd, SW_RESTORE);
+            ctx.changed += 1;
+        } else if !visible && is_vis {
+            ShowWindow(hwnd, SW_HIDE);
+            ctx.changed += 1;
+        }
+        1
+    }
+
+    let normalized: Vec<(String, bool)> = targets
+        .iter()
+        .filter_map(|(exe, vis)| {
+            let t = exe.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some((t.replace('/', "\\").to_ascii_lowercase(), *vis))
+            }
+        })
+        .collect();
+    if normalized.is_empty() {
+        return 0;
+    }
+    let mut ctx = Ctx {
+        targets: normalized,
+        changed: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut ctx as *mut Ctx as LPARAM);
+    }
+    ctx.changed
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_mt5_window_visibility(_targets: &[(String, bool)]) -> usize {
+    0
+}
+
 /// True once per terminal path (and only if the exe exists): the launch-once guard.
 fn should_launch_terminal(launched: &mut HashSet<PathBuf>, exe: &std::path::Path) -> bool {
     exe.is_file() && launched.insert(exe.to_path_buf())
@@ -1087,6 +1173,21 @@ fn sync_rust_primary_state(
 }
 
 impl WorkerBridge {
+    /// No thread, no terminal: commands stay in the returned receiver.
+    #[cfg(test)]
+    pub fn inert() -> (Self, mpsc::Receiver<DriverCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let bridge = Self {
+            cmd_tx,
+            event_rx: mpsc::channel().1,
+            shutdown: Arc::default(),
+            restart_req: Arc::default(),
+            last_selected_terminal: Arc::default(),
+            bg_alarms: Arc::new(Mutex::new(BackgroundAlarmState::default())),
+        };
+        (bridge, cmd_rx)
+    }
+
     pub fn start(
         ctx: egui::Context,
         initial_mode: BridgeMode,

@@ -952,7 +952,8 @@ impl DirectMt5Client {
             thread::sleep(Duration::from_millis(50));
         }
 
-        client.read_timeout = None;
+        // Stays bounded so a frozen terminal cannot hang the caller's poll loop.
+        client.read_timeout = Some(Duration::from_secs(8));
         Ok(client)
     }
 
@@ -1121,6 +1122,16 @@ impl DirectMt5Client {
             return Err(format!("account_info failed (cmd={}, status={})", rc, st));
         }
         decode_account_info(&pl)
+    }
+
+    /// ENUM_ACCOUNT_TRADE_MODE (0 = demo); lets live tests refuse to trade a real account.
+    #[cfg(test)]
+    pub fn fetch_trade_mode(&mut self) -> Result<u32, String> {
+        let (rc, st, pl) = self.exchange(&CMD_ACCOUNT_INFO.to_le_bytes())?;
+        if rc != CMD_ACCOUNT_INFO || st < 0 || pl.len() < ACCOUNT_INFO_SIZE {
+            return Err(format!("account_info failed (cmd={}, status={})", rc, st));
+        }
+        Ok(read_u32_le(&pl, 0x08))
     }
 
     pub fn fetch_terminal_info(&mut self) -> Result<PipeTerminalInfo, String> {
@@ -1877,7 +1888,8 @@ impl DirectMt5Client {
         }
 
         PipeTradeResult {
-            ok: success && extra_err.is_empty(),
+            // Opened even if SL/TP attach failed; `error` carries the warning.
+            ok: success,
             retcode: res.retcode,
             ret_comment: res.comment,
             error: extra_err,
@@ -2082,22 +2094,21 @@ pub enum AnyMt5Client {
 }
 
 impl AnyMt5Client {
+    /// Returns (account, trade_allowed, terminal_connected, positions, orders).
     pub fn fetch_snapshot(
         &mut self,
-    ) -> Result<(PipeAccountInfo, bool, Vec<PipePosition>, Vec<PipeOrder>), String> {
+    ) -> Result<(PipeAccountInfo, bool, bool, Vec<PipePosition>, Vec<PipeOrder>), String> {
         let AnyMt5Client::Rust(c) = self;
-        let a = c.fetch_account_info()?;
+        let login_before = c.fetch_account_info()?.login;
+        let connected_before = c.fetch_terminal_info()?.connected;
+        // Orders before positions: an order filling mid-poll then shows up in at least one list.
+        let ord = c.fetch_orders_all()?;
+        let pos = c.fetch_positions_all()?;
         let term = c.fetch_terminal_info()?;
-        let pos = c.fetch_positions_all()?;
-        let ord = c.fetch_orders_all()?;
-        Ok((a, term.trade_allowed, pos, ord))
-    }
-
-    pub fn fetch_positions_orders(&mut self) -> Result<(Vec<PipePosition>, Vec<PipeOrder>), String> {
-        let AnyMt5Client::Rust(c) = self;
-        let pos = c.fetch_positions_all()?;
-        let ord = c.fetch_orders_all()?;
-        Ok((pos, ord))
+        let a = c.fetch_account_info()?;
+        // A disconnect or account switch during the poll makes the lists untrustworthy.
+        let connected = connected_before && term.connected && a.login == login_before;
+        Ok((a, term.trade_allowed, connected, pos, ord))
     }
 
     pub fn list_symbols(&mut self) -> Result<Vec<String>, String> {

@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 
 use crate::drawings::{DrawingGeometry, DrawingTool};
 use crate::i18n::{
-    add_symbol_btn, alarm_hits_line, drawing_tool_label, remove_from_watchlist_hover,
+    alarm_hits_line, drawing_tool_label, remove_from_watchlist_hover,
     remove_symbol_item, watchlist_row_hover, Language,
 };
 use crate::indicators::infer_digits;
@@ -128,6 +128,26 @@ pub(crate) fn save_alerts(alerts: &[PriceAlert]) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct WatchlistGroup {
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum WatchlistFile {
+    Grouped {
+        symbols: Vec<String>,
+        #[serde(default)]
+        groups: Vec<WatchlistGroup>,
+    },
+    Legacy(Vec<String>),
+}
+
 fn watchlist_file_path() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let dir = PathBuf::from(appdata).join("AdvancedMetaUI");
@@ -137,20 +157,52 @@ fn watchlist_file_path() -> PathBuf {
     std::env::temp_dir().join("advanced_meta_ui_watchlist.json")
 }
 
-pub(super) fn load_watchlist() -> Vec<String> {
+pub(super) fn load_watchlist_data() -> (Vec<String>, Vec<WatchlistGroup>) {
     let path = watchlist_file_path();
     if let Ok(s) = fs::read_to_string(path) {
-        if let Ok(list) = serde_json::from_str::<Vec<String>>(&s) {
-            return list;
+        if let Ok(parsed) = serde_json::from_str::<WatchlistFile>(&s) {
+            let (symbols, mut groups) = match parsed {
+                WatchlistFile::Grouped { symbols, groups } => (symbols, groups),
+                WatchlistFile::Legacy(symbols) => (symbols, Vec::new()),
+            };
+            let mut seen = std::collections::HashSet::new();
+            for g in &mut groups {
+                g.symbols.retain(|sym| symbols.contains(sym) && seen.insert(sym.clone()));
+            }
+            return (symbols, groups);
         }
     }
-    DEFAULT_WATCHLIST.iter().map(|s| (*s).to_string()).collect()
+    (
+        DEFAULT_WATCHLIST.iter().map(|s| (*s).to_string()).collect(),
+        Vec::new(),
+    )
 }
 
-fn save_watchlist(watchlist: &[String]) {
-    if let Ok(json) = serde_json::to_string_pretty(watchlist) {
+fn save_watchlist_data(watchlist: &[String], groups: &[WatchlistGroup]) {
+    let data = WatchlistFile::Grouped {
+        symbols: watchlist.to_vec(),
+        groups: groups.to_vec(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&data) {
         crate::config::WorkspaceConfig::save_json_to_path(&json, &watchlist_file_path());
     }
+}
+
+fn move_symbol_to_group(groups: &mut [WatchlistGroup], sym: &str, target_group: Option<usize>) {
+    for g in groups.iter_mut() {
+        g.symbols.retain(|s| s != sym);
+    }
+    if let Some(idx) = target_group {
+        if let Some(g) = groups.get_mut(idx) {
+            if !g.symbols.iter().any(|s| s == sym) {
+                g.symbols.push(sym.to_string());
+            }
+        }
+    }
+}
+
+fn symbol_group_index(groups: &[WatchlistGroup], sym: &str) -> Option<usize> {
+    groups.iter().position(|g| g.symbols.iter().any(|s| s == sym))
 }
 
 fn input_frame(pal: &ThemePalette) -> egui::Frame {
@@ -269,7 +321,7 @@ impl AdvancedMetaApp {
     pub(super) fn add_watchlist_symbol(&mut self, sym: String) {
         if !sym.is_empty() && !self.watchlist.contains(&sym) {
             self.watchlist.push(sym);
-            save_watchlist(&self.watchlist);
+            save_watchlist_data(&self.watchlist, &self.watchlist_groups);
             self.sync_subscriptions();
         }
     }
@@ -277,8 +329,11 @@ impl AdvancedMetaApp {
     pub(super) fn remove_watchlist_symbol(&mut self, sym: &str) {
         let before = self.watchlist.len();
         self.watchlist.retain(|s| s != sym);
+        for g in &mut self.watchlist_groups {
+            g.symbols.retain(|s| s != sym);
+        }
         if self.watchlist.len() != before {
-            save_watchlist(&self.watchlist);
+            save_watchlist_data(&self.watchlist, &self.watchlist_groups);
             self.sync_subscriptions();
             if self.active_symbol() == sym {
                 if let Some(next_sym) = self.watchlist.first().cloned() {
@@ -291,65 +346,70 @@ impl AdvancedMetaApp {
 
     pub(super) fn render_right_watchlist(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
+        let tr = lang == Language::Turkish;
         let s = self.s();
         let pal = ThemePalette::for_theme(self.theme);
         // Floating scrollbar keeps the rows aligned with the column header above them.
         ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
 
+        // Add symbol button wired to the existing SymbolSearch modal.
+        let search_btn_resp = input_frame(&pal)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.set_height(24.0);
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                    let lens = icon.center() - Vec2::splat(1.5);
+                    let stroke = Stroke::new(1.5, pal.muted_fg);
+                    ui.painter().circle_stroke(lens, 4.5, stroke);
+                    ui.painter()
+                        .line_segment([lens + Vec2::splat(3.2), lens + Vec2::splat(7.0)], stroke);
+                    ui.label(
+                        RichText::new(if tr { "Sembol ara / ekle..." } else { "Search / add symbol..." })
+                            .color(pal.muted_fg),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("+").size(16.0).color(pal.accent));
+                    });
+                });
+            })
+            .response
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if search_btn_resp.clicked() {
+            self.symbol_search = Some(super::symbol_search::SymbolSearch::for_watchlist());
+        }
+        ui.add_space(3.0);
+
+        // Create new watchlist group row.
         input_frame(&pal).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.set_height(24.0);
-                let (icon, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                let lens = icon.center() - Vec2::splat(1.5);
-                let stroke = Stroke::new(1.5, pal.muted_fg);
-                ui.painter().circle_stroke(lens, 4.5, stroke);
-                ui.painter()
-                    .line_segment([lens + Vec2::splat(3.2), lens + Vec2::splat(7.0)], stroke);
-                let clear_w = if self.watchlist_filter.is_empty() { 0.0 } else { 26.0 };
-                let filter_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.watchlist_filter)
-                        .hint_text(s.watchlist.filter_hint)
-                        .frame(egui::Frame::NONE)
-                        .desired_width(ui.available_width() - clear_w),
-                );
-                if self.focus_watchlist_filter {
-                    filter_resp.request_focus();
-                    self.focus_watchlist_filter = false;
-                }
-                if clear_w > 0.0 {
-                    let clear = egui::Button::image(crate::ui_icons::svg_image(
-                        crate::ui_icons::UiIcon::Close,
-                        12.0,
-                        pal.muted_fg,
-                    ))
-                    .frame(false);
-                    if ui.add_sized([18.0, 18.0], clear).clicked() {
-                        self.watchlist_filter.clear();
-                    }
-                }
-            });
-        });
-        ui.add_space(2.0);
-        input_frame(&pal).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(24.0);
+                ui.set_height(22.0);
                 let w = (ui.available_width() - 30.0).max(20.0);
                 let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_symbol_input)
-                        .hint_text(s.watchlist.add_hint)
+                    egui::TextEdit::singleline(&mut self.new_watchlist_group)
+                        .hint_text(if tr { "Yeni grup adı..." } else { "New group name..." })
                         .frame(egui::Frame::NONE)
                         .desired_width(w),
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let plus = egui::Button::new(RichText::new("+").size(16.0).color(pal.accent))
+                let plus = egui::Button::new(RichText::new("+").size(15.0).color(pal.accent))
                     .frame(false);
-                if ui.add_sized([22.0, 22.0], plus).clicked() || enter {
-                    let sym = self.custom_symbol_input.trim().to_uppercase();
-                    if !sym.is_empty() {
-                        self.add_watchlist_symbol(sym.clone());
-                        self.custom_symbol_input.clear();
-                        let tf = self.active_timeframe();
-                        self.switch_symbol_or_tf(sym, tf);
+                if ui.add_sized([22.0, 20.0], plus).clicked() || enter {
+                    let name = self.new_watchlist_group.trim().to_string();
+                    if !name.is_empty()
+                        && !self
+                            .watchlist_groups
+                            .iter()
+                            .any(|g| g.name.eq_ignore_ascii_case(&name))
+                    {
+                        self.watchlist_groups.push(WatchlistGroup {
+                            name,
+                            collapsed: false,
+                            symbols: Vec::new(),
+                        });
+                        self.new_watchlist_group.clear();
+                        save_watchlist_data(&self.watchlist, &self.watchlist_groups);
                     }
                 }
             });
@@ -385,6 +445,7 @@ impl AdvancedMetaApp {
             head_text(r.center().x, egui::Align2::CENTER_CENTER, s.watchlist.col_change);
         }
         cols.paint_grid(ui.painter(), head, pal.chart_border);
+        ui.add_space(3.0);
 
         // Real digits for the spread column; only for symbols MT5 is already quoting.
         let quoted: Vec<String> = self
@@ -397,27 +458,37 @@ impl AdvancedMetaApp {
             self.symbol_spec_or_fetch(sym);
         }
 
-        let q = self.watchlist_filter.trim().to_lowercase();
         let mut select_sym: Option<String> = None;
         let mut remove_sym: Option<String> = None;
-        let mut add_and_select: Option<String> = None;
         let mut reorder: Option<(String, String, bool)> = None;
+        let mut move_to_group: Option<(String, Option<usize>)> = None;
+        let mut toggle_group: Option<usize> = None;
+        let mut delete_group: Option<usize> = None;
         let dragging = egui::DragAndDrop::payload::<String>(ui.ctx());
         let released = ui.input(|i| i.pointer.any_released());
+        let group_names: Vec<String> = self.watchlist_groups.iter().map(|g| g.name.clone()).collect();
+        let ungrouped: Vec<String> = self
+            .watchlist
+            .iter()
+            .filter(|sym| symbol_group_index(&self.watchlist_groups, sym).is_none())
+            .cloned()
+            .collect();
+        let mut drag_card_width = ui.available_width().max(120.0);
 
         egui::ScrollArea::vertical()
             .id_salt("right_watchlist_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.spacing_mut().item_spacing.y = 3.0;
                 if self.watchlist.is_empty() {
                     ui.weak(s.watchlist.empty_hint);
                 }
-                for sym in &self.watchlist {
-                    if !q.is_empty() && !sym.to_lowercase().contains(&q) {
-                        continue;
-                    }
+
+                let mut render_symbol_card = |ui: &mut egui::Ui,
+                                              sym: &str,
+                                              cur_group: Option<usize>,
+                                              move_to_group: &mut Option<(String, Option<usize>)>| {
                     let d = infer_digits(sym, self.symbol_specs.get(sym).map(|s| s.digits));
                     let tk = self.ticks.get(sym);
                     let bid = tk
@@ -432,9 +503,11 @@ impl AdvancedMetaApp {
                         daily_change_pct(t.bid, *self.daily_ref_prices.get(sym)?)
                     });
                     let (change_txt, change_sign) = format_change(change);
-                    let is_active = *sym == self.active_symbol();
+                    let is_active = sym == self.active_symbol();
+                    let is_dragged = dragging.as_deref().map(String::as_str) == Some(sym);
 
                     let row_w = ui.available_width().max(1.0);
+                    drag_card_width = row_w;
                     let (rect, _) =
                         ui.allocate_exact_size(Vec2::new(row_w, 32.0), egui::Sense::hover());
                     let cols = Columns::new(rect);
@@ -444,7 +517,6 @@ impl AdvancedMetaApp {
                         .filter(|src| *src != sym && ui.rect_contains_pointer(rect))
                         .and_then(|_| ui.ctx().pointer_latest_pos())
                         .map(|p| p.y >= rect.center().y);
-                    // The delete button lives in its own gutter, right of every column.
                     let del_rect = egui::Rect::from_center_size(
                         egui::Pos2::new(rect.right() - 9.0, rect.center().y),
                         Vec2::splat(16.0),
@@ -455,39 +527,63 @@ impl AdvancedMetaApp {
                     );
                     let row_resp = ui.interact(
                         main_rect,
-                        ui.scope_id().with(("wl_row", sym.as_str())),
+                        ui.scope_id().with(("wl_row", sym)),
                         egui::Sense::click_and_drag(),
                     );
                     if row_resp.drag_started_by(egui::PointerButton::Primary) {
-                        egui::DragAndDrop::set_payload(ui.ctx(), sym.clone());
+                        egui::DragAndDrop::set_payload(ui.ctx(), sym.to_string());
                     }
                     row_resp.widget_info(|| {
                         egui::WidgetInfo::selected(egui::Role::Button, true, is_active, sym)
                     });
 
                     let radius = egui::CornerRadius::same(6);
-                    if is_active {
+                    if is_dragged {
+                        ui.painter().rect_filled(
+                            rect,
+                            radius,
+                            pal.rail_fill.gamma_multiply(0.5),
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            radius,
+                            Stroke::new(1.2, pal.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if is_active {
                         ui.painter().rect_filled(rect, radius, pal.selection_bg);
+                        ui.painter().rect_stroke(
+                            rect,
+                            radius,
+                            Stroke::new(1.0, pal.accent.gamma_multiply(0.6)),
+                            egui::StrokeKind::Inside,
+                        );
                         let bar = egui::Rect::from_min_size(
                             rect.min + Vec2::new(2.0, 7.0),
                             Vec2::new(3.0, rect.height() - 14.0),
                         );
                         ui.painter()
                             .rect_filled(bar, egui::CornerRadius::same(2), pal.accent);
-                    } else if row_hovered {
-                        ui.painter().rect_filled(rect, radius, pal.widget_hovered_bg);
-                    }
-
-                    if dragging.as_deref() == Some(sym) {
+                    } else {
+                        let fill = if row_hovered {
+                            pal.widget_hovered_bg
+                        } else {
+                            pal.extreme_bg.gamma_multiply(0.55)
+                        };
+                        ui.painter().rect_filled(rect, radius, fill);
                         ui.painter().rect_stroke(
                             rect,
                             radius,
-                            Stroke::new(1.0, pal.accent),
+                            Stroke::new(1.0, pal.chart_border),
                             egui::StrokeKind::Inside,
                         );
                     }
 
-                    let fg = ui.visuals().strong_text_color();
+                    let fg = if is_dragged {
+                        pal.muted_fg
+                    } else {
+                        ui.visuals().strong_text_color()
+                    };
                     let cy = rect.center().y;
                     let mono = egui::FontId::monospace(12.0);
                     let name_clip = egui::Rect::from_min_max(
@@ -550,14 +646,14 @@ impl AdvancedMetaApp {
                         );
                     }
 
-                    cols.paint_grid(ui.painter(), rect, pal.chart_border);
-
                     if let Some(after) = drop_after {
                         let y = if after { rect.bottom() } else { rect.top() };
                         ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, pal.accent));
                         if released {
                             if let Some(src) = egui::DragAndDrop::take_payload::<String>(ui.ctx()) {
-                                reorder = Some(((*src).clone(), sym.clone(), after));
+                                let src_sym = (*src).clone();
+                                *move_to_group = Some((src_sym.clone(), cur_group));
+                                reorder = Some((src_sym, sym.to_string(), after));
                             }
                         }
                     }
@@ -565,7 +661,7 @@ impl AdvancedMetaApp {
                     if row_hovered && dragging.is_none() {
                         let del_resp = ui.interact(
                             del_rect,
-                            ui.scope_id().with(("wl_del", sym.as_str())),
+                            ui.scope_id().with(("wl_del", sym)),
                             egui::Sense::click(),
                         );
                         let del_hov = del_resp.hovered();
@@ -584,17 +680,35 @@ impl AdvancedMetaApp {
                             .on_hover_text(remove_from_watchlist_hover(lang, sym))
                             .clicked()
                         {
-                            remove_sym = Some(sym.clone());
+                            remove_sym = Some(sym.to_string());
                         }
                     }
 
                     row_resp.context_menu(|ui| {
+                        if !group_names.is_empty() {
+                            let move_lbl = if tr { "Gruba Taşı" } else { "Move to Group" };
+                            ui.menu_button(move_lbl, |ui| {
+                                if cur_group.is_some() {
+                                    let ungrp = if tr { "Gruplanmamış" } else { "Ungrouped" };
+                                    if ui.button(ungrp).clicked() {
+                                        *move_to_group = Some((sym.to_string(), None));
+                                        ui.close();
+                                    }
+                                }
+                                for (g_idx, g_name) in group_names.iter().enumerate() {
+                                    if cur_group != Some(g_idx) && ui.button(g_name).clicked() {
+                                        *move_to_group = Some((sym.to_string(), Some(g_idx)));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
                         if ui.button(remove_symbol_item(lang, sym)).clicked() {
-                            remove_sym = Some(sym.clone());
+                            remove_sym = Some(sym.to_string());
                             ui.close();
                         }
                     });
-                    // Spread and change stay reachable here when narrow columns are hidden.
+
                     let hover = format!(
                         "{}\n{}: {}\n{}: {}",
                         watchlist_row_hover(lang, sym, &bid, &ask),
@@ -604,48 +718,218 @@ impl AdvancedMetaApp {
                         change_txt,
                     );
                     if row_resp.on_hover_text(hover).clicked() {
-                        select_sym = Some(sym.clone());
+                        select_sym = Some(sym.to_string());
                     }
-                }
+                };
 
-                if !q.is_empty() {
-                    if let Some(h) = &self.hello {
-                        let matches: Vec<String> = h
-                            .symbols
-                            .iter()
-                            .filter(|s| !self.watchlist.contains(s) && s.to_lowercase().contains(&q))
-                            .take(8)
-                            .cloned()
-                            .collect();
-                        if !matches.is_empty() {
-                            ui.separator();
-                            ui.small(s.watchlist.market_watch_matches);
-                            for sym in matches {
-                                if ui.button(add_symbol_btn(lang, &sym)).clicked() {
-                                    add_and_select = Some(sym);
+                // Render grouped watchlist sections first.
+                let groups_snapshot = self.watchlist_groups.clone();
+                for (g_idx, group) in groups_snapshot.iter().enumerate() {
+                    let group_frame = egui::Frame::NONE
+                        .fill(pal.rail_fill.gamma_multiply(0.75))
+                        .stroke(Stroke::new(1.0, pal.chart_border))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(5, 4));
+                    group_frame.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let (hdr_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width().max(1.0), 22.0),
+                            egui::Sense::hover(),
+                        );
+                        let hdr_hov = ui.rect_contains_pointer(hdr_rect);
+                        let del_g_rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(hdr_rect.right() - 9.0, hdr_rect.center().y),
+                            Vec2::splat(16.0),
+                        );
+                        let hdr_main = egui::Rect::from_min_max(
+                            hdr_rect.min,
+                            egui::Pos2::new(del_g_rect.left() - 2.0, hdr_rect.max.y),
+                        );
+                        let hdr_resp = ui.interact(
+                            hdr_main,
+                            ui.scope_id().with(("wl_grp_hdr", g_idx)),
+                            egui::Sense::click(),
+                        );
+                        if dragging.is_some() && hdr_hov {
+                            ui.painter().rect_stroke(
+                                hdr_rect,
+                                egui::CornerRadius::same(4),
+                                Stroke::new(1.5, pal.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                            if released {
+                                if let Some(src) = egui::DragAndDrop::take_payload::<String>(ui.ctx()) {
+                                    move_to_group = Some(((*src).clone(), Some(g_idx)));
+                                }
+                            }
+                        } else if hdr_hov {
+                            ui.painter().rect_filled(
+                                hdr_rect,
+                                egui::CornerRadius::same(4),
+                                pal.widget_hovered_bg,
+                            );
+                        }
+                        let arrow = if group.collapsed { "▸" } else { "▾" };
+                        ui.painter().text(
+                            egui::Pos2::new(hdr_rect.left() + 6.0, hdr_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{arrow} {} ({})", group.name, group.symbols.len()),
+                            egui::FontId::proportional(12.5),
+                            ui.visuals().strong_text_color(),
+                        );
+                        if hdr_resp.clicked() {
+                            toggle_group = Some(g_idx);
+                        }
+                        if hdr_hov && dragging.is_none() {
+                            let del_g_resp = ui.interact(
+                                del_g_rect,
+                                ui.scope_id().with(("wl_grp_del", g_idx)),
+                                egui::Sense::click(),
+                            );
+                            let x_col = if del_g_resp.hovered() {
+                                pal.err_fg
+                            } else {
+                                pal.muted_fg
+                            };
+                            let xr = del_g_rect.shrink(4.5);
+                            ui.painter().line_segment([xr.left_top(), xr.right_bottom()], Stroke::new(1.4, x_col));
+                            ui.painter().line_segment([xr.right_top(), xr.left_bottom()], Stroke::new(1.4, x_col));
+                            if del_g_resp
+                                .on_hover_text(if tr { "Grubu sil" } else { "Delete group" })
+                                .clicked()
+                            {
+                                delete_group = Some(g_idx);
+                            }
+                        }
+                        if !group.collapsed {
+                            ui.add_space(2.0);
+                            if group.symbols.is_empty() {
+                                ui.weak(if tr {
+                                    "Sembolü buraya sürükleyin"
+                                } else {
+                                    "Drag a symbol card here"
+                                });
+                            } else {
+                                for sym in &group.symbols {
+                                    render_symbol_card(ui, sym, Some(g_idx), &mut move_to_group);
                                 }
                             }
                         }
+                    });
+                }
+
+                // Render ungrouped symbols (with drop header when groups exist).
+                if !groups_snapshot.is_empty() {
+                    let (ungrp_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().max(1.0), 20.0),
+                        egui::Sense::hover(),
+                    );
+                    let ungrp_hov = ui.rect_contains_pointer(ungrp_rect);
+                    if dragging.is_some() && ungrp_hov {
+                        ui.painter().rect_stroke(
+                            ungrp_rect,
+                            egui::CornerRadius::same(4),
+                            Stroke::new(1.5, pal.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                        if released {
+                            if let Some(src) = egui::DragAndDrop::take_payload::<String>(ui.ctx()) {
+                                move_to_group = Some(((*src).clone(), None));
+                            }
+                        }
                     }
+                    ui.painter().text(
+                        egui::Pos2::new(ungrp_rect.left() + 6.0, ungrp_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        if tr { "Gruplanmamış" } else { "Ungrouped" },
+                        egui::FontId::proportional(11.5),
+                        pal.muted_fg,
+                    );
+                }
+                for sym in &ungrouped {
+                    render_symbol_card(ui, sym, None, &mut move_to_group);
                 }
             });
 
-        if dragging.is_some() {
+        // Floating card preview following the cursor while dragging a symbol card.
+        if let Some(drag_sym) = dragging.as_deref() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(pointer_pos) = ui.ctx().pointer_latest_pos() {
+                let d = infer_digits(
+                    drag_sym,
+                    self.symbol_specs.get(drag_sym).map(|s| s.digits),
+                );
+                let tk = self.ticks.get(drag_sym);
+                let bid = tk.map(|t| format!("{:.d$}", t.bid)).unwrap_or_else(|| "—".into());
+                let ask = tk.map(|t| format!("{:.d$}", t.ask)).unwrap_or_else(|| "—".into());
+                let card_w = drag_card_width.clamp(160.0, 280.0);
+                egui::Area::new(egui::Id::unique("wl_drag_card_preview"))
+                    .order(egui::Order::Tooltip)
+                    .interactable(false)
+                    .fixed_pos(pointer_pos - Vec2::new(card_w * 0.5, 16.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(pal.window_fill)
+                            .stroke(Stroke::new(1.5, pal.accent))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .shadow(egui::Shadow {
+                                offset: [0, 3],
+                                blur: 10,
+                                spread: 0,
+                                color: Color32::from_black_alpha(60),
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 20.0);
+                                ui.horizontal(|ui| {
+                                    ui.strong(drag_sym);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.monospace(format!("{bid} / {ask}"));
+                                        },
+                                    );
+                                });
+                            });
+                    });
+            }
+        }
+
+        let mut changed = false;
+        if let Some(g_idx) = toggle_group {
+            if let Some(g) = self.watchlist_groups.get_mut(g_idx) {
+                g.collapsed = !g.collapsed;
+                changed = true;
+            }
+        }
+        if let Some(g_idx) = delete_group {
+            if g_idx < self.watchlist_groups.len() {
+                self.watchlist_groups.remove(g_idx);
+                changed = true;
+            }
+        }
+        if let Some((sym, target_group)) = move_to_group {
+            move_symbol_to_group(&mut self.watchlist_groups, &sym, target_group);
+            changed = true;
         }
         if let Some((src, dst, after)) = reorder {
             if reorder_watchlist(&mut self.watchlist, &src, &dst, after) {
-                save_watchlist(&self.watchlist);
+                changed = true;
             }
+            if let Some(g_idx) = symbol_group_index(&self.watchlist_groups, &dst) {
+                if let Some(g) = self.watchlist_groups.get_mut(g_idx) {
+                    if reorder_watchlist(&mut g.symbols, &src, &dst, after) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            save_watchlist_data(&self.watchlist, &self.watchlist_groups);
         }
 
         if let Some(sym) = remove_sym {
             self.remove_watchlist_symbol(&sym);
-        } else if let Some(sym) = add_and_select {
-            self.add_watchlist_symbol(sym.clone());
-            self.watchlist_filter.clear();
-            let tf = self.active_timeframe();
-            self.switch_symbol_or_tf(sym, tf);
         } else if let Some(sym) = select_sym {
             let tf = self.active_timeframe();
             self.switch_symbol_or_tf(sym, tf);

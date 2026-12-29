@@ -28,6 +28,8 @@ pub struct AccountSlotState {
     pub exe_path: String,
     pub label: String,
     pub connected: bool,
+    /// Terminal is connected to the broker; position/order lists are trustworthy only then.
+    pub terminal_connected: bool,
     pub active_bridge: ActiveBridge,
     pub status: String,
     pub account: Option<PipeAccountInfo>,
@@ -90,6 +92,10 @@ pub enum MultiCommand {
         sync_linked: bool,
     },
     CloseSlotPosition {
+        exe_path: String,
+        ticket: u64,
+    },
+    CancelSlotOrder {
         exe_path: String,
         ticket: u64,
     },
@@ -288,6 +294,7 @@ pub(super) struct OrdRetryState {
 
 #[derive(Debug, Clone)]
 pub(super) struct TrackedLinkedPosition {
+    pub(super) master_login: i64,
     pub(super) primary_exe_lower: String,
     pub(super) primary_ticket: i64,
     pub(super) primary_pos_id: i64,
@@ -297,6 +304,7 @@ pub(super) struct TrackedLinkedPosition {
 
 #[derive(Debug, Clone)]
 pub(super) struct TrackedLinkedOrder {
+    pub(super) master_login: i64,
     pub(super) primary_exe_lower: String,
     pub(super) primary_ticket: i64,
     pub(super) primary_comment: String,

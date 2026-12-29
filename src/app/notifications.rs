@@ -84,6 +84,17 @@ pub(crate) struct AppNotification {
     pub symbol: Option<String>,
 }
 
+impl AppNotification {
+    pub(crate) fn accent_color(&self, pal: &ThemePalette) -> Color32 {
+        match &self.kind {
+            NotificationKind::PriceAlarm { priority: 1, .. } => pal.err_fg,
+            NotificationKind::PriceAlarm { priority: 2, .. } => Color32::from_rgb(245, 140, 30),
+            NotificationKind::PriceAlarm { .. } => Color32::from_rgb(230, 200, 60),
+            _ => self.severity.color(pal),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct NotificationCenter {
     next_id: u64,
@@ -217,12 +228,7 @@ impl AdvancedMetaApp {
                     let Some(n) = self.notifications.items.iter().find(|x| x.id == id) else {
                         continue;
                     };
-                    let accent = match &n.kind {
-                        NotificationKind::PriceAlarm { priority: 3, .. } => pal.err_fg,
-                        NotificationKind::PriceAlarm { priority: 1, .. } => pal.accent,
-                        NotificationKind::PriceAlarm { .. } => pal.warn_fg,
-                        _ => n.severity.color(pal),
-                    };
+                    let accent = n.accent_color(pal);
                     let icon = match (&n.kind, n.severity) {
                         (NotificationKind::Trade, NotificationSeverity::Error) => UiIcon::Warning,
                         (NotificationKind::Trade, NotificationSeverity::Warning) => UiIcon::Warning,
@@ -452,7 +458,7 @@ mod tests {
                 priority: 3,
             },
             NotificationSeverity::Warning,
-            "[P3] XAUUSD",
+            "XAUUSD",
             "Bid >= 2650",
             "",
             Some("XAUUSD".into()),

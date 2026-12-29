@@ -247,7 +247,7 @@ impl AdvancedMetaApp {
                 // 180px, for the same reason the timeframe row collapses
                 // above: so it never gets pushed past the row's edge.
                 let account_w = ui.available_width().clamp(70.0, 180.0);
-                self.render_primary_account_combo(ui, "term_select", account_w, false);
+                self.render_viewed_account_combo(ui, "term_select", account_w, false);
             }
         });
     }
@@ -430,6 +430,13 @@ impl AdvancedMetaApp {
                             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
                             RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
                             RightDrawerTab::News => s.shell.drawer_news_title,
+                            RightDrawerTab::Info => {
+                                if matches!(self.language, Language::Turkish) {
+                                    "BİLGİ"
+                                } else {
+                                    "INFORMATION"
+                                }
+                            }
                             RightDrawerTab::Settings => s.settings.window_title,
                             RightDrawerTab::None => "",
                         };
@@ -461,6 +468,7 @@ impl AdvancedMetaApp {
                         RightDrawerTab::Guardian => self.render_right_guardian(ui),
                         RightDrawerTab::Agenda => self.render_right_agenda(ui),
                         RightDrawerTab::News => self.render_right_news(ui),
+                        RightDrawerTab::Info => self.render_right_info(ui),
                         RightDrawerTab::Settings => self.render_right_settings(ui),
                         RightDrawerTab::None => {}
                     }
@@ -729,6 +737,28 @@ impl AdvancedMetaApp {
             if settings_resp.clicked() {
                 self.handle_right_rail_click(RightDrawerTab::Settings, docked);
             }
+
+            let info_active = self.right_drawer == RightDrawerTab::Info
+                || self.right_overlay_tab == Some(RightDrawerTab::Info);
+            let info_tip = if matches!(self.language, Language::Turkish) {
+                "Bilgi"
+            } else {
+                "Information"
+            };
+            let info_resp = draw_right_rail_button(
+                ui,
+                info_active,
+                pal,
+                egui::include_image!("../../assets/icons/info.svg"),
+                None,
+            )
+            .on_hover_text(info_tip);
+            if info_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Info);
+            }
+            if info_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::Info, docked);
+            }
         });
         hovered_tab
     }
@@ -907,6 +937,13 @@ impl AdvancedMetaApp {
             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
             RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
             RightDrawerTab::News => s.shell.drawer_news_title,
+            RightDrawerTab::Info => {
+                if matches!(self.language, Language::Turkish) {
+                    "BİLGİ"
+                } else {
+                    "INFORMATION"
+                }
+            }
             RightDrawerTab::Settings => s.settings.window_title,
             RightDrawerTab::None => "",
         };
@@ -952,6 +989,7 @@ impl AdvancedMetaApp {
                     RightDrawerTab::Guardian => self.render_right_guardian(ui),
                     RightDrawerTab::Agenda => self.render_right_agenda(ui),
                     RightDrawerTab::News => self.render_right_news(ui),
+                    RightDrawerTab::Info => self.render_right_info(ui),
                     RightDrawerTab::Settings => self.render_right_settings(ui),
                     RightDrawerTab::None => {}
                 }
@@ -975,7 +1013,17 @@ impl AdvancedMetaApp {
         let s = self.s();
         let lang = self.language;
         egui::Panel::bottom("statusbar").show(ui, |ui| {
-            let mut tb_btn_clicked = false;
+            ui.style_mut().interaction.selectable_labels = false;
+            // Register the bar-wide click target first so right-aligned controls
+            // (e.g. Notification Center) sit above it in egui hit-testing.
+            let bar_resp = ui
+                .interact(
+                    ui.max_rect(),
+                    ui.scope_id().with("statusbar_click"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let mut nc_clicked = false;
             ui.horizontal(|ui| {
                 let conn = if self.mt5_connected {
                     if self.hide_sensitive_info {
@@ -1011,10 +1059,17 @@ impl AdvancedMetaApp {
                             egui::RichText::new(s.shell.status_pl_masked).monospace().size(13.5),
                         );
                     } else {
-                        let p_col = if acct.profit >= 0.0 {
+                        let p_col = if acct.profit > 0.005 {
                             pal.ok_fg
-                        } else {
+                        } else if acct.profit < -0.005 {
                             pal.err_fg
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let margin_level = if acct.margin > 0.0 {
+                            format!("{:.2}%", (acct.equity / acct.margin) * 100.0)
+                        } else {
+                            "—".into()
                         };
                         ui.label(
                             egui::RichText::new(status_balance_line(
@@ -1022,7 +1077,9 @@ impl AdvancedMetaApp {
                                 acct.balance,
                                 &acct.currency,
                                 acct.equity,
+                                acct.margin,
                                 acct.free_margin,
+                                &margin_level,
                             ))
                             .monospace()
                             .size(13.5),
@@ -1036,34 +1093,6 @@ impl AdvancedMetaApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_open = self.show_toolbox && !self.toolbox_minimized;
-                    let (tb_lbl, tb_tip, tb_icon) = if is_open {
-                        (
-                            s.shell.toolbox_btn_close_label,
-                            s.shell.toolbox_btn_close_hover,
-                            crate::ui_icons::UiIcon::ArrowDown,
-                        )
-                    } else {
-                        (
-                            s.shell.toolbox_btn_open_label,
-                            s.shell.toolbox_btn_open_hover,
-                            crate::ui_icons::UiIcon::ArrowUp,
-                        )
-                    };
-                    if crate::ui_icons::icon_text_button(
-                        ui,
-                        tb_icon,
-                        12.0,
-                        ui.visuals().text_color(),
-                        egui::RichText::new(tb_lbl).size(13.0),
-                    )
-                    .on_hover_text(tb_tip)
-                    .clicked()
-                    {
-                        tb_btn_clicked = true;
-                        self.show_toolbox = !is_open;
-                        self.toolbox_minimized = false;
-                    }
                     let unread = self.notifications.unread_count();
                     let nc_tint = if unread > 0 {
                         pal.warn_fg
@@ -1078,35 +1107,36 @@ impl AdvancedMetaApp {
                         crate::ui_icons::icon_text_button(
                             ui,
                             crate::ui_icons::UiIcon::Alarms,
-                            12.0,
+                            14.0,
                             nc_tint,
                             egui::RichText::new(unread.to_string()).size(12.0).color(nc_tint),
                         )
                     } else {
-                        crate::ui_icons::small_icon_button(
-                            ui,
+                        ui.add(egui::Button::image(crate::ui_icons::svg_image(
                             crate::ui_icons::UiIcon::Alarms,
-                            12.0,
+                            14.0,
                             nc_tint,
-                        )
+                        )))
                     };
                     if nc_resp.on_hover_text(nc_tip).clicked() {
-                        tb_btn_clicked = true;
-                        self.notifications.panel_open = !self.notifications.panel_open;
-                        if self.notifications.panel_open {
+                        nc_clicked = true;
+                        let already_showing = self.show_toolbox
+                            && !self.toolbox_minimized
+                            && self.toolbox_state.active_tab
+                                == crate::toolbox::ToolboxTab::Notifications;
+                        if already_showing {
+                            self.show_toolbox = false;
+                        } else {
+                            self.show_toolbox = true;
+                            self.toolbox_minimized = false;
+                            self.toolbox_state.active_tab =
+                                crate::toolbox::ToolboxTab::Notifications;
                             self.notifications.mark_all_read();
                         }
                     }
                 });
             });
-            let bar_resp = ui
-                .interact(
-                    ui.max_rect(),
-                    ui.scope_id().with("statusbar_click"),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if bar_resp.clicked() && !tb_btn_clicked {
+            if bar_resp.clicked() && !nc_clicked {
                 let is_open = self.show_toolbox && !self.toolbox_minimized;
                 self.show_toolbox = !is_open;
                 self.toolbox_minimized = false;
@@ -1263,6 +1293,87 @@ impl AdvancedMetaApp {
         }
     }
 
+    const DONATION_ADDRESSES: [(&'static str, &'static str); 3] = [
+        ("USDT (TRC20)", "TWehg8Mh4hKmJwJU53FkTrTvNBYwPG3Gwk"),
+        ("USDT (ERC20)", "0x6fc332d79f17c326de43685945529afa0a6c544e"),
+        ("USDT (Solana)", "J5tumpWpDszTZjp126nQr41ywiPDUJEvpCM2Rrpoyhue"),
+    ];
+
+    fn render_donation_addresses(
+        &mut self,
+        ui: &mut egui::Ui,
+        always_show_qr: bool,
+        qr_size: f32,
+    ) {
+        let w = self.s().welcome;
+        let now = Instant::now();
+        if let Some((_, until)) = self.donation_copied_until {
+            if now >= until {
+                self.donation_copied_until = None;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+            }
+        }
+
+        for (idx, (network, addr)) in Self::DONATION_ADDRESSES.iter().enumerate() {
+            let is_qr = always_show_qr || self.donation_qr_idx == Some(idx);
+            let is_copied = self
+                .donation_copied_until
+                .is_some_and(|(ci, until)| ci == idx && now < until);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((ui.available_width() - if always_show_qr { 64.0 } else { 112.0 }).max(80.0));
+                            ui.label(egui::RichText::new(*network).strong());
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(*addr)
+                                        .monospace()
+                                        .size(11.5),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if !always_show_qr {
+                                    let qr_lbl = if is_qr { w.qr_hide_btn } else { w.qr_btn };
+                                    if ui.selectable_label(is_qr, qr_lbl).clicked() {
+                                        self.donation_qr_idx =
+                                            if is_qr { None } else { Some(idx) };
+                                    }
+                                }
+                                let copy_lbl = if is_copied {
+                                    w.copied_btn
+                                } else {
+                                    w.copy_btn
+                                };
+                                if ui.button(copy_lbl).clicked() {
+                                    ui.ctx().copy_text((*addr).to_string());
+                                    self.donation_copied_until = Some((
+                                        idx,
+                                        Instant::now() + Duration::from_secs(2),
+                                    ));
+                                }
+                            },
+                        );
+                    });
+                    if is_qr {
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            Self::draw_qr_code(ui, addr, qr_size);
+                        });
+                    }
+                });
+            ui.add_space(4.0);
+        }
+    }
+
     pub(super) fn render_welcome_changelog_modal(
         &mut self,
         ctx: &egui::Context,
@@ -1271,11 +1382,6 @@ impl AdvancedMetaApp {
         if !self.show_welcome_changelog {
             return;
         }
-        const DONATION_ADDRESSES: [(&str, &str); 3] = [
-            ("USDT (TRC20)", "TWehg8Mh4hKmJwJU53FkTrTvNBYwPG3Gwk"),
-            ("USDT (ERC20)", "0x6fc332d79f17c326de43685945529afa0a6c544e"),
-            ("USDT (Solana)", "J5tumpWpDszTZjp126nQr41ywiPDUJEvpCM2Rrpoyhue"),
-        ];
 
         let w = self.s().welcome;
         let title = match self.welcome_step {
@@ -1287,14 +1393,6 @@ impl AdvancedMetaApp {
         let mut open = true;
         let mut next_step: Option<super::WelcomeStep> = None;
         let mut finish = false;
-        let now = Instant::now();
-        if let Some((_, until)) = self.donation_copied_until {
-            if now >= until {
-                self.donation_copied_until = None;
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(150));
-            }
-        }
 
         egui::Window::new(&title)
             .id(egui::Id::NULL.with("welcome_changelog_modal"))
@@ -1348,59 +1446,7 @@ impl AdvancedMetaApp {
                         ui.small(egui::RichText::new(w.donation_network_note).color(pal.muted_fg));
                         ui.add_space(8.0);
 
-                        for (idx, (network, addr)) in DONATION_ADDRESSES.iter().enumerate() {
-                            let is_qr = self.donation_qr_idx == Some(idx);
-                            let is_copied = self
-                                .donation_copied_until
-                                .is_some_and(|(ci, until)| ci == idx && now < until);
-                            egui::Frame::group(ui.style())
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(egui::RichText::new(*network).strong());
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(*addr)
-                                                        .monospace()
-                                                        .size(12.0),
-                                                )
-                                                .selectable(true),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let qr_lbl = if is_qr { w.qr_hide_btn } else { w.qr_btn };
-                                                if ui.selectable_label(is_qr, qr_lbl).clicked() {
-                                                    self.donation_qr_idx =
-                                                        if is_qr { None } else { Some(idx) };
-                                                }
-                                                let copy_lbl = if is_copied {
-                                                    w.copied_btn
-                                                } else {
-                                                    w.copy_btn
-                                                };
-                                                if ui.button(copy_lbl).clicked() {
-                                                    ctx.copy_text((*addr).to_string());
-                                                    self.donation_copied_until = Some((
-                                                        idx,
-                                                        Instant::now() + Duration::from_secs(2),
-                                                    ));
-                                                }
-                                            },
-                                        );
-                                    });
-                                    if is_qr {
-                                        ui.add_space(6.0);
-                                        ui.vertical_centered(|ui| {
-                                            Self::draw_qr_code(ui, addr, 152.0);
-                                        });
-                                    }
-                                });
-                            ui.add_space(4.0);
-                        }
+                        self.render_donation_addresses(ui, false, 152.0);
 
                         ui.add_space(4.0);
                         ui.separator();
@@ -1474,6 +1520,180 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                     }
                 }
             }
+        });
+    }
+
+    pub(super) fn render_right_info(&mut self, ui: &mut egui::Ui) {
+        let tr = matches!(self.language, Language::Turkish);
+        let pal = self.palette();
+        const GITHUB_URL: &str = "https://github.com/LynXRZ/Advanced-Meta-UI";
+        const DISCORD_URL: &str = "https://discord.gg/DVaUtwcwG";
+        const AVATAR_URL: &str = "https://github.com/LynXRZ.png?size=240";
+
+        if let Some(rx) = &self.author_avatar_rx {
+            match rx.try_recv() {
+                Ok(Ok(bytes)) => {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color_img =
+                            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        self.author_avatar_tex = Some(ui.ctx().load_texture(
+                            "author_xrz_avatar",
+                            color_img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    self.author_avatar_rx = None;
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.author_avatar_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.author_avatar_tex.is_none() && !self.author_avatar_attempted {
+            self.author_avatar_attempted = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let mut cmd = std::process::Command::new(if cfg!(windows) {
+                    "curl.exe"
+                } else {
+                    "curl"
+                });
+                cmd.args(["-sSL", "--max-time", "15", "-A", "Advanced-Meta-UI", AVATAR_URL]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                let res = cmd
+                    .output()
+                    .map_err(|e| e.to_string())
+                    .and_then(|o| {
+                        if o.status.success() && !o.stdout.is_empty() {
+                            Ok(o.stdout)
+                        } else {
+                            Err("failed to download avatar".to_string())
+                        }
+                    });
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+            self.author_avatar_rx = Some(rx);
+        }
+
+        egui::ScrollArea::vertical().id_salt("right_info_scroll").show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                if let Some(tex) = &self.author_avatar_tex {
+                    ui.add(
+                        egui::Image::new((tex.id(), egui::Vec2::splat(112.0)))
+                            .corner_radius(egui::CornerRadius::same(12)),
+                    );
+                } else {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(112.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius::same(12),
+                        pal.rail_fill,
+                    );
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "XRZ",
+                        egui::FontId::proportional(22.0),
+                        pal.muted_fg,
+                    );
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("XRZ").size(16.0).strong());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Advanced Meta UI v{}",
+                        crate::config::APP_VERSION.trim_start_matches('v')
+                    ))
+                    .small()
+                    .color(pal.muted_fg),
+                );
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.vertical_centered(|ui| {
+                let tint = ui.visuals().text_color();
+                let icon_size = egui::Vec2::splat(26.0);
+                ui.horizontal(|ui| {
+                    let total_w = 26.0 * 2.0 + 24.0 + 16.0;
+                    let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+                    ui.add_space(pad);
+
+                    if ui
+                        .add(
+                            egui::Button::image(
+                                egui::Image::new(egui::include_image!(
+                                    "../../assets/icons/github.svg"
+                                ))
+                                .fit_to_exact_size(icon_size)
+                                .tint(tint),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(GITHUB_URL)
+                        .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(GITHUB_URL));
+                    }
+
+                    ui.add_space(24.0);
+
+                    if ui
+                        .add(
+                            egui::Button::image(
+                                egui::Image::new(egui::include_image!(
+                                    "../../assets/icons/discord.svg"
+                                ))
+                                .fit_to_exact_size(icon_size)
+                                .tint(tint),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(DISCORD_URL)
+                        .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(DISCORD_URL));
+                    }
+                });
+
+                ui.add_space(10.0);
+                let changelog_lbl = if tr {
+                    "Değişiklik Geçmişi"
+                } else {
+                    "Changelog"
+                };
+                if ui.button(changelog_lbl).clicked() {
+                    self.welcome_step = super::WelcomeStep::Changelog;
+                    self.show_welcome_changelog = true;
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                let donate_lbl = if tr {
+                    "Kripto Bağış Adresleri"
+                } else {
+                    "Crypto Donation Addresses"
+                };
+                ui.label(egui::RichText::new(donate_lbl).strong());
+                ui.add_space(6.0);
+            });
+            self.render_donation_addresses(ui, true, 112.0);
         });
     }
 
@@ -1585,40 +1805,6 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                                 }
                             }
                         }
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        let tr = self.language == Language::Turkish;
-                        ui.strong(if tr { "Pencere Yerleşimi" } else { "Window Overlay" });
-                        ui.add_space(4.0);
-                        ui.checkbox(
-                            &mut self.always_on_top,
-                            if tr { "Her Zaman Üstte" } else { "Always on Top" },
-                        );
-                        if ui
-                            .checkbox(
-                                &mut self.click_through,
-                                if tr {
-                                    "Tıklama Geçişi (Ctrl+Shift+F12)"
-                                } else {
-                                    "Click-Through (Ctrl+Shift+F12)"
-                                },
-                            )
-                            .changed()
-                            && self.click_through
-                        {
-                            self.always_on_top = true;
-                        }
-                        let mut op_pct = (self.window_opacity * 100.0).round() as i32;
-                        ui.horizontal(|ui| {
-                            ui.label(if tr { "Pencere Saydamlığı:" } else { "Window Opacity:" });
-                            if ui
-                                .add(egui::Slider::new(&mut op_pct, 20..=100).suffix("%"))
-                                .changed()
-                            {
-                                self.window_opacity = op_pct as f32 / 100.0;
-                            }
-                        });
                     }
                     SettingsTab::Theme => {
                         let tr = self.language == Language::Turkish;
@@ -1784,6 +1970,7 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                         ui.checkbox(&mut self.show_grid, s.settings.show_grid);
                         ui.checkbox(&mut self.show_volume, s.settings.show_volume);
                         ui.checkbox(&mut self.show_trade_lines, s.settings.show_trade_lines);
+                        ui.checkbox(&mut self.show_bid_ask_lines, s.settings.show_bid_ask_lines);
                         ui.checkbox(&mut self.show_chart_ohlc, s.settings.show_chart_ohlc);
                         ui.checkbox(&mut self.show_chart_bid_ask, s.settings.show_chart_bid_ask);
                         ui.checkbox(&mut self.chart_hover_mode, s.settings.chart_hover_mode)
@@ -1833,6 +2020,11 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                         }
                     }
                     SettingsTab::Workspace => {
+                        if ui.checkbox(&mut self.hide_mt5_windows, s.settings.hide_mt5_windows).changed() {
+                            self.last_mt5_hide_sweep = None;
+                            self.sync_mt5_window_visibility();
+                        }
+                        ui.add_space(4.0);
                         ui.strong(s.settings.chart_tabs_heading);
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {

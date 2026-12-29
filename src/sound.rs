@@ -40,9 +40,9 @@ impl AlarmSoundKind {
 
     pub fn default_for_priority(priority: u8) -> Self {
         match priority {
-            1 => AlarmSoundKind::Soft,
-            3 => AlarmSoundKind::Siren,
-            _ => AlarmSoundKind::Chime,
+            1 => AlarmSoundKind::Pulse,
+            2 => AlarmSoundKind::Chime,
+            _ => AlarmSoundKind::Bell,
         }
     }
 }

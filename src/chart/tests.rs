@@ -660,3 +660,71 @@ fn left_held_right_press_toggles_magnifier() {
     assert_eq!(frame(Primary, false), (true, true));
     assert_eq!(frame(Secondary, false), (true, true));
 }
+
+#[test]
+fn drag_sl_or_tp_onto_another_box_snaps_to_same_level() {
+    use super::render::snap_trade_drag_to_box;
+
+    let other_sl_box = Rect::from_min_max(Pos2::new(500.0, 200.0), Pos2::new(590.0, 218.0));
+    let other_tp_box = Rect::from_min_max(Pos2::new(500.0, 100.0), Pos2::new(590.0, 118.0));
+    let other_sl = TradeDragState {
+        ticket: 202,
+        is_order: false,
+        is_buy: true,
+        open_price: 1.1000,
+        orig_sl: 1.0950,
+        orig_tp: 1.1100,
+        kind: TradeDragKind::Sl,
+        preview_price: 1.0950,
+    };
+    let other_tp = TradeDragState {
+        kind: TradeDragKind::Tp,
+        ..other_sl
+    };
+    let hits = vec![(other_sl_box, other_sl), (other_tp_box, other_tp)];
+
+    // Dragging SL onto another SL box snaps to 1.0950.
+    let drag_sl = TradeDragState {
+        ticket: 101,
+        is_order: false,
+        is_buy: true,
+        open_price: 1.1020,
+        orig_sl: 1.0960,
+        orig_tp: 1.1120,
+        kind: TradeDragKind::Sl,
+        preview_price: 1.0960,
+    };
+    assert_eq!(
+        snap_trade_drag_to_box(Pos2::new(540.0, 209.0), &drag_sl, 1.0942, &hits),
+        Some(1.0950)
+    );
+    // Dragging SL onto a TP box does not snap to TP.
+    assert_eq!(
+        snap_trade_drag_to_box(Pos2::new(540.0, 109.0), &drag_sl, 1.1100, &hits),
+        None
+    );
+
+    // Dragging TP onto another TP box snaps to 1.1100.
+    let drag_tp = TradeDragState {
+        kind: TradeDragKind::Tp,
+        ..drag_sl
+    };
+    assert_eq!(
+        snap_trade_drag_to_box(Pos2::new(540.0, 109.0), &drag_tp, 1.1088, &hits),
+        Some(1.1100)
+    );
+
+    // Dragging FromEntry onto SL/TP box snaps to matching SL/TP level.
+    let drag_entry = TradeDragState {
+        kind: TradeDragKind::FromEntry,
+        ..drag_sl
+    };
+    assert_eq!(
+        snap_trade_drag_to_box(Pos2::new(540.0, 209.0), &drag_entry, 1.0945, &hits),
+        Some(1.0950)
+    );
+    assert_eq!(
+        snap_trade_drag_to_box(Pos2::new(540.0, 109.0), &drag_entry, 1.1092, &hits),
+        Some(1.1100)
+    );
+}

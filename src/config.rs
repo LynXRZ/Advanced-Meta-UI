@@ -25,6 +25,7 @@ pub enum RightDrawerTab {
     Guardian,
     Agenda,
     News,
+    Info,
     Settings,
 }
 
@@ -59,7 +60,7 @@ impl From<String> for NewsSource {
 }
 
 /// Current release version string used to detect first launch of a new version.
-pub const APP_VERSION: &str = "v0.1.2.3-Alpha";
+pub const APP_VERSION: &str = "v0.2.0-Beta";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NewsImpact {
@@ -136,6 +137,10 @@ pub struct GuardianConfig {
     pub protect_sl_enabled: bool,
     /// Also monitor and enforce Guardian rules across enabled multi-account slots.
     pub monitor_multi_accounts: bool,
+    /// In Block mode, block new app orders and close/cancel MT5-placed orders/positions
+    /// whose SL risk exceeds the remaining daily drawdown or daily loss budget.
+    #[serde(default = "default_true")]
+    pub max_risk_per_trade_enabled: bool,
 }
 
 impl Default for GuardianConfig {
@@ -154,6 +159,7 @@ impl Default for GuardianConfig {
             require_sl_enabled: false,
             protect_sl_enabled: false,
             monitor_multi_accounts: true,
+            max_risk_per_trade_enabled: true,
         }
     }
 }
@@ -405,6 +411,9 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub indicators: Vec<crate::indicators::ChartIndicator>,
     pub show_trade_lines: bool,
+    /// Whether to draw live Ask and Bid horizontal price lines on the chart.
+    #[serde(default = "default_true")]
+    pub show_bid_ask_lines: bool,
     /// Whether the pane header shows O/H/L/C/V for the latest bar.
     pub show_chart_ohlc: bool,
     /// Whether the pane header shows live Bid/Ask/Spread.
@@ -417,8 +426,13 @@ pub struct WorkspaceConfig {
     /// Charting-only mode: blocks every user-initiated open/place/modify/close.
     #[serde(default = "default_true")]
     pub restricted_mode: bool,
+    /// Hide running MetaTrader 5 windows from the taskbar once connected.
+    #[serde(default)]
+    pub hide_mt5_windows: bool,
 
     pub selected_terminal: String,
+    #[serde(default)]
+    pub primary_terminal: String,
     pub bridge_mode: BridgeMode,
     pub multi_enabled: HashMap<String, bool>,
     /// Main Copy Trade switch: gates all multi-account syncing/broadcasting.
@@ -545,6 +559,7 @@ impl Default for WorkspaceConfig {
             show_ema50: false,
             indicators: Vec::new(),
             show_trade_lines: true,
+            show_bid_ask_lines: true,
             show_chart_ohlc: true,
             show_chart_bid_ask: false,
             chart_hover_mode: false,
@@ -552,7 +567,9 @@ impl Default for WorkspaceConfig {
             chart_hover_deadzone_px: default_chart_hover_deadzone_px(),
             hide_sensitive_info: false,
             restricted_mode: true,
+            hide_mt5_windows: false,
             selected_terminal: String::new(),
+            primary_terminal: String::new(),
             bridge_mode: BridgeMode::NativeBridge,
             multi_enabled: HashMap::new(),
             multi_copy_enabled: true,
@@ -1041,6 +1058,7 @@ mod tests {
             show_ema50: true,
             indicators: Vec::new(),
             show_trade_lines: true,
+            show_bid_ask_lines: true,
             show_chart_ohlc: false,
             show_chart_bid_ask: true,
             chart_hover_mode: true,
@@ -1048,7 +1066,9 @@ mod tests {
             chart_hover_deadzone_px: 14.0,
             hide_sensitive_info: true,
             restricted_mode: false,
+            hide_mt5_windows: false,
             selected_terminal: r"C:\MT5_A\terminal64.exe".into(),
+            primary_terminal: r"C:\MT5_A\terminal64.exe".into(),
             bridge_mode: BridgeMode::NativeBridge,
             multi_enabled,
             multi_copy_enabled: false,
@@ -1115,6 +1135,7 @@ mod tests {
                 require_sl_enabled: true,
                 protect_sl_enabled: true,
                 monitor_multi_accounts: true,
+                max_risk_per_trade_enabled: true,
             },
             guardian_accounts: HashMap::new(),
             news_source: NewsSource::TradingView,

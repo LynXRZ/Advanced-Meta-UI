@@ -4,9 +4,11 @@ mql5/*.log
 mql5/*.ex5
 .DS_Store
 Thumbs.db
+desktop.ini
 *.pfx
 *.p12
 *.key
 *.pem
 *.snk
 TODO.txt
+build-release.bat

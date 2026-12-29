@@ -10,8 +10,8 @@ use eframe::egui::{self, Color32, RichText};
 
 use crate::config::{workspace_file_path, NewsImpact, NewsSource, WorkspaceConfig};
 use crate::news::{
-    due_alerts, fetch, fmt_countdown, load_cache, save_cache, CacheEntry, NewsCache, NewsFilter, NewsItem,
-    REFRESH_SEC,
+    due_alerts, enrich_missing_actuals, fetch, fmt_countdown, has_pending_actual, load_cache,
+    save_cache, CacheEntry, NewsCache, NewsFilter, NewsItem, POST_RELEASE_REFRESH_SEC, REFRESH_SEC,
 };
 use crate::theme::{contrast_text, ThemePalette};
 
@@ -75,7 +75,20 @@ impl NewsState {
     }
 
     fn show_cached(&mut self) {
-        self.items = self.cache.get(&self.source).map(|e| e.items.clone()).unwrap_or_default();
+        let mut items = self
+            .cache
+            .get(&self.source)
+            .map(|e| e.items.clone())
+            .unwrap_or_default();
+        if self.source == NewsSource::ForexFactory {
+            let fxs = self.cache.get(&NewsSource::FxStreet).map(|e| e.items.as_slice());
+            let tv = self.cache.get(&NewsSource::TradingView).map(|e| e.items.as_slice());
+            let donors: Vec<&[NewsItem]> = [fxs, tv].into_iter().flatten().collect();
+            if !donors.is_empty() {
+                enrich_missing_actuals(&mut items, &donors);
+            }
+        }
+        self.items = items;
     }
 
     fn set_source(&mut self, source: NewsSource) {
@@ -85,11 +98,32 @@ impl NewsState {
         }
     }
 
+    fn needs_fetch_for(&self, source: NewsSource, now: i64, fast_poll: bool) -> bool {
+        if self.pending.contains_key(&source) {
+            return false;
+        }
+        let interval = if fast_poll && !self.errors.contains_key(&source) {
+            POST_RELEASE_REFRESH_SEC
+        } else {
+            REFRESH_SEC
+        };
+        let cache_stale = self
+            .cache
+            .get(&source)
+            .is_none_or(|e| !e.is_fresh_within(now, interval));
+        cache_stale
+            && self
+                .attempted
+                .get(&source)
+                .is_none_or(|t| t.elapsed().as_secs() >= interval as u64)
+    }
+
     /// Automatic refresh only: the Refresh button ignores cache age.
+    /// Uses a shorter interval when a recently-passed numeric/percentage event
+    /// is still waiting for its `actual` value.
     fn needs_fetch(&self, now: i64) -> bool {
-        !self.pending.contains_key(&self.source)
-            && !self.cache.get(&self.source).is_some_and(|e| e.is_fresh(now))
-            && self.attempted.get(&self.source).is_none_or(|t| t.elapsed().as_secs() >= REFRESH_SEC as u64)
+        let fast_poll = self.source != NewsSource::ForexFactory && has_pending_actual(&self.items, now);
+        self.needs_fetch_for(self.source, now, fast_poll)
     }
 
     /// A failed fetch only records the error; cached items stay.
@@ -99,7 +133,7 @@ impl NewsState {
                 self.errors.remove(&source);
                 self.cache.insert(source, CacheEntry { updated_ts: now, items });
                 save_cache(&self.cache_path, &self.cache);
-                if source == self.source {
+                if source == self.source || self.source == NewsSource::ForexFactory {
                     self.show_cached();
                 }
             }
@@ -139,11 +173,36 @@ impl NewsState {
         if self.needs_fetch(now) {
             self.refresh(ctx);
         }
+        // ForexFactory's public JSON feed omits `actual`, so also fetch FXStreet
+        // (or TradingView as fallback) in the background when passed numeric events
+        // still need `actual` values.
+        if self.source == NewsSource::ForexFactory {
+            let any_missing_past_actual = self.items.iter().any(|i| {
+                i.time <= now
+                    && i.actual.is_empty()
+                    && (!i.forecast.is_empty() || !i.previous.is_empty())
+            });
+            if any_missing_past_actual {
+                let fast = has_pending_actual(&self.items, now);
+                let donor = if !self.errors.contains_key(&NewsSource::FxStreet) {
+                    NewsSource::FxStreet
+                } else {
+                    NewsSource::TradingView
+                };
+                if self.needs_fetch_for(donor, now, fast) {
+                    self.refresh_source(ctx, donor);
+                }
+            }
+        }
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
+        self.refresh_source(ctx, self.source);
+    }
+
+    fn refresh_source(&mut self, ctx: &egui::Context, source: NewsSource) {
         let (tx, rx) = mpsc::channel();
-        let (source, ctx) = (self.source, ctx.clone());
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(fetch(source));
             ctx.request_repaint();
@@ -183,6 +242,7 @@ mod tests {
             actual: String::new(),
             forecast: String::new(),
             previous: String::new(),
+            url: String::new(),
         };
         let mut filter = NewsFilter {
             high: true,
@@ -226,6 +286,7 @@ mod tests {
             actual: String::new(),
             forecast: String::new(),
             previous: String::new(),
+            url: String::new(),
         };
 
         let mut state = NewsState::with_cache(&cfg, path.clone());
@@ -385,62 +446,146 @@ impl AdvancedMetaApp {
             return;
         }
 
-        egui::ScrollArea::vertical().id_salt("news_list").auto_shrink(false).show(ui, |ui| {
-            let mut day = None;
-            for item in shown {
-                let Some(local) = Local.timestamp_opt(item.time, 0).single() else { continue };
-                if day != Some(local.date_naive()) {
-                    day = Some(local.date_naive());
-                    ui.add_space(4.0);
-                    ui.strong(local.format("%d.%m.%Y").to_string());
+        let draw_now_line = |ui: &mut egui::Ui, color: Color32| {
+            let now_str = Local::now().format("%H:%M").to_string();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(now_str).small().strong().color(color));
+                let avail = ui.available_width().max(10.0);
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(avail, 8.0), egui::Sense::hover());
+                let y = rect.center().y;
+                ui.painter().circle_filled(egui::pos2(rect.left() + 3.0, y), 3.0, color);
+                ui.painter().line_segment(
+                    [egui::pos2(rect.left() + 6.0, y), egui::pos2(rect.right(), y)],
+                    egui::Stroke::new(1.5, color),
+                );
+            });
+            ui.add_space(2.0);
+        };
+
+        let today = Local::now().date_naive();
+        let mut days: Vec<(chrono::NaiveDate, Vec<(&NewsItem, chrono::DateTime<Local>)>)> = Vec::new();
+        for item in shown {
+            let Some(local) = Local.timestamp_opt(item.time, 0).single() else { continue };
+            let d = local.date_naive();
+            if days.last().is_some_and(|(cur, _)| *cur == d) {
+                days.last_mut().unwrap().1.push((item, local));
+            } else {
+                days.push((d, vec![(item, local)]));
+            }
+        }
+
+        let day_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        let day_fill = ui.visuals().faint_bg_color;
+        let card_border = pal.muted_fg.gamma_multiply(0.45);
+        let card_fill = ui.visuals().window_fill.gamma_multiply(0.92);
+        let mut now_line_drawn = false;
+
+        egui::ScrollArea::vertical()
+            .id_salt("news_list")
+            .auto_shrink(false)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+            for (day_idx, (date, day_items)) in days.iter().enumerate() {
+                if day_idx > 0 {
+                    ui.add_space(6.0);
                 }
-                let color = impact_color(item.impact, &pal);
-                let left = item.time - now;
-                let mut frame = egui::Frame::NONE.inner_margin(3).corner_radius(4);
-                if item.imminent_high(now) {
-                    frame = frame.fill(pal.err_fg.gamma_multiply(0.22)).stroke(egui::Stroke::new(1.0, pal.err_fg));
-                }
-                frame.show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(local.format("%H:%M").to_string()).monospace());
-                        ui.strong(&item.currency);
-                        match item.impact {
-                            NewsImpact::High => {
-                                for _ in 0..3 {
-                                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                egui::Frame::NONE
+                    .fill(day_fill)
+                    .stroke(day_stroke)
+                    .inner_margin(6)
+                    .corner_radius(6)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong(date.format("%d.%m.%Y").to_string());
+                        ui.add_space(4.0);
+
+                        for (idx, (item, local)) in day_items.iter().enumerate() {
+                            if !now_line_drawn && item.time > now {
+                                draw_now_line(ui, pal.err_fg);
+                                now_line_drawn = true;
+                            }
+                            if idx > 0 {
+                                ui.add_space(4.0);
+                            }
+                            let color = impact_color(item.impact, &pal);
+                            let left = item.time - now;
+                            let mut frame = egui::Frame::NONE
+                                .fill(card_fill)
+                                .stroke(egui::Stroke::new(1.0, card_border))
+                                .inner_margin(5)
+                                .corner_radius(4);
+                            if item.imminent_high(now) {
+                                frame = frame
+                                    .fill(pal.err_fg.gamma_multiply(0.22))
+                                    .stroke(egui::Stroke::new(1.25, pal.err_fg));
+                            }
+                            frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(local.format("%H:%M").to_string()).monospace());
+                                    ui.strong(&item.currency);
+                                    match item.impact {
+                                        NewsImpact::High => {
+                                            for _ in 0..3 {
+                                                crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                                            }
+                                        }
+                                        NewsImpact::Medium => {
+                                            for _ in 0..2 {
+                                                crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                                            }
+                                        }
+                                        NewsImpact::Low => {
+                                            crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
+                                        }
+                                        NewsImpact::Holiday => {
+                                            crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotEmpty, 8.0, color);
+                                        }
+                                    }
+                                    if left > 0 {
+                                        let text = s.countdown.replace("{}", &fmt_countdown(left));
+                                        ui.label(RichText::new(text).small().color(color));
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.add_space(6.0);
+                                        let read_tip = match self.language {
+                                            crate::i18n::Language::English => "Read details on website",
+                                            crate::i18n::Language::Turkish => "Web sitesinde detayları oku",
+                                        };
+                                        if crate::ui_icons::small_icon_button(
+                                            ui,
+                                            crate::ui_icons::UiIcon::BookOpen,
+                                            13.0,
+                                            pal.muted_fg,
+                                        )
+                                        .on_hover_text(read_tip)
+                                        .clicked()
+                                        {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(item.detail_url(news.source)));
+                                        }
+                                    });
+                                });
+                                let text = RichText::new(&item.title);
+                                let text = if left < 0 { text.color(pal.muted_fg) } else { text };
+                                ui.add(egui::Label::new(text).wrap());
+                                let values = [(s.actual, &item.actual), (s.forecast, &item.forecast), (s.previous, &item.previous)]
+                                    .iter()
+                                    .filter(|(_, v)| !v.is_empty())
+                                    .map(|(label, v)| format!("{label} {v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("  ");
+                                if !values.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(values).small().color(pal.muted_fg)).wrap());
                                 }
-                            }
-                            NewsImpact::Medium => {
-                                for _ in 0..2 {
-                                    crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
-                                }
-                            }
-                            NewsImpact::Low => {
-                                crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotFilled, 8.0, color);
-                            }
-                            NewsImpact::Holiday => {
-                                crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::DotEmpty, 8.0, color);
-                            }
+                            });
                         }
-                        if left > 0 {
-                            let text = s.countdown.replace("{}", &fmt_countdown(left));
-                            ui.label(RichText::new(text).small().color(color));
+
+                        if !now_line_drawn && *date == today {
+                            draw_now_line(ui, pal.err_fg);
+                            now_line_drawn = true;
                         }
                     });
-                    let text = RichText::new(&item.title);
-                    let text = if left < 0 { text.color(pal.muted_fg) } else { text };
-                    ui.add(egui::Label::new(text).wrap());
-                    let values = [(s.actual, &item.actual), (s.forecast, &item.forecast), (s.previous, &item.previous)]
-                        .iter()
-                        .filter(|(_, v)| !v.is_empty())
-                        .map(|(label, v)| format!("{label} {v}"))
-                        .collect::<Vec<_>>()
-                        .join("  ");
-                    if !values.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(values).small().color(pal.muted_fg)).wrap());
-                    }
-                });
             }
         });
     }

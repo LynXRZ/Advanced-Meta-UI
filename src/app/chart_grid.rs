@@ -32,7 +32,9 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) ticks: &'a HashMap<String, TickItem>,
     pub(super) server_now_sec: i64,
     pub(super) server_offset: i64,
+    #[allow(dead_code)]
     pub(super) watchlist: &'a [String],
+    #[allow(dead_code)]
     pub(super) all_symbols: &'a [String],
     pub(super) chart_style: ChartStyle,
     pub(super) renko_brick_size: f64,
@@ -40,6 +42,7 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) show_volume: bool,
     pub(super) indicators: &'a [crate::indicators::ChartIndicator],
     pub(super) show_trade_lines: bool,
+    pub(super) show_bid_ask_lines: bool,
     pub(super) show_chart_ohlc: bool,
     pub(super) show_chart_bid_ask: bool,
     pub(super) hide_sensitive_info: bool,
@@ -55,7 +58,9 @@ pub(super) struct PaneRenderShared<'a> {
 #[derive(Default)]
 pub(super) struct PaneFrameActions {
     pub(super) clicked_pane: Option<usize>,
+    #[allow(dead_code)]
     pub(super) sym_change: Option<(usize, String)>,
+    pub(super) open_symbol_search: Option<usize>,
     pub(super) tf_change: Option<(usize, Timeframe)>,
     pub(super) close_pane: Option<usize>,
     pub(super) mod_positions: Vec<(u64, f64, f64)>,
@@ -905,6 +910,7 @@ impl AdvancedMetaApp {
             show_volume: self.show_volume,
             indicators: &self.indicators,
             show_trade_lines: self.show_trade_lines,
+            show_bid_ask_lines: self.show_bid_ask_lines,
             show_chart_ohlc: self.show_chart_ohlc,
             show_chart_bid_ask: self.show_chart_bid_ask,
             hide_sensitive_info: self.hide_sensitive_info,
@@ -1140,6 +1146,7 @@ impl AdvancedMetaApp {
         let place_setup_orders = acts.place_setup_orders;
         let picked_fav_tool = acts.picked_fav_tool;
         let sym_change = acts.sym_change;
+        let open_symbol_search = acts.open_symbol_search;
         let tf_change = acts.tf_change;
         let close_pane = acts.close_pane;
 
@@ -1162,6 +1169,10 @@ impl AdvancedMetaApp {
         }
         if let Some(idx) = clicked_pane {
             self.active_pane = idx.min(self.panes.len().saturating_sub(1));
+        }
+        if let Some(idx) = open_symbol_search {
+            self.active_pane = idx.min(self.panes.len().saturating_sub(1));
+            self.symbol_search = Some(super::symbol_search::SymbolSearch::default());
         }
         if open_settings_pane.is_some() {
             self.open_settings_drawer();
@@ -1223,7 +1234,8 @@ impl AdvancedMetaApp {
             let kind = crate::config::OrderKind::Market;
             self.route_order(symbol, side, kind, lots, 0.0, 0.0, 0.0);
         }
-        for planned in place_setup_orders {
+        let setup_ok = self.guardian_allows_setup(&place_setup_orders);
+        for planned in place_setup_orders.into_iter().filter(|_| setup_ok) {
             let kind = match planned.order_kind.to_uppercase().as_str() {
                 "LIMIT" => crate::config::OrderKind::Limit,
                 "STOP" => crate::config::OrderKind::Stop,
@@ -1533,55 +1545,20 @@ fn render_chart_pane_cell(
                             }
                         }
 
-                        let sym_combo = egui::ComboBox::from_id_salt(("pane_sym", pane_id))
-                            .selected_text(RichText::new(&pane.symbol).strong())
-                            .width(88.0)
-                            .show_ui(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut pane.symbol_filter)
-                                        .hint_text(crate::i18n::chart_search_ticker_hint(shared.lang))
-                                        .desired_width(150.0),
-                                );
-                                let q = pane.symbol_filter.trim().to_lowercase();
-                                ui.separator();
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("pane_sym_scroll", pane_id))
-                                    .max_height(230.0)
-                                    .show(ui, |ui| {
-                                        let mut had_wl = false;
-                                        for s in shared.watchlist {
-                                            if !q.is_empty() && !s.to_lowercase().contains(&q) {
-                                                continue;
-                                            }
-                                            had_wl = true;
-                                            if ui.selectable_label(pane.symbol == *s, s).clicked() {
-                                                acts.sym_change = Some((pane_idx, s.clone()));
-                                                pane.symbol_filter.clear();
-                                                ui.close();
-                                            }
-                                        }
-                                        let mut sep_drawn = false;
-                                        for s in shared.all_symbols {
-                                            if shared.watchlist.contains(s) {
-                                                continue;
-                                            }
-                                            if !q.is_empty() && !s.to_lowercase().contains(&q) {
-                                                continue;
-                                            }
-                                            if had_wl && !sep_drawn {
-                                                ui.separator();
-                                                sep_drawn = true;
-                                            }
-                                            if ui.selectable_label(pane.symbol == *s, s).clicked() {
-                                                acts.sym_change = Some((pane_idx, s.clone()));
-                                                pane.symbol_filter.clear();
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                            });
-                        if sym_combo.response.clicked() {
+                        let sym_tip = match shared.lang {
+                            crate::i18n::Language::English => "Search symbol",
+                            crate::i18n::Language::Turkish => "Sembol ara",
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(&pane.symbol).strong())
+                                    .min_size(Vec2::new(72.0, 20.0)),
+                            )
+                            .on_hover_text(sym_tip)
+                            .clicked()
+                        {
                             acts.clicked_pane = Some(pane_idx);
+                            acts.open_symbol_search = Some(pane_idx);
                         }
 
                         let tf_combo = egui::ComboBox::from_id_salt(("pane_tf", pane_id))
@@ -1744,6 +1721,7 @@ fn render_chart_pane_cell(
                                 show_volume: shared.show_volume,
                                 indicators: shared.indicators,
                                 show_trade_lines: shared.show_trade_lines,
+                                show_bid_ask_lines: shared.show_bid_ask_lines,
                                 hide_sensitive_info: shared.hide_sensitive_info,
                                 empty_status,
                                 can_retry,

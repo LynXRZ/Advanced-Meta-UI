@@ -316,7 +316,7 @@ impl AdvancedMetaApp {
                 let sym = self.active_symbol().to_string();
                 self.switch_symbol_or_tf(sym, tf);
             }
-            MenuCommand::SelectTerminal(path) => self.select_terminal(path),
+            MenuCommand::SelectTerminal(path) => self.set_primary_terminal(path),
             MenuCommand::OpenDataFolder => self.open_data_folder(),
             MenuCommand::LaunchMetaEditor => self.launch_meta_editor(),
             MenuCommand::ExitApp => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -350,7 +350,7 @@ impl AdvancedMetaApp {
             }
             MenuCommand::FocusSymbols => {
                 self.right_drawer = RightDrawerTab::Watchlist;
-                self.focus_watchlist_filter = true;
+                self.symbol_search = Some(super::symbol_search::SymbolSearch::for_watchlist());
             }
             MenuCommand::SetTheme(theme) => self.set_theme(theme, ctx),
             MenuCommand::OpenSettings => self.open_settings_drawer(),

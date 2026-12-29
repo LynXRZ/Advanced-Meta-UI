@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, Duration, Local, SecondsFormat, TimeZone, Utc};
 
 use crate::config::{NewsImpact, NewsSource, WorkspaceConfig};
 
@@ -11,6 +11,10 @@ use crate::config::{NewsImpact, NewsSource, WorkspaceConfig};
 pub const ALERT_WINDOW_SEC: i64 = 300;
 /// A cached calendar younger than this is not fetched again.
 pub const REFRESH_SEC: i64 = 15 * 60;
+/// Shorter refresh interval when a recently-passed numeric event is still missing `actual`.
+pub const POST_RELEASE_REFRESH_SEC: i64 = 60;
+/// How long after an event's scheduled time we keep polling for its `actual` value.
+pub const POST_RELEASE_WINDOW_SEC: i64 = 2 * 3600;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NewsItem {
@@ -22,11 +26,123 @@ pub struct NewsItem {
     pub actual: String,
     pub forecast: String,
     pub previous: String,
+    #[serde(default)]
+    pub url: String,
 }
 
 impl NewsItem {
     pub fn imminent_high(&self, now: i64) -> bool {
         self.impact == NewsImpact::High && self.time > now && self.time - now <= ALERT_WINDOW_SEC
+    }
+
+    /// True when this event has passed within `window_sec`, expects a numeric/percentage
+    /// release (`forecast` or `previous` present), and `actual` is still empty.
+    pub fn awaits_actual(&self, now: i64, window_sec: i64) -> bool {
+        self.time <= now
+            && now - self.time <= window_sec
+            && self.actual.is_empty()
+            && (!self.forecast.is_empty() || !self.previous.is_empty())
+    }
+
+    /// Website URL for reading detailed information about this event.
+    pub fn detail_url(&self, source: NewsSource) -> String {
+        if !self.url.is_empty() {
+            return self.url.clone();
+        }
+        match source {
+            NewsSource::ForexFactory => forexfactory_day_url(self.time),
+            NewsSource::TradingView => "https://www.tradingview.com/economic-calendar/".to_string(),
+            NewsSource::FxStreet => "https://www.fxstreet.com/economic-calendar".to_string(),
+        }
+    }
+}
+
+pub fn has_pending_actual(items: &[NewsItem], now: i64) -> bool {
+    items.iter().any(|i| i.awaits_actual(now, POST_RELEASE_WINDOW_SEC))
+}
+
+fn title_tokens(title: &str) -> HashSet<String> {
+    title
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| w.len() >= 2 && !matches!(w.as_str(), "m" | "y" | "q" | "mom" | "yoy" | "qoq" | "prelim" | "final" | "flash"))
+        .collect()
+}
+
+/// Fills missing `actual` values on `target` items from `donors` (e.g. FXStreet / TradingView
+/// when the active source is ForexFactory, whose public JSON feed omits `actual`).
+pub fn enrich_missing_actuals(target: &mut [NewsItem], donors: &[&[NewsItem]]) {
+    for item in target.iter_mut() {
+        if !item.actual.is_empty() || (item.forecast.is_empty() && item.previous.is_empty()) {
+            continue;
+        }
+        let item_tokens = title_tokens(&item.title);
+        let mut best: Option<(usize, &str)> = None;
+        for list in donors {
+            let mut same_slot: Vec<&NewsItem> = Vec::new();
+            for d in *list {
+                if !d.actual.is_empty()
+                    && (d.time - item.time).abs() <= 120
+                    && d.currency.eq_ignore_ascii_case(&item.currency)
+                {
+                    same_slot.push(d);
+                }
+            }
+            for d in &same_slot {
+                let d_tokens = title_tokens(&d.title);
+                let overlap = item_tokens.intersection(&d_tokens).count();
+                let score = if overlap > 0 {
+                    overlap * 10
+                        + usize::from(!item.forecast.is_empty() && item.forecast == d.forecast)
+                        + usize::from(!item.previous.is_empty() && item.previous == d.previous)
+                } else if same_slot.len() == 1
+                    && ((!item.forecast.is_empty() && item.forecast == d.forecast)
+                        || (!item.previous.is_empty() && item.previous == d.previous))
+                {
+                    5
+                } else {
+                    0
+                };
+                if score > 0 && best.is_none_or(|(b_score, _)| score > b_score) {
+                    best = Some((score, d.actual.as_str()));
+                }
+            }
+        }
+        if let Some((_, actual)) = best {
+            item.actual = actual.to_string();
+        }
+    }
+}
+
+fn is_same_local_day(ts_a: i64, ts_b: i64) -> bool {
+    let Some(a) = Local.timestamp_opt(ts_a, 0).single() else {
+        return false;
+    };
+    let Some(b) = Local.timestamp_opt(ts_b, 0).single() else {
+        return false;
+    };
+    a.date_naive() == b.date_naive()
+}
+
+fn forexfactory_day_url(utc_ts: i64) -> String {
+    if let Some(dt) = DateTime::from_timestamp(utc_ts, 0) {
+        let mon = match dt.month() {
+            1 => "jan",
+            2 => "feb",
+            3 => "mar",
+            4 => "apr",
+            5 => "may",
+            6 => "jun",
+            7 => "jul",
+            8 => "aug",
+            9 => "sep",
+            10 => "oct",
+            11 => "nov",
+            _ => "dec",
+        };
+        format!("https://www.forexfactory.com/calendar?day={mon}{}.{}", dt.day(), dt.year())
+    } else {
+        "https://www.forexfactory.com/calendar".to_string()
     }
 }
 
@@ -39,8 +155,13 @@ pub struct CacheEntry {
 
 impl CacheEntry {
     /// A timestamp in the future (clock moved back) counts as stale.
+    pub fn is_fresh_within(&self, now: i64, interval_sec: i64) -> bool {
+        (0..interval_sec).contains(&(now - self.updated_ts))
+    }
+
+    #[cfg(test)]
     pub fn is_fresh(&self, now: i64) -> bool {
-        (0..REFRESH_SEC).contains(&(now - self.updated_ts))
+        self.is_fresh_within(now, REFRESH_SEC)
     }
 }
 
@@ -67,9 +188,12 @@ pub struct NewsFilter {
 }
 
 impl NewsFilter {
-    /// What the list and chart markers display: `allows`, minus past events unless `show_past`.
+    /// What the list and chart markers display: `allows`, keeping today's
+    /// events (including already-revealed ones) even when `show_past` is off,
+    /// while hiding older days' past events unless `show_past` is set.
     pub fn shows(&self, item: &NewsItem, symbol: &str, now: i64) -> bool {
-        (self.show_past || item.time >= now) && self.allows(item, symbol)
+        (self.show_past || item.time >= now || is_same_local_day(item.time, now))
+            && self.allows(item, symbol)
     }
 
     /// `symbol` only matters when `symbol_only` is set. Holidays follow the Low toggle.
@@ -147,6 +271,7 @@ pub fn parse_forexfactory(json: &str) -> Result<Vec<NewsItem>, String> {
         actual: String,
         forecast: String,
         previous: String,
+        url: String,
     }
     let raw: Vec<Raw> = serde_json::from_str(json).map_err(|e| format!("bad ForexFactory data: {e}"))?;
     let mut items: Vec<NewsItem> = raw
@@ -159,6 +284,7 @@ pub fn parse_forexfactory(json: &str) -> Result<Vec<NewsItem>, String> {
                 "Low" => NewsImpact::Low,
                 _ => NewsImpact::Holiday,
             };
+            let url = if !r.url.is_empty() { r.url } else { forexfactory_day_url(time) };
             Some(NewsItem {
                 time,
                 currency: r.country,
@@ -167,6 +293,7 @@ pub fn parse_forexfactory(json: &str) -> Result<Vec<NewsItem>, String> {
                 actual: r.actual,
                 forecast: r.forecast,
                 previous: r.previous,
+                url,
             })
         })
         .collect();
@@ -191,6 +318,7 @@ pub fn parse_tradingview(json: &str) -> Result<Vec<NewsItem>, String> {
     #[derive(Default, serde::Deserialize)]
     #[serde(default)]
     struct Raw {
+        id: String,
         title: String,
         currency: String,
         importance: i64,
@@ -200,6 +328,9 @@ pub fn parse_tradingview(json: &str) -> Result<Vec<NewsItem>, String> {
         previous: Option<f64>,
         unit: Option<String>,
         scale: Option<String>,
+        url: String,
+        link: String,
+        source_url: String,
     }
     let raw: Response = serde_json::from_str(json).map_err(|e| format!("bad TradingView data: {e}"))?;
     let mut items: Vec<NewsItem> = raw
@@ -214,7 +345,18 @@ pub fn parse_tradingview(json: &str) -> Result<Vec<NewsItem>, String> {
             };
             let value = |v| fmt_value(v, r.scale.as_deref(), r.unit.as_deref());
             let (actual, forecast, previous) = (value(r.actual), value(r.forecast), value(r.previous));
-            Some(NewsItem { time, currency: r.currency, title: r.title, impact, actual, forecast, previous })
+            let url = if !r.url.is_empty() {
+                r.url
+            } else if !r.link.is_empty() {
+                r.link
+            } else if !r.source_url.is_empty() {
+                r.source_url
+            } else if !r.id.is_empty() {
+                format!("https://www.tradingview.com/economic-calendar/?id={}", r.id)
+            } else {
+                "https://www.tradingview.com/economic-calendar/".to_string()
+            };
+            Some(NewsItem { time, currency: r.currency, title: r.title, impact, actual, forecast, previous, url })
         })
         .collect();
     items.sort_by_key(|i| (i.time, i.impact as u8));
@@ -225,6 +367,7 @@ pub fn parse_fxstreet(json: &str) -> Result<Vec<NewsItem>, String> {
     #[derive(Default, serde::Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     struct Raw {
+        id: Option<String>,
         name: String,
         currency_code: Option<String>,
         volatility: Option<String>,
@@ -234,6 +377,8 @@ pub fn parse_fxstreet(json: &str) -> Result<Vec<NewsItem>, String> {
         previous: Option<f64>,
         unit: Option<String>,
         potency: Option<String>,
+        url: Option<String>,
+        event_url: Option<String>,
     }
     let raw: Vec<Raw> = serde_json::from_str(json).map_err(|e| format!("bad FXStreet data: {e}"))?;
     let mut items: Vec<NewsItem> = raw
@@ -249,7 +394,17 @@ pub fn parse_fxstreet(json: &str) -> Result<Vec<NewsItem>, String> {
             let value = |v| fmt_value(v, r.potency.as_deref(), r.unit.as_deref());
             let (actual, forecast, previous) = (value(r.actual), value(r.consensus), value(r.previous));
             let currency = r.currency_code.unwrap_or_default();
-            Some(NewsItem { time, currency, title: r.name, impact, actual, forecast, previous })
+            let raw_url = r.url.or(r.event_url).unwrap_or_default();
+            let url = if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                raw_url
+            } else if raw_url.starts_with('/') {
+                format!("https://www.fxstreet.com{raw_url}")
+            } else if let Some(id) = r.id.filter(|s| !s.is_empty()) {
+                format!("https://www.fxstreet.com/economic-calendar/event/{id}")
+            } else {
+                "https://www.fxstreet.com/economic-calendar".to_string()
+            };
+            Some(NewsItem { time, currency, title: r.name, impact, actual, forecast, previous, url })
         })
         .collect();
     items.sort_by_key(|i| (i.time, i.impact as u8));
@@ -438,11 +593,40 @@ mod tests {
         let items = parse_forexfactory(FF).unwrap();
         let mut f = NewsFilter { high: true, medium: true, low: true, symbol_only: false, show_past: false };
         let t = items[1].time;
+        // Same local day stays visible even after its scheduled time passes.
         assert!(f.shows(&items[1], "EURUSD", t));
-        assert!(!f.shows(&items[1], "EURUSD", t + 1));
-        f.show_past = true;
         assert!(f.shows(&items[1], "EURUSD", t + 1));
+        // Previous-day events remain hidden unless show_past is checked.
+        assert!(!f.shows(&items[1], "EURUSD", t + 86_400));
+        f.show_past = true;
+        assert!(f.shows(&items[1], "EURUSD", t + 86_400));
         assert!(next_event(&items[1..2], &f, "EURUSD", t + 1).is_none());
+    }
+
+    #[test]
+    fn awaits_actual_only_for_recent_numeric_events() {
+        let mut items = parse_forexfactory(FF).unwrap();
+        // Holiday has no forecast/previous -> never awaits actual.
+        assert!(!items[0].awaits_actual(items[0].time + 60, POST_RELEASE_WINDOW_SEC));
+        let cpi = &mut items[1];
+        // CPI has forecast/previous and empty actual -> awaits actual after release time.
+        assert!(!cpi.awaits_actual(cpi.time - 1, POST_RELEASE_WINDOW_SEC));
+        assert!(cpi.awaits_actual(cpi.time + 60, POST_RELEASE_WINDOW_SEC));
+        assert!(!cpi.awaits_actual(cpi.time + POST_RELEASE_WINDOW_SEC + 1, POST_RELEASE_WINDOW_SEC));
+        cpi.actual = "0.3%".into();
+        assert!(!cpi.awaits_actual(cpi.time + 60, POST_RELEASE_WINDOW_SEC));
+    }
+
+    #[test]
+    fn enriches_missing_actuals_from_other_sources() {
+        let mut ff = parse_forexfactory(FF).unwrap();
+        let fxs = parse_fxstreet(
+            r#"[{"name":"Consumer Price Index (MoM)","currencyCode":"USD","volatility":"HIGH","dateUtc":"2026-12-17T13:30:00Z","actual":0.4,"consensus":0.3,"previous":0.2,"unit":"%","potency":"ZERO"}]"#,
+        )
+        .unwrap();
+        assert!(ff[1].actual.is_empty());
+        enrich_missing_actuals(&mut ff, &[&fxs]);
+        assert_eq!(ff[1].actual, "0.4%");
     }
 
     #[test]

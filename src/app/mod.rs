@@ -47,7 +47,7 @@ use crate::worker::{discover_mt5_terminals, Mt5TerminalInfo, WorkerBridge};
 
 use guardian::GuardianRuntimeState;
 use pane::ChartPane;
-use side_panels::{load_alerts, load_watchlist};
+use side_panels::{load_alerts, load_watchlist_data, WatchlistGroup};
 
 fn clock_now() -> String {
     Local::now().format("%H:%M:%S").to_string()
@@ -100,6 +100,7 @@ pub struct AdvancedMetaApp {
     multi_bridge: MultiAccountBridge,
     terminals: Vec<Mt5TerminalInfo>,
     selected_terminal: String,
+    primary_terminal: String,
     bridge_mode: BridgeMode,
     active_primary_bridge: ActiveBridge,
     multi_slots: Vec<AccountSlotState>,
@@ -127,8 +128,8 @@ pub struct AdvancedMetaApp {
     hello: Option<HelloPayload>,
     account: Option<AccountPayload>,
     watchlist: Vec<String>,
-    watchlist_filter: String,
-    custom_symbol_input: String,
+    watchlist_groups: Vec<WatchlistGroup>,
+    new_watchlist_group: String,
 
     tab_size: f32,
     chart_tabs: Vec<ChartTabState>,
@@ -199,6 +200,7 @@ pub struct AdvancedMetaApp {
     editing_indicator_id: Option<u64>,
     next_indicator_id: u64,
     show_trade_lines: bool,
+    show_bid_ask_lines: bool,
     show_chart_ohlc: bool,
     show_chart_bid_ask: bool,
     chart_hover_mode: bool,
@@ -206,6 +208,10 @@ pub struct AdvancedMetaApp {
     chart_hover_deadzone_px: f32,
     hide_sensitive_info: bool,
     restricted_mode: bool,
+    hide_mt5_windows: bool,
+    shown_mt5_overrides: std::collections::HashSet<String>,
+    hidden_mt5_exes: std::collections::HashSet<String>,
+    last_mt5_hide_sweep: Option<Instant>,
     show_restricted_warning: bool,
     show_restricted_disclaimer: bool,
     show_algo_trading_warning: bool,
@@ -237,8 +243,10 @@ pub struct AdvancedMetaApp {
     welcome_step: WelcomeStep,
     donation_qr_idx: Option<usize>,
     donation_copied_until: Option<(usize, Instant)>,
+    author_avatar_tex: Option<egui::TextureHandle>,
+    author_avatar_rx: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    author_avatar_attempted: bool,
     settings_tab: SettingsTab,
-    focus_watchlist_filter: bool,
     symbol_search: Option<symbol_search::SymbolSearch>,
     timeframe_search: Option<timeframe_search::TimeframeSearch>,
     top_bar_timeframes: Vec<crate::protocol::Timeframe>,
@@ -390,12 +398,31 @@ impl AdvancedMetaApp {
         let multi_bridge =
             MultiAccountBridge::start(terminals.clone(), cfg.bridge_mode, cc.egui_ctx.clone());
 
+        let app = Self::build(cc, cfg, terminals, worker, multi_bridge);
+        tray::start_single_instance_listener(
+            cc.egui_ctx.clone(),
+            Arc::clone(&app.tray_hwnd),
+            Arc::clone(&app.tray_hidden),
+            Arc::clone(&app.tray_was_maximized),
+        );
+        app
+    }
+
+    /// State assembly only; tests pass inert bridges so nothing connects to a terminal.
+    fn build(
+        cc: &eframe::CreationContext<'_>,
+        cfg: WorkspaceConfig,
+        terminals: Vec<Mt5TerminalInfo>,
+        worker: WorkerBridge,
+        multi_bridge: MultiAccountBridge,
+    ) -> Self {
+        let theme = cfg.theme;
         let mut multi_enabled = cfg.multi_enabled.clone();
         for t in &terminals {
             multi_enabled.entry(t.exe_path.clone()).or_insert(true);
         }
 
-        let watchlist = load_watchlist();
+        let (watchlist, watchlist_groups) = load_watchlist_data();
         let mut next_id = 1u64;
         let mut chart_tabs: Vec<ChartTabState> = cfg
             .chart_tabs
@@ -449,6 +476,7 @@ impl AdvancedMetaApp {
             multi_bridge,
             terminals,
             selected_terminal: cfg.selected_terminal,
+            primary_terminal: cfg.primary_terminal,
             bridge_mode: cfg.bridge_mode,
             active_primary_bridge: ActiveBridge::None,
             multi_slots: Vec::new(),
@@ -476,8 +504,8 @@ impl AdvancedMetaApp {
             hello: None,
             account: None,
             watchlist,
-            watchlist_filter: String::new(),
-            custom_symbol_input: String::new(),
+            watchlist_groups,
+            new_watchlist_group: String::new(),
             tab_size: cfg.tab_size,
             chart_tabs,
             active_chart_tab,
@@ -534,6 +562,7 @@ impl AdvancedMetaApp {
             indicator_search: String::new(),
             editing_indicator_id: None,
             show_trade_lines: cfg.show_trade_lines,
+            show_bid_ask_lines: cfg.show_bid_ask_lines,
             show_chart_ohlc: cfg.show_chart_ohlc,
             show_chart_bid_ask: cfg.show_chart_bid_ask,
             chart_hover_mode: cfg.chart_hover_mode,
@@ -541,6 +570,10 @@ impl AdvancedMetaApp {
             chart_hover_deadzone_px: cfg.chart_hover_deadzone_px,
             hide_sensitive_info: cfg.hide_sensitive_info,
             restricted_mode: cfg.restricted_mode,
+            hide_mt5_windows: cfg.hide_mt5_windows,
+            shown_mt5_overrides: std::collections::HashSet::new(),
+            hidden_mt5_exes: std::collections::HashSet::new(),
+            last_mt5_hide_sweep: None,
             show_restricted_warning: false,
             show_restricted_disclaimer: false,
             show_algo_trading_warning: false,
@@ -573,13 +606,15 @@ impl AdvancedMetaApp {
             welcome_step: WelcomeStep::Changelog,
             donation_qr_idx: None,
             donation_copied_until: None,
+            author_avatar_tex: None,
+            author_avatar_rx: None,
+            author_avatar_attempted: false,
             symbol_search: None,
             timeframe_search: None,
             top_bar_timeframes: cfg.top_bar_timeframes,
             timeframe_bar_mode: cfg.timeframe_bar_mode,
             tf_add_input: String::new(),
             settings_tab: SettingsTab::General,
-            focus_watchlist_filter: false,
             order_kind: cfg.order_kind,
             order_volume: cfg.order_volume,
             order_price: String::new(),
@@ -645,12 +680,6 @@ impl AdvancedMetaApp {
             top_overlay_locked: false,
         };
         app.init_universal_drawings();
-        tray::start_single_instance_listener(
-            cc.egui_ctx.clone(),
-            Arc::clone(&app.tray_hwnd),
-            Arc::clone(&app.tray_hidden),
-            Arc::clone(&app.tray_was_maximized),
-        );
         app
     }
 
@@ -753,6 +782,28 @@ impl AdvancedMetaApp {
 }
 
 impl eframe::App for AdvancedMetaApp {
+    // Runs even while the window is hidden or minimized, unlike `ui`.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_worker_events();
+        self.drain_bg_fired_alarms();
+        self.drain_multi_events();
+        self.sync_multi_config_if_changed();
+        self.sync_auto_copier(ctx);
+        self.poll_guardian();
+        if self.guardian_config.enabled
+            && self.guardian_config.mode == crate::config::GuardianMode::Block
+            && self.guardian_config.max_risk_per_trade_enabled
+        {
+            let active_sym = self.active_symbol().to_string();
+            if !active_sym.is_empty() {
+                let _ = self.symbol_spec_or_fetch(&active_sym);
+            }
+        }
+        self.poll_news(ctx);
+        self.sync_mt5_window_visibility();
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.sync_native_theme_and_viewport(&ctx, frame);
@@ -760,16 +811,8 @@ impl eframe::App for AdvancedMetaApp {
         self.sync_tray_click_mode(&ctx);
         self.intercept_close_request(&ctx);
 
-        self.drain_worker_events();
-        self.drain_bg_fired_alarms();
         self.verify_pane_candles(&ctx);
-        self.drain_multi_events();
-        self.sync_multi_config_if_changed();
-        self.sync_auto_copier(&ctx);
-        self.poll_guardian();
-        self.poll_news(&ctx);
         self.handle_shortcuts(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(500));
 
         let all_symbols: Vec<String> = {
             let mut set = BTreeSet::new();
@@ -948,4 +991,79 @@ pub(super) fn main_toggle_switch(
             );
         });
     });
+}
+
+impl AdvancedMetaApp {
+    pub(super) fn restore_all_hidden_mt5_windows(&mut self) {
+        let targets: Vec<(String, bool)> = self
+            .hidden_mt5_exes
+            .drain()
+            .map(|exe| (exe, true))
+            .collect();
+        if !targets.is_empty() {
+            crate::worker::apply_mt5_window_visibility(&targets);
+        }
+    }
+
+    pub(super) fn sync_mt5_window_visibility(&mut self) {
+        if !self.hide_mt5_windows {
+            if !self.hidden_mt5_exes.is_empty() {
+                let targets: Vec<(String, bool)> = self
+                    .hidden_mt5_exes
+                    .drain()
+                    .map(|exe| (exe, true))
+                    .collect();
+                std::thread::spawn(move || {
+                    crate::worker::apply_mt5_window_visibility(&targets);
+                });
+            }
+            self.shown_mt5_overrides.clear();
+            return;
+        }
+
+        let primary_exe = self.active_terminal_exe();
+        let mut exes: Vec<String> = Vec::new();
+        for slot in &self.multi_slots {
+            if slot.connected && slot.account.as_ref().is_some_and(|a| a.login > 0) {
+                exes.push(slot.exe_path.clone());
+            }
+        }
+        if self.mt5_connected && !primary_exe.is_empty() && self.account.is_some() {
+            if !exes.iter().any(|e| e.eq_ignore_ascii_case(&primary_exe)) {
+                exes.push(primary_exe);
+            }
+        }
+
+        let periodic_due = self
+            .last_mt5_hide_sweep
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
+        let mut targets: Vec<(String, bool)> = Vec::new();
+        for exe in exes {
+            let key = exe.to_ascii_lowercase();
+            if self.shown_mt5_overrides.contains(&key) {
+                if self.hidden_mt5_exes.remove(&key) {
+                    targets.push((exe, true));
+                }
+            } else {
+                let newly_hidden = self.hidden_mt5_exes.insert(key);
+                if newly_hidden || periodic_due {
+                    targets.push((exe, false));
+                }
+            }
+        }
+        if periodic_due {
+            self.last_mt5_hide_sweep = Some(Instant::now());
+        }
+        if !targets.is_empty() {
+            std::thread::spawn(move || {
+                crate::worker::apply_mt5_window_visibility(&targets);
+            });
+        }
+    }
+}
+
+impl Drop for AdvancedMetaApp {
+    fn drop(&mut self) {
+        self.restore_all_hidden_mt5_windows();
+    }
 }

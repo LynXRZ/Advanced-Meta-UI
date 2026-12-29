@@ -23,6 +23,76 @@ impl AdvancedMetaApp {
         {
             return;
         }
+        if !self.guardian_allows_modify(&action) {
+            return;
+        }
+        self.apply_toolbox_action(action);
+    }
+
+    /// Refuses an SL/price change that adds risk beyond the remaining daily budget.
+    // shortcut: checks the primary account only; linked copies are left to slot enforcement.
+    pub(super) fn guardian_allows_modify(&mut self, action: &ToolboxAction) -> bool {
+        let is_position = matches!(action, ToolboxAction::ModifyPosition { .. });
+        // (index, symbol, side, old entry, old sl, new entry, new sl, volume, tick value, tick size)
+        let (idx, symbol, side, old_entry, old_sl, entry, sl, volume, tv, ts) = match *action {
+            ToolboxAction::ModifyPosition { ticket, sl, .. } => {
+                let Some(i) = self.positions.iter().position(|p| p.ticket == ticket) else {
+                    return true;
+                };
+                let p = &self.positions[i];
+                let now = if p.current_price > 0.0 { p.current_price } else { p.open_price };
+                (i, p.symbol.clone(), p.side.clone(), now, p.sl, now, sl, p.volume, p.tick_value, p.tick_size)
+            }
+            ToolboxAction::ModifyOrder { ticket, price, sl, .. } => {
+                let Some(i) = self.orders.iter().position(|o| o.ticket == ticket) else {
+                    return true;
+                };
+                let o = &self.orders[i];
+                let new = if price > 0.0 { price } else { o.price };
+                (i, o.symbol.clone(), o.order_type.clone(), o.price, o.sl, new, sl, o.volume, o.tick_value, o.tick_size)
+            }
+            _ => return true,
+        };
+        let side = if side.to_ascii_uppercase().contains("BUY") { "BUY" } else { "SELL" };
+        // Never block a change that keeps or reduces existing risk, even while over budget.
+        let dist = |entry: f64, sl: f64| if side == "BUY" { entry - sl } else { sl - entry };
+        if old_sl > 0.0 && sl > 0.0 && dist(entry, sl) <= dist(old_entry, old_sl) + 1e-9 {
+            return true;
+        }
+        let (tv, ts) = if tv > 0.0 && ts > 0.0 {
+            (tv, ts)
+        } else {
+            self.symbol_spec_or_fetch(&symbol)
+                .map_or((0.0, 0.0), |s| (s.tick_value, s.tick_size))
+        };
+        // The check adds all open/pending SL risk, so zero this item's current SL while it runs
+        // (the item itself stays: its floating P&L is part of the budget).
+        let slot = if is_position {
+            &mut self.positions[idx].sl
+        } else {
+            &mut self.orders[idx].sl
+        };
+        let saved = std::mem::replace(slot, 0.0);
+        let reason =
+            self.guardian_trade_risk_block_reason(&symbol, side, entry, sl, volume, tv, ts, &[]);
+        if is_position {
+            self.positions[idx].sl = saved;
+        } else {
+            self.orders[idx].sl = saved;
+        }
+        let Some(reason) = reason else {
+            return true;
+        };
+        let title = match self.language {
+            crate::i18n::Language::English => "Modify Blocked — Max Risk Exceeded",
+            crate::i18n::Language::Turkish => "Değişiklik Engellendi — Maks. Risk Aşıldı",
+        };
+        self.guardian_reject(symbol, title, reason);
+        false
+    }
+
+    /// Ungated: Guardian calls this directly, so Restricted Mode can't drop its closes/SL reverts.
+    pub(super) fn apply_toolbox_action(&mut self, action: ToolboxAction) {
         match action {
             ToolboxAction::SelectSymbol(sym) => {
                 self.add_watchlist_symbol(sym.clone());
@@ -366,9 +436,6 @@ impl AdvancedMetaApp {
             match tab {
                 ToolboxTab::History if self.history_deals.is_empty() && self.history_orders.is_empty() => {
                     actions.push(ToolboxAction::ChangeHistoryDays(self.history_days));
-                }
-                ToolboxTab::News if self.news.is_empty() && !self.news_loading => {
-                    actions.push(ToolboxAction::RefreshNews);
                 }
                 ToolboxTab::Calendar if self.calendar.is_empty() && !self.calendar_loading => {
                     actions.push(ToolboxAction::RefreshCalendar);

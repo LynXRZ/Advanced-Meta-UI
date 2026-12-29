@@ -18,6 +18,7 @@ pub(in crate::app) struct PairMatchUiState {
     pub last_price_refresh: Option<std::time::Instant>,
     pub saved_notice: Option<String>,
     pub auto_scanned_hashes: std::collections::HashSet<String>,
+    pub auto_scan_failed: Vec<(std::time::Instant, String)>,
     pub auto_scan_queue: std::collections::VecDeque<(String, String, i64, i64)>,
     pub auto_scan_active: Option<(String, String, i64, i64)>,
     pub auto_scan_progress: Option<String>,
@@ -87,7 +88,7 @@ impl AdvancedMetaApp {
         };
 
         if self.pair_match_ui.exe_a.is_empty() {
-            let p_exe = self.active_terminal_exe();
+            let p_exe = self.primary_terminal_exe();
             if !p_exe.is_empty() {
                 self.pair_match_ui.exe_a = p_exe;
             } else if let Some(first) = self.multi_slots.first() {

@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{
     alerts_tab_label, calendar_error_line, deals_tab_label, history_totals, history_totals_masked,
-    mail_from_line, mailbox_tab_label, news_error_line, orders_tab_label, rate_col_header,
-    trades_account_summary, trades_account_summary_masked, trades_tab_label, value_col_header,
-    Language,
+    mail_from_line, mailbox_tab_label, orders_tab_label, rate_col_header,
+    trades_tab_label, value_col_header, Language,
 };
+#[cfg(test)]
+use crate::i18n::{trades_account_summary, trades_account_summary_masked};
 use crate::indicators::infer_digits;
 use crate::protocol::{
     estimate_price_pnl, format_pnl_badge, AccountPayload, CalendarItem, CodebaseItem,
@@ -44,7 +45,6 @@ pub enum ToolboxTab {
     Trades,
     Exposure,
     History,
-    News,
     Mailbox,
     Calendar,
     Alerts,
@@ -56,11 +56,10 @@ pub enum ToolboxTab {
 }
 
 impl ToolboxTab {
-    pub const ALL: [ToolboxTab; 12] = [
+    pub const ALL: [ToolboxTab; 11] = [
         ToolboxTab::Trades,
         ToolboxTab::Exposure,
         ToolboxTab::History,
-        ToolboxTab::News,
         ToolboxTab::Mailbox,
         ToolboxTab::Calendar,
         ToolboxTab::Alerts,
@@ -77,7 +76,6 @@ impl ToolboxTab {
             ToolboxTab::Trades => t.tab_trades,
             ToolboxTab::Exposure => t.tab_exposure,
             ToolboxTab::History => t.tab_history,
-            ToolboxTab::News => t.tab_news,
             ToolboxTab::Mailbox => t.tab_mailbox,
             ToolboxTab::Calendar => t.tab_calendar,
             ToolboxTab::Alerts => t.tab_alerts,
@@ -279,6 +277,7 @@ pub enum ToolboxAction {
     ModifyOrder { ticket: u64, price: f64, sl: f64, tp: f64 },
     CancelOrder(u64),
     ChangeHistoryDays(u32),
+    #[allow(dead_code)]
     RefreshNews,
     RefreshCalendar,
     RefreshCodebase,
@@ -363,8 +362,11 @@ pub struct ToolboxData<'a> {
     pub history_orders: &'a [HistoryOrderItem],
     pub history_days: u32,
     pub history_loading: bool,
+    #[allow(dead_code)]
     pub news: &'a [NewsItem],
+    #[allow(dead_code)]
     pub news_error: &'a str,
+    #[allow(dead_code)]
     pub news_loading: bool,
     pub mailbox: &'a [MailboxMessage],
     pub calendar: &'a [CalendarItem],
@@ -562,7 +564,6 @@ pub fn render_toolbox(
         ToolboxTab::Trades => render_trades(ui, state, &data, &mut actions),
         ToolboxTab::Exposure => render_exposure(ui, state, &data),
         ToolboxTab::History => render_history(ui, state, &data, &mut actions),
-        ToolboxTab::News => render_news(ui, state, &data, &mut actions),
         ToolboxTab::Mailbox => render_mailbox(ui, state, &data, &mut actions),
         ToolboxTab::Calendar => render_calendar(ui, state, &data, &mut actions),
         ToolboxTab::Alerts => render_alerts(ui, state, &data, &mut actions),
@@ -1109,13 +1110,6 @@ fn render_trades(
             }
         },
     );
-
-    if let Some(acct) = data.account {
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.monospace(format_trades_account_summary(lang, acct, data.hide_sensitive_info));
-        });
-    }
 }
 
 fn render_exposure(ui: &mut egui::Ui, state: &mut ToolboxUiState, data: &ToolboxData<'_>) {
@@ -1479,57 +1473,6 @@ fn render_history(
             },
         );
     }
-}
-
-fn render_news(
-    ui: &mut egui::Ui,
-    state: &mut ToolboxUiState,
-    data: &ToolboxData<'_>,
-    actions: &mut Vec<ToolboxAction>,
-) {
-    let lang = data.lang;
-    let t = &lang.strings().toolbox;
-    ui.horizontal(|ui| {
-        ui.label(t.news_feed_label);
-        if ui.button(if data.news_loading { t.fetching_label } else { t.refresh_news_btn }).clicked() {
-            actions.push(ToolboxAction::RefreshNews);
-        }
-    });
-    ui.separator();
-    if !data.news_error.is_empty() {
-        let pal = table_palette(ui);
-        ui.colored_label(pal.err_fg, news_error_line(lang, data.news_error));
-        return;
-    }
-    let cols: [TableCol<'_>; 3] = [
-        TableCol { title: t.col_published, default_w: 170.0, min_w: 80.0 },
-        TableCol { title: t.col_headline, default_w: 480.0, min_w: 120.0 },
-        TableCol { title: t.col_source, default_w: 140.0, min_w: 60.0 },
-    ];
-    render_bordered_table(
-        ui,
-        &mut state.col_widths,
-        "news_grid",
-        &cols,
-        data.news.len(),
-        Some(t.news_empty),
-        0.0,
-        |ui, row_i, col_i| {
-            let item = &data.news[row_i];
-            match col_i {
-                0 => {
-                    ui.monospace(&item.pub_date);
-                }
-                1 => {
-                    ui.hyperlink_to(&item.title, &item.link);
-                }
-                2 => {
-                    ui.label(&item.source);
-                }
-                _ => {}
-            }
-        },
-    );
 }
 
 fn render_mailbox(
@@ -2049,7 +1992,7 @@ fn render_notifications_tab(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for n in data.notifications.iter().rev() {
-                let accent = n.severity.color(&pal);
+                let accent = n.accent_color(&pal);
                 ui.horizontal(|ui| {
                     ui.weak(RichText::new(&n.timestamp).monospace().size(11.5));
                     crate::ui_icons::icon(ui, n.kind.icon(), 12.0, accent);
@@ -2336,6 +2279,7 @@ fn render_stop_level_cell(
     });
 }
 
+#[cfg(test)]
 fn format_trades_account_summary(lang: Language, acct: &AccountPayload, hide_sensitive: bool) -> String {
     if hide_sensitive {
         return trades_account_summary_masked(lang).to_string();

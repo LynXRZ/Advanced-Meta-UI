@@ -815,9 +815,13 @@ pub struct ShellStrings {
     pub status_balance_masked: &'static str,
     pub status_pl_masked: &'static str,
 
+    #[allow(dead_code)]
     pub toolbox_btn_close_label: &'static str,
+    #[allow(dead_code)]
     pub toolbox_btn_close_hover: &'static str,
+    #[allow(dead_code)]
     pub toolbox_btn_open_label: &'static str,
+    #[allow(dead_code)]
     pub toolbox_btn_open_hover: &'static str,
 }
 
@@ -854,8 +858,8 @@ const SHELL_EN: ShellStrings = ShellStrings {
 
     status_mt5_connected: "MT5 Connected",
     status_waiting_for_mt5: "Waiting for MetaTrader 5 IPC...",
-    status_balance_masked: "Bal ••••   Eq ••••   Free ••••",
-    status_pl_masked: "P/L ••••",
+    status_balance_masked: "Balance: ••••   Equity: ••••   Margin: ••••   Free Margin: ••••   Margin Level: ••••",
+    status_pl_masked: "PnL: ••••",
 
     toolbox_btn_close_label: "Toolbox",
     toolbox_btn_close_hover: "Close Toolbox (Ctrl+T)",
@@ -896,8 +900,8 @@ const SHELL_TR: ShellStrings = ShellStrings {
 
     status_mt5_connected: "MT5 Bağlı",
     status_waiting_for_mt5: "MetaTrader 5 IPC bekleniyor...",
-    status_balance_masked: "Bak ••••   Öz ••••   Boş ••••",
-    status_pl_masked: "K/Z ••••",
+    status_balance_masked: "Bakiye: ••••   Varlık: ••••   Teminat: ••••   Serbest Teminat: ••••   Teminat Seviyesi: ••••",
+    status_pl_masked: "Kâr/Zarar: ••••",
 
     toolbox_btn_close_label: "Araç Kutusu",
     toolbox_btn_close_hover: "Araç Kutusunu Kapat (Ctrl+T)",
@@ -905,29 +909,36 @@ const SHELL_TR: ShellStrings = ShellStrings {
     toolbox_btn_open_hover: "Araç Kutusunu Aç (Ctrl+T)",
 };
 
-/// Account balance/equity/free-margin line in the status bar.
+/// Account balance/equity/margin/free-margin/margin-level line in the status bar.
 pub fn status_balance_line(
     lang: Language,
     balance: f64,
     currency: &str,
     equity: f64,
+    margin: f64,
     free_margin: f64,
+    margin_level: &str,
 ) -> String {
     match lang {
-        Language::English => {
-            format!("Bal {balance:.2} {currency}   Eq {equity:.2}   Free {free_margin:.2}")
-        }
-        Language::Turkish => {
-            format!("Bakiye {balance:.2} {currency}   Varlık {equity:.2}   Serbest Teminat {free_margin:.2}")
-        }
+        Language::English => format!(
+            "Balance: {balance:.2} {currency}   Equity: {equity:.2}   Margin: {margin:.2}   Free Margin: {free_margin:.2}   Margin Level: {margin_level}"
+        ),
+        Language::Turkish => format!(
+            "Bakiye: {balance:.2} {currency}   Varlık: {equity:.2}   Teminat: {margin:.2}   Serbest Teminat: {free_margin:.2}   Teminat Seviyesi: {margin_level}"
+        ),
     }
 }
 
 /// Account profit/loss line in the status bar.
 pub fn status_pl_line(lang: Language, profit: f64) -> String {
-    match lang {
-        Language::English => format!("P/L {profit:+.2}"),
-        Language::Turkish => format!("K/Z {profit:+.2}"),
+    let label = match lang {
+        Language::English => "PnL",
+        Language::Turkish => "K/Z",
+    };
+    if profit.abs() < 0.005 {
+        format!("{label}: 0.00")
+    } else {
+        format!("{label}: {profit:+.2}")
     }
 }
 
@@ -962,6 +973,8 @@ pub struct SettingsStrings {
     pub show_grid: &'static str,
     pub show_volume: &'static str,
     pub show_trade_lines: &'static str,
+    pub show_bid_ask_lines: &'static str,
+    pub hide_mt5_windows: &'static str,
     pub show_chart_ohlc: &'static str,
     pub show_chart_bid_ask: &'static str,
     pub chart_hover_mode: &'static str,
@@ -1029,6 +1042,8 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     show_grid: "Show Grid",
     show_volume: "Show Volume",
     show_trade_lines: "Show Order / Position Lines",
+    show_bid_ask_lines: "Show Bid / Ask Price Lines",
+    hide_mt5_windows: "Hide MT5 Windows from Taskbar",
     show_chart_ohlc: "Show OHLCV in Chart Header",
     show_chart_bid_ask: "Show Bid/Ask/Spread in Chart Header",
     chart_hover_mode: "Chart Hover Mode (Expand on Hover)",
@@ -1095,6 +1110,8 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     show_grid: "Izgarayı Göster",
     show_volume: "Hacmi Göster",
     show_trade_lines: "Emir / Pozisyon Çizgilerini Göster",
+    show_bid_ask_lines: "Alış / Satış Fiyat Çizgilerini Göster",
+    hide_mt5_windows: "MT5 Pencerelerini Görev Çubuğundan Gizle",
     show_chart_ohlc: "Grafik Başlığında OHLCV Göster",
     show_chart_bid_ask: "Grafik Başlığında Alış/Satış/Spread Göster",
     chart_hover_mode: "Grafik Üzerine Gelince Büyütme Modu",
@@ -1232,26 +1249,23 @@ const WELCOME_EN: WelcomeStrings = WelcomeStrings {
     changed_heading: "Changed",
     fixed_heading: "Fixed",
     added_items: &[
-        "Notification Center & Sounds: Bottom-center toast notifications, Notification History tab in Toolbox, Guardian daily-limit rejection alerts, and distinct execution / TP / SL audio alerts.",
-        "Pair Matching System (Multi Accounts): Scan symbols & live prices across two accounts, match pairs by price & historical similarity, and auto-save/load mappings.",
-        "Faster Meta-to-Meta Execution: High-speed MT5-to-MT5 polling option in Multi Accounts with a CPU-usage warning confirmation.",
-        "Searchable Indicator Catalog: Empty-by-default Indicators drawer with search and per-indicator settings (including converted MT5 built-in indicators).",
-        "Enhanced Alarms: 3 priority levels, per-alarm custom sound, repeat count (Nx) or interval (X min) adjustable via drag/scroll, constant mode, foreground/chart focus on trigger, price-label dragging, and 50% transparency after trigger.",
-        "News Countdown Pulse: Optional pulsing News icon ahead of high-impact events (5h: 10s, 2h: 5s, 1h: 3s, 30m: 2s).",
-        "SVG UI Icons & Roboto Font: Bundled crisp SVG icons and Roboto (now default at 13 px).",
-        "Navigation & Chart Controls: Ctrl+Tab / Ctrl+Shift+Tab tab switching, time-axis zoom & price-axis scale via mouse wheel, and draggable All Drawings settings.",
+        "Ask & Bid Price Lines: Live Ask and Bid lines on the chart (on by default, toggleable in Settings).",
+        "Hide MT5 Taskbar Windows: Option to hide connected MT5 windows from the taskbar with per-account Show/Hide overrides.",
+        "Account-Hashed Pair Matching: H4 similarity verification bound to account login hashes, auto-scan on connection, and sub-100% pairs unchecked by default.",
+        "Native Windows Notifications: Replaced PowerShell toasts with native Win32 notifications and in-app Notification Center forwarding for Copy Trader.",
+        "Guardian Pre-Trade Risk Checks: Pre-trade max risk validation and blocking before orders reach the server.",
     ],
     changed_items: &[
-        "History & Timestamps: Synced chart timestamps to PC local time and merged MT5 History IN/OUT deals into one row per trade.",
-        "Trade Labels & Status Bar: Color-coded BUY/SELL lot & (P&L) labels, R multiples left of TP/SL, clickable bottom bar to toggle Toolbox, enlarged time-axis font, and preserved viewport on timeframe switch.",
-        "Multi Accounts Default: Set Auto-Copy default lot mode to proportional to equity.",
-        "Guardian Display Sign: Realized today & Daily floating drawdown now show profit as positive and loss/limits as negative (-$...).",
+        "Removed Python Bridge: Removed the Python bridge permanently and standardized on NativeBridge.",
+        "Viewed vs. Primary Account: Top-bar account selector now changes only the viewed chart/account without changing Primary Account.",
+        "News Drawer: Day-boxed cards, red current-time line, today's past news kept visible, auto post-release Actual enrichment, and per-event website links.",
+        "Status Bar & Toolbox: Full account summary (Balance, Equity, Margin, Free Margin, Margin Level, PnL) moved to the bottom bar; Toolbox News tab & duplicate bottom button removed; notification icon opens Toolbox Notifications.",
+        "Chart Symbol Search & SL/TP Snap: Chart symbol button opens SymbolSearch modal; dragging SL/TP onto another SL/TP box snaps both to the same level.",
+        "Alarm Priority Colors & Sounds: I (red / Pulse), II (orange / Chime), III (yellow / Bell) with no [PX] prefix.",
     ],
     fixed_items: &[
-        "Alarms in Background: Fixed alarms not playing audio when the app or chart is in the background.",
-        "Multi Accounts Cancel Sync: Fixed cancelling a pending limit/stop order in MT5 not removing copied orders on linked accounts.",
-        "News Icon & Same-Time Stacking: News icon reflects upcoming Medium/Low news after High-impact news passes, and highest-impact badges always render on top.",
-        "Price Axis Jitter: Stabilized right price-axis width across ticks so non-default fonts update price text without 1 px candle jitter.",
+        "Guardian & Protect SL: Fixed false daily-limit blocks, Protect SL enforcement, and reverting SLs loosened while Guardian was off.",
+        "Pair Match & Multi-Account Stability: Fixed scanning/exit UI freezes, Algo Trading false-offline / CPU spikes, and verified account counts.",
     ],
 };
 
@@ -1271,26 +1285,23 @@ const WELCOME_TR: WelcomeStrings = WelcomeStrings {
     changed_heading: "Değiştirilenler",
     fixed_heading: "Düzeltilenler",
     added_items: &[
-        "Bildirim Merkezi ve Sesler: Ekran alt-ortası bildirim kartları, Toolbox içinde Bildirim Geçmişi sekmesi, Guardian günlük limit reddetme uyarısı ve emir/TP/SL sesleri.",
-        "Parite Eşleştirme Sistemi (Multi Accounts): İki hesap arasında sembol ve canlı fiyat tarama, fiyat/geçmiş benzerliğiyle eşleştirme ve otomatik kaydetme/yükleme.",
-        "Daha Hızlı Meta-to-Meta İşlem Kopyalama: Multi Accounts içinde CPU kullanımı uyarı onaylı yüksek hızlı MT5-to-MT5 sorgulama seçeneği.",
-        "Aranabilir İndikatör Kataloğu: Başlangıçta boş gelen, arama kutulu ve her indikatör için ayrı ayar sunan İndikatörler paneli.",
-        "Gelişmiş Alarmlar: 3 öncelik seviyesi, özel ses seçimi, sürükleme/tekerlek ile ayarlanabilir tekrar (Nx / X dk / sürekli), tetiklenince öne getirme/grafiğe geçme, fiyat etiketinden sürükleme ve %50 şeffaflık.",
-        "Haber Geri Sayım Nabız Efekti: Yüksek etkili haber öncesinde isteğe bağlı yanıp sönen Haber simgesi (5sa: 10s, 2sa: 5s, 1sa: 3s, 30dk: 2s).",
-        "SVG Simgeler ve Roboto Yazı Tipi: Paketlenmiş SVG arayüz simgeleri ve varsayılan Roboto (13 px) yazı tipi.",
-        "Gezinme ve Grafik Kontrolleri: Ctrl+Tab / Ctrl+Shift+Tab sekme geçişi, zaman/fiyat ekseni tekerlek yakınlaştırması ve sürüklenebilir Tüm Çizimler penceresi.",
+        "Ask ve Bid Fiyat Çizgileri: Grafikte canlı Ask ve Bid çizgileri (varsayılan açık, Ayarlar'dan kapatılabilir).",
+        "MT5 Pencerelerini Gizleme: Bağlı MT5 pencerelerini görev çubuğundan gizleme ve hesap bazlı Göster/Gizle seçeneği.",
+        "Hesap Karma Doğrulamalı Parite Eşleştirme: Hesap numaralarına bağlı H4 benzerlik doğrulaması, bağlantıda otomatik tarama ve %100 altı eşleşmelerin işaretsiz gelmesi.",
+        "Yerel Windows Bildirimleri: PowerShell yerine Advanced Meta UI'a ait yerel Win32 bildirimleri ve Copy Trader Bildirim Merkezi entegrasyonu.",
+        "Guardian İşlem Öncesi Risk Kontrolü: Emir sunucuya gitmeden önce işlem başı maksimum risk kontrolü ve engelleme.",
     ],
     changed_items: &[
-        "Geçmiş ve Zaman Damgaları: Grafik saatleri PC yerel saatine eşitlendi ve MT5 Geçmiş IN/OUT işlemleri tek satırda birleştirildi.",
-        "İşlem Etiketleri ve Alt Çubuk: Renkli BUY/SELL lot ve (K/Z) etiketleri, TP/SL solunda R değerleri, Toolbox için tıklanabilir alt çubuk, büyütülmüş zaman ekseni ve zaman dilimi değişiminde korunan görünüm.",
-        "Multi Accounts Varsayılanı: Auto-Copy varsayılan lot modu özsermayeye orantılı olarak ayarlandı.",
-        "Guardian İşaret Gösterimi: Realized today ve Daily floating drawdown artık kârı pozitif, zararı ve limitleri negatif (-$...) gösterir.",
+        "Python Köprüsü Kaldırıldı: Python köprüsü kalıcı olarak kaldırıldı ve NativeBridge standart hale getirildi.",
+        "Görüntülenen ve Birincil Hesap Ayrımı: Üst çubuktan hesap seçimi artık Birincil Hesabı değiştirmeden yalnızca görüntülenen grafiği değiştirir.",
+        "Haberler Paneli: Gün kutuları, belirgin kart çizgileri, kırmızı canlı saat çizgisi, bugünün geçmiş haberlerini koruma, otomatik Actual tamamlama ve web okuma simgesi.",
+        "Alt Çubuk ve Araç Kutusu: Tam hesap özeti (Bakiye, Varlık, Teminat, Serbest Teminat, Teminat Seviyesi, K/Z) alt çubuğa taşındı; Araç Kutusu Haberler sekmesi ve alt buton kaldırıldı; bildirim simgesi Araç Kutusu Bildirimler sekmesini açar.",
+        "Grafik Sembol Arama ve SL/TP Hizalama: Grafikteki sembol butonu SymbolSearch penceresini açar; SL/TP diğer kutuya sürüklenince aynı seviyeye sabitlenir.",
+        "Alarm Öncelik Renkleri ve Sesleri: I (kırmızı / Nabız), II (turuncu / Zil), III (sarı / Çan), [PX] öneki olmadan.",
     ],
     fixed_items: &[
-        "Arka Planda Alarmlar: Uygulama arka plandayken alarm sesinin çalmaması sorunu giderildi.",
-        "Multi Accounts Emir İptal Senkronizasyonu: MT5'ten iptal edilen bekleyen emirlerin bağlı hesaplardan silinmemesi düzeltildi.",
-        "Haber Simgesi ve Aynı Saat Çakışması: Yüksek etkili haberler geçince yaklaşan Orta/Düşük haber rengi gösterilir; aynı saatte en yüksek etkili haber en üstte çizilir.",
-        "Fiyat Ekseni Titremesi: Sağ fiyat ekseni genişliği sabitlenerek varsayılan dışındaki yazı tiplerinde 1 px mum titremesi giderildi.",
+        "Guardian ve Protect SL: Hatalı günlük limit engellemeleri, Protect SL ve Guardian kapalıyken gevşetilen SL'lerin geri alınması düzeltildi.",
+        "Parite Eşleştirme ve Çok Hesap Kararlılığı: Tarama/çıkış donmaları, yanlış Algo Trading çevrimdışı uyarısı ve yüksek CPU kullanımı giderildi.",
     ],
 };
 
@@ -1694,9 +1705,12 @@ pub fn trade_match_summary(lang: Language, matched: usize, non: usize) -> String
 
 #[derive(Debug, Clone, Copy)]
 pub struct WatchlistStrings {
+    #[allow(dead_code)]
     pub filter_hint: &'static str,
+    #[allow(dead_code)]
     pub add_hint: &'static str,
     pub empty_hint: &'static str,
+    #[allow(dead_code)]
     pub market_watch_matches: &'static str,
     pub col_symbol: &'static str,
     pub col_bid: &'static str,
@@ -1753,6 +1767,7 @@ pub fn watchlist_row_hover(lang: Language, sym: &str, bid: &str, ask: &str) -> S
 }
 
 /// "+ {sym}" add-symbol button label.
+#[allow(dead_code)]
 pub fn add_symbol_btn(lang: Language, sym: &str) -> String {
     match lang {
         Language::English | Language::Turkish => format!("+ {sym}"),
@@ -2080,6 +2095,7 @@ pub struct ToolboxStrings {
     pub tab_trades: &'static str,
     pub tab_exposure: &'static str,
     pub tab_history: &'static str,
+    #[allow(dead_code)]
     pub tab_news: &'static str,
     pub tab_mailbox: &'static str,
     pub tab_calendar: &'static str,
@@ -2131,12 +2147,19 @@ pub struct ToolboxStrings {
     pub col_setup: &'static str,
     pub col_state: &'static str,
 
+    #[allow(dead_code)]
     pub news_feed_label: &'static str,
+    #[allow(dead_code)]
     pub fetching_label: &'static str,
+    #[allow(dead_code)]
     pub refresh_news_btn: &'static str,
+    #[allow(dead_code)]
     pub col_published: &'static str,
+    #[allow(dead_code)]
     pub col_headline: &'static str,
+    #[allow(dead_code)]
     pub col_source: &'static str,
+    #[allow(dead_code)]
     pub news_empty: &'static str,
 
     pub mailbox_label: &'static str,
@@ -2463,6 +2486,7 @@ pub fn orders_tab_label(lang: Language, count: usize) -> String {
 }
 
 /// "News error: {err}" line.
+#[allow(dead_code)]
 pub fn news_error_line(lang: Language, err: &str) -> String {
     match lang {
         Language::English => format!("News error: {err}"),
@@ -2486,6 +2510,7 @@ pub fn mail_from_line(lang: Language, from: &str, time: &str) -> String {
 }
 
 /// Masked Trades-tab account summary line.
+#[cfg(test)]
 pub fn trades_account_summary_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => {
@@ -2498,6 +2523,7 @@ pub fn trades_account_summary_masked(lang: Language) -> &'static str {
 }
 
 /// Trades-tab account summary line.
+#[cfg(test)]
 pub fn trades_account_summary(
     lang: Language,
     balance: f64,
@@ -2968,6 +2994,7 @@ pub fn transparency_menu_labels(lang: Language) -> [&'static str; 3] {
 
 // ---------------------------------------------------------------------------
 /// "Search ticker..." hint text in a pane's symbol-switch combo box.
+#[allow(dead_code)]
 pub fn chart_search_ticker_hint(lang: Language) -> &'static str {
     match lang {
         Language::English => "Search ticker...",

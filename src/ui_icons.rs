@@ -12,6 +12,7 @@ pub enum UiIcon {
     ArrowUpRight,
     ArrowsHorizontal,
     ArrowsVertical,
+    BookOpen,
     Check,
     ChevronDown,
     ChevronRight,
@@ -45,6 +46,7 @@ impl UiIcon {
                 egui::include_image!("../assets/icons/ui/arrows_horizontal.svg")
             }
             Self::ArrowsVertical => egui::include_image!("../assets/icons/ui/arrows_vertical.svg"),
+            Self::BookOpen => egui::include_image!("../assets/icons/ui/book_open.svg"),
             Self::Check => egui::include_image!("../assets/icons/ui/check.svg"),
             Self::ChevronDown => egui::include_image!("../assets/icons/ui/chevron_down.svg"),
             Self::ChevronRight => egui::include_image!("../assets/icons/ui/chevron_right.svg"),

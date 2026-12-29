@@ -378,18 +378,19 @@ pub(super) fn sync_linked_positions_close(
 ) -> bool {
     let Some(primary_pipe) = pipes
         .iter()
-        .find(|p| p.state.connected && p.info.exe_path.eq_ignore_ascii_case(&sync_cfg.primary_exe))
+        .find(|p| p.state.connected && p.state.terminal_connected && p.info.exe_path.eq_ignore_ascii_case(&sync_cfg.primary_exe))
     else {
         return false;
     };
     let primary_exe_lower = sync_cfg.primary_exe.to_lowercase();
+    let master_login = primary_pipe.state.account.as_ref().map(|a| a.login).unwrap_or(0);
     let primary_positions = primary_pipe.state.positions.clone();
 
     let mut live_slave_keys: HashSet<(String, i64)> = HashSet::new();
     let enabled_slave_indices: Vec<usize> = pipes
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.state.connected && slot_is_sync_enabled(sync_cfg, &p.info.exe_path))
+        .filter(|(_, p)| p.state.connected && p.state.terminal_connected && slot_is_sync_enabled(sync_cfg, &p.info.exe_path))
         .map(|(i, _)| i)
         .collect();
 
@@ -405,6 +406,7 @@ pub(super) fn sync_linked_positions_close(
     // while a slave is offline still closes the slave position once it reconnects.
     tracked.retain(|k, v| {
         v.primary_exe_lower == primary_exe_lower
+            && v.master_login == master_login
             && (!connected_slave_exes.contains(&k.0) || live_slave_keys.contains(k))
     });
 
@@ -431,6 +433,7 @@ pub(super) fn sync_linked_positions_close(
                     e.primary_pos_id = mpos.pos_id;
                 })
                 .or_insert_with(|| TrackedLinkedPosition {
+                    master_login,
                     primary_exe_lower: primary_exe_lower.clone(),
                     primary_ticket: mpos.ticket,
                     primary_pos_id: mpos.pos_id,
@@ -524,6 +527,16 @@ pub(super) fn sync_linked_positions_close(
         } else if let Some(t) = tracked.get_mut(&key) {
             t.fail_count = t.fail_count.saturating_add(1);
             t.last_attempt = Instant::now();
+            if t.fail_count == 3 {
+                logs.push(AccountExecLog {
+                    label: lbl.clone(),
+                    ok: false,
+                    message: format!(
+                        "Gave up closing {} #{} after 3 attempts, close it manually",
+                        item.symbol, item.ticket
+                    ),
+                });
+            }
         }
         pipes[idx].client = Some(client);
         logs.push(AccountExecLog {
@@ -568,11 +581,12 @@ pub(super) fn sync_linked_orders_cancel(
 ) -> bool {
     let Some(primary_pipe) = pipes
         .iter()
-        .find(|p| p.state.connected && p.info.exe_path.eq_ignore_ascii_case(&sync_cfg.primary_exe))
+        .find(|p| p.state.connected && p.state.terminal_connected && p.info.exe_path.eq_ignore_ascii_case(&sync_cfg.primary_exe))
     else {
         return false;
     };
     let primary_exe_lower = sync_cfg.primary_exe.to_lowercase();
+    let master_login = primary_pipe.state.account.as_ref().map(|a| a.login).unwrap_or(0);
     let primary_orders = primary_pipe.state.orders.clone();
     let primary_positions = primary_pipe.state.positions.clone();
 
@@ -580,7 +594,7 @@ pub(super) fn sync_linked_orders_cancel(
     let enabled_slave_indices: Vec<usize> = pipes
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.state.connected && slot_is_sync_enabled(sync_cfg, &p.info.exe_path))
+        .filter(|(_, p)| p.state.connected && p.state.terminal_connected && slot_is_sync_enabled(sync_cfg, &p.info.exe_path))
         .map(|(i, _)| i)
         .collect();
 
@@ -594,6 +608,7 @@ pub(super) fn sync_linked_orders_cancel(
     }
     tracked.retain(|k, v| {
         v.primary_exe_lower == primary_exe_lower
+            && v.master_login == master_login
             && (!connected_slave_exes.contains(&k.0) || live_slave_keys.contains(k))
     });
 
@@ -618,6 +633,7 @@ pub(super) fn sync_linked_orders_cancel(
                     e.primary_comment = mord.comment.clone();
                 })
                 .or_insert_with(|| TrackedLinkedOrder {
+                    master_login,
                     primary_exe_lower: primary_exe_lower.clone(),
                     primary_ticket: mord.ticket,
                     primary_comment: mord.comment.clone(),
@@ -709,6 +725,16 @@ pub(super) fn sync_linked_orders_cancel(
         } else if let Some(t) = tracked.get_mut(&key) {
             t.fail_count = t.fail_count.saturating_add(1);
             t.last_attempt = Instant::now();
+            if t.fail_count == 3 {
+                logs.push(AccountExecLog {
+                    label: lbl.clone(),
+                    ok: false,
+                    message: format!(
+                        "Gave up cancelling {} #{} after 3 attempts, cancel it manually",
+                        item.symbol, item.ticket
+                    ),
+                });
+            }
         }
         pipes[idx].client = Some(client);
         logs.push(AccountExecLog {

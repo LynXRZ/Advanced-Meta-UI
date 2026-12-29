@@ -293,7 +293,7 @@ pub(super) fn spawn_pair_match_scan(
                     syms_a_cached
                 };
                 let mut quotes = Vec::new();
-                for sym in syms.iter().take(400) {
+                for sym in syms.iter().take(1000) {
                     if let Ok(si) = client_a.symbol_info(sym) {
                         if si.bid > 0.0 && si.ask > 0.0 && si.volume_min > 0.0 && si.tick_time > 0 {
                             quotes.push((sym.clone(), si.bid, si.ask));
@@ -309,7 +309,7 @@ pub(super) fn spawn_pair_match_scan(
                     syms_b_cached
                 };
                 let mut quotes = Vec::new();
-                for sym in syms.iter().take(400) {
+                for sym in syms.iter().take(1000) {
                     if let Ok(si) = client_b.symbol_info(sym) {
                         if si.bid > 0.0 && si.ask > 0.0 && si.volume_min > 0.0 && si.tick_time > 0 {
                             quotes.push((sym.clone(), si.bid, si.ask));
@@ -387,10 +387,10 @@ pub(super) fn spawn_pair_match_scan(
                 .collect();
             let sb_by_base: HashMap<String, String> = sb_all
                 .iter()
-                .take(400)
+                .take(1000)
                 .map(|sb| (strip_common_suffix(sb).to_ascii_uppercase(), sb.clone()))
                 .collect();
-            for sym_a in sa_all.iter().take(400) {
+            for sym_a in sa_all.iter().take(1000) {
                 let base_a = strip_common_suffix(sym_a).to_ascii_uppercase();
                 if let Some(sym_b) = sb_by_base.get(&base_a) {
                     let already_cand = raw_cands.iter().any(|c| {
@@ -624,60 +624,91 @@ pub(super) fn refresh_pair_match_prices(
     pairs: Vec<(String, String)>,
     event_tx: &mpsc::Sender<MultiEvent>,
 ) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+    if pairs.is_empty()
+        || REFRESH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+
     let idx_a = pipes
         .iter()
         .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_a));
     let idx_b = pipes
         .iter()
         .position(|p| p.info.exe_path.eq_ignore_ascii_case(&exe_b));
-    if let (Some(ia), Some(ib)) = (idx_a, idx_b) {
-        if ia != ib {
-            if pipes[ia].client.is_some() && pipes[ib].client.is_some() {
-                let mut client_a = pipes[ia].client.take().unwrap();
-                let mut client_b = pipes[ib].client.take().unwrap();
-                let (ca_back, cb_back, quotes) = thread::scope(|s| {
-                    let pairs_a: Vec<String> = pairs.iter().map(|(a, _)| a.clone()).collect();
-                    let pairs_b: Vec<String> = pairs.iter().map(|(_, b)| b.clone()).collect();
-                    let ha = s.spawn(move || {
-                        let mut out = HashMap::new();
-                        for sym in pairs_a {
-                            if let Ok(si) = client_a.symbol_info(&sym) {
-                                out.insert(sym, (si.bid, si.ask));
-                            }
-                        }
-                        (client_a, out)
-                    });
-                    let hb = s.spawn(move || {
-                        let mut out = HashMap::new();
-                        for sym in pairs_b {
-                            if let Ok(si) = client_b.symbol_info(&sym) {
-                                out.insert(sym, (si.bid, si.ask));
-                            }
-                        }
-                        (client_b, out)
-                    });
-                    let (ca_done, map_a) = ha.join().unwrap();
-                    let (cb_done, map_b) = hb.join().unwrap();
-                    let mut q = Vec::new();
-                    for (sa, sb) in &pairs {
-                        if let (Some(&(ba, aa)), Some(&(bb, ab))) =
-                            (map_a.get(sa), map_b.get(sb))
-                        {
-                            q.push((sa.clone(), sb.clone(), ba, aa, bb, ab));
-                        }
+    let (Some(ia), Some(ib)) = (idx_a, idx_b) else {
+        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        return;
+    };
+    if ia == ib || pipes[ia].client.is_none() || pipes[ib].client.is_none() {
+        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+        return;
+    }
+
+    let ev_tx = event_tx.clone();
+    std::thread::spawn(move || {
+        let _guard = scopeguard_reset(&REFRESH_IN_FLIGHT);
+        let Ok(mut client_a) = DirectMt5Client::connect_existing(&exe_a, "PairRefreshA", 1500) else {
+            return;
+        };
+        let Ok(mut client_b) = DirectMt5Client::connect_existing(&exe_b, "PairRefreshB", 1500) else {
+            return;
+        };
+        client_a.set_read_timeout(Some(Duration::from_millis(1200)));
+        client_b.set_read_timeout(Some(Duration::from_millis(1200)));
+
+        let quotes = thread::scope(|s| {
+            let pairs_a: Vec<String> = pairs.iter().map(|(a, _)| a.clone()).collect();
+            let pairs_b: Vec<String> = pairs.iter().map(|(_, b)| b.clone()).collect();
+            let ha = s.spawn(move || {
+                let mut out = HashMap::new();
+                for sym in pairs_a {
+                    if let Ok(si) = client_a.symbol_info(&sym) {
+                        out.insert(sym, (si.bid, si.ask));
                     }
-                    (ca_done, cb_done, q)
-                });
-                pipes[ia].client = Some(ca_back);
-                pipes[ib].client = Some(cb_back);
-                if !quotes.is_empty() {
-                    let _ = event_tx.send(MultiEvent::PairMatchPricesUpdated {
-                        exe_a,
-                        exe_b,
-                        quotes,
-                    });
+                }
+                out
+            });
+            let hb = s.spawn(move || {
+                let mut out = HashMap::new();
+                for sym in pairs_b {
+                    if let Ok(si) = client_b.symbol_info(&sym) {
+                        out.insert(sym, (si.bid, si.ask));
+                    }
+                }
+                out
+            });
+            let map_a = ha.join().unwrap_or_default();
+            let map_b = hb.join().unwrap_or_default();
+            let mut q = Vec::new();
+            for (sa, sb) in &pairs {
+                if let (Some(&(ba, aa)), Some(&(bb, ab))) = (map_a.get(sa), map_b.get(sb)) {
+                    q.push((sa.clone(), sb.clone(), ba, aa, bb, ab));
                 }
             }
+            q
+        });
+        if !quotes.is_empty() {
+            let _ = ev_tx.send(MultiEvent::PairMatchPricesUpdated {
+                exe_a,
+                exe_b,
+                quotes,
+            });
         }
+    });
+}
+
+struct ResetFlag<'a>(&'a std::sync::atomic::AtomicBool);
+impl<'a> Drop for ResetFlag<'a> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
+}
+fn scopeguard_reset(flag: &std::sync::atomic::AtomicBool) -> ResetFlag<'_> {
+    ResetFlag(flag)
 }

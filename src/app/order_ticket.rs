@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
 
 use crate::config::OrderKind;
+use crate::drawings::PlannedOrder;
 use crate::i18n::{
     account_row, account_row_masked, account_row_offline, order_title, send_to_all_enabled_label,
     terminal_display_label,
@@ -204,6 +205,138 @@ impl AdvancedMetaApp {
         self.route_order(order_sym, side, self.order_kind, vol, price, sl, tp);
     }
 
+    /// Connected accounts a new order will be sent to.
+    fn order_target_exes(&self) -> Vec<String> {
+        let primary_exe = self.primary_terminal_exe();
+        if self.multi_copy_enabled && self.broadcast_all_accounts {
+            self.multi_slots
+                .iter()
+                .filter(|s| s.connected && *self.multi_enabled.get(&s.exe_path).unwrap_or(&true))
+                .map(|s| s.exe_path.clone())
+                .collect()
+        } else if !primary_exe.is_empty()
+            && self
+                .multi_slots
+                .iter()
+                .any(|s| s.connected && s.exe_path.eq_ignore_ascii_case(&primary_exe))
+        {
+            vec![primary_exe]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `(entry estimate, tick_value, tick_size)`; zeros while still unknown.
+    fn order_risk_inputs(&mut self, symbol: &str, side: &str, price: f64) -> (f64, f64, f64) {
+        let entry_est = if price > 0.0 {
+            price
+        } else {
+            self.ticks
+                .get(symbol)
+                .map(|q| if side.eq_ignore_ascii_case("BUY") { q.ask } else { q.bid })
+                .filter(|&p| p > 0.0)
+                .or_else(|| {
+                    self.panes
+                        .iter()
+                        .find(|p| p.symbol == symbol)
+                        .and_then(|p| p.bars.last().map(|b| b.close))
+                })
+                .unwrap_or(0.0)
+        };
+        let (tv, ts) = self
+            .symbol_spec_or_fetch(symbol)
+            .map(|s| (s.tick_value, s.tick_size))
+            .or_else(|| {
+                self.positions
+                    .iter()
+                    .find(|p| p.symbol == symbol && p.tick_value > 0.0 && p.tick_size > 0.0)
+                    .map(|p| (p.tick_value, p.tick_size))
+            })
+            .unwrap_or((0.0, 0.0));
+        (entry_est, tv, ts)
+    }
+
+    /// `true` when a daily risk budget is enforced, so an order without SL has unbounded risk.
+    fn guardian_requires_sl(&self) -> bool {
+        self.guardian_config.enabled
+            && self.guardian_config.mode == crate::config::GuardianMode::Block
+            && self.guardian_config.max_risk_per_trade_enabled
+            && (self.guardian_config.daily_drawdown_enabled
+                || self.guardian_config.daily_loss_enabled)
+    }
+
+    /// Log, notification and sound for an order or modification Guardian refused.
+    pub(super) fn guardian_reject(&mut self, symbol: String, title: &str, reason: String) {
+        let tag = self.s().tags.guardian;
+        self.push_log(tag, reason.clone(), false, true);
+        self.notify(
+            super::notifications::NotificationKind::Guardian,
+            super::notifications::NotificationSeverity::Error,
+            title,
+            reason,
+            "",
+            Some(symbol),
+            10,
+        );
+        if self.alarm_sound {
+            crate::sound::play_sl_hit_sound();
+        }
+    }
+
+    fn reject_order_without_sl(&mut self, symbol: String) {
+        let (title, reason) = match self.language {
+            crate::i18n::Language::English => (
+                "Order Blocked — Stop-Loss Required",
+                format!("Order blocked ({symbol}): Guardian requires a stop-loss to check the daily risk limit."),
+            ),
+            crate::i18n::Language::Turkish => (
+                "Emir Engellendi — Stop-Loss Zorunlu",
+                format!("Emir engellendi ({symbol}): Guardian günlük risk limitini kontrol etmek için stop-loss istiyor."),
+            ),
+        };
+        self.guardian_reject(symbol, title, reason);
+    }
+
+    /// Checks all legs of a Trade Setup together before the first is sent, so a setup
+    /// that exceeds the budget is never half placed. `false` = rejected (and reported).
+    pub(super) fn guardian_allows_setup(&mut self, legs: &[PlannedOrder]) -> bool {
+        let Some(first) = legs.first() else {
+            return true;
+        };
+        if legs.iter().any(|l| l.sl <= 0.0) && self.guardian_requires_sl() {
+            self.reject_order_without_sl(first.symbol.clone());
+            return false;
+        }
+        let (symbol, side) = (first.symbol.clone(), first.side);
+        let (market, tv, ts) = self.order_risk_inputs(&symbol, side, 0.0);
+        let priced: Vec<(f64, f64, f64)> = legs
+            .iter()
+            .map(|l| {
+                let entry = if l.order_kind.eq_ignore_ascii_case("MARKET") || l.price <= 0.0 {
+                    market
+                } else {
+                    l.price
+                };
+                (entry, l.sl, l.volume)
+            })
+            .collect();
+        let Some((entry, sl, volume)) = combined_leg(side, &priced) else {
+            return true;
+        };
+        let targets = self.order_target_exes();
+        let Some(reason) = self
+            .guardian_trade_risk_block_reason(&symbol, side, entry, sl, volume, tv, ts, &targets)
+        else {
+            return true;
+        };
+        let title = match self.language {
+            crate::i18n::Language::English => "Setup Blocked — Max Risk Exceeded",
+            crate::i18n::Language::Turkish => "Kurulum Engellendi — Maks. Risk Aşıldı",
+        };
+        self.guardian_reject(symbol, title, reason);
+        false
+    }
+
     /// Sends a validated order to the active account (or every broadcast target),
     /// unless Guardian blocks it. Shared by the order ticket and Quick Order.
     #[allow(clippy::too_many_arguments)]
@@ -240,25 +373,7 @@ impl AdvancedMetaApp {
             self.show_algo_trading_warning = true;
             return;
         }
-        let primary_exe = self.active_terminal_exe();
-        let target_exes: Vec<String> = if self.multi_copy_enabled && self.broadcast_all_accounts {
-            self.multi_slots
-                .iter()
-                .filter(|s| {
-                    s.connected && *self.multi_enabled.get(&s.exe_path).unwrap_or(&true)
-                })
-                .map(|s| s.exe_path.clone())
-                .collect()
-        } else if !primary_exe.is_empty()
-            && self
-                .multi_slots
-                .iter()
-                .any(|s| s.connected && s.exe_path.eq_ignore_ascii_case(&primary_exe))
-        {
-            vec![primary_exe]
-        } else {
-            Vec::new()
-        };
+        let target_exes = self.order_target_exes();
 
         if let Some(reason) = self.guardian_block_reason_for_targets(&target_exes) {
             let tag = self.s().tags.guardian;
@@ -282,6 +397,69 @@ impl AdvancedMetaApp {
             return;
         }
 
+        if sl <= 0.0 && self.guardian_requires_sl() {
+            self.reject_order_without_sl(order_sym);
+            return;
+        }
+
+        if sl > 0.0 {
+            let (entry_est, tv, ts) = self.order_risk_inputs(&order_sym, side, price);
+            if let Some(reason) = self.guardian_trade_risk_block_reason(
+                &order_sym,
+                side,
+                entry_est,
+                sl,
+                vol,
+                tv,
+                ts,
+                &target_exes,
+            ) {
+                let tag = self.s().tags.guardian;
+                let title = match self.language {
+                    crate::i18n::Language::English => "Order Blocked — Max Risk Exceeded",
+                    crate::i18n::Language::Turkish => "Emir Engellendi — Maks. Risk Aşıldı",
+                };
+                self.push_log(tag, reason.clone(), false, true);
+                self.notify(
+                    super::notifications::NotificationKind::Guardian,
+                    super::notifications::NotificationSeverity::Error,
+                    title,
+                    reason,
+                    "",
+                    Some(order_sym),
+                    10,
+                );
+                if self.alarm_sound {
+                    crate::sound::play_sl_hit_sound();
+                }
+                return;
+            }
+            if self.guardian_requires_sl()
+                && (tv <= 0.0 || ts <= 0.0 || entry_est <= 0.0)
+            {
+                let tag = self.s().tags.guardian;
+                let reason = match self.language {
+                    crate::i18n::Language::English => format!(
+                        "Order held ({order_sym}): symbol risk spec/price still loading — please retry."
+                    ),
+                    crate::i18n::Language::Turkish => format!(
+                        "Emir bekletildi ({order_sym}): sembol risk verisi/fiyatı yükleniyor — lütfen tekrar deneyin."
+                    ),
+                };
+                self.push_log(tag, reason.clone(), false, true);
+                self.notify(
+                    super::notifications::NotificationKind::Guardian,
+                    super::notifications::NotificationSeverity::Warning,
+                    tag,
+                    reason,
+                    "",
+                    Some(order_sym),
+                    6,
+                );
+                return;
+            }
+        }
+
         if self.multi_copy_enabled && self.broadcast_all_accounts && target_exes.is_empty() {
             let tag = self.s().tags.trade;
             let msg = "No connected target accounts enabled for broadcast";
@@ -301,18 +479,20 @@ impl AdvancedMetaApp {
         if !target_exes.is_empty() {
             let batch_id = self.next_id;
             self.next_id += 1;
+            let p_exe = self.primary_terminal_exe();
             let ref_eq = self
-                .account
-                .as_ref()
+                .multi_slots
+                .iter()
+                .find(|s| s.connected && s.exe_path.eq_ignore_ascii_case(&p_exe))
+                .and_then(|s| s.account.as_ref())
                 .map(|a| a.equity)
                 .filter(|&eq| eq > 0.0)
                 .or_else(|| {
-                    let p_exe = self.active_terminal_exe();
-                    self.multi_slots
-                        .iter()
-                        .find(|s| s.connected && s.exe_path.eq_ignore_ascii_case(&p_exe))
-                        .and_then(|s| s.account.as_ref())
-                        .map(|a| a.equity)
+                    if self.active_terminal_exe().eq_ignore_ascii_case(&p_exe) {
+                        self.account.as_ref().map(|a| a.equity).filter(|&eq| eq > 0.0)
+                    } else {
+                        None
+                    }
                 })
                 .unwrap_or(0.0);
             self.multi_bridge.send(MultiCommand::BroadcastOrder {
@@ -452,7 +632,7 @@ impl AdvancedMetaApp {
                             }
                         });
                         ui.checkbox(&mut self.sync_linked_sltp_close, s.order_ticket.sync_sltp_close);
-                        let primary_exe = self.active_terminal_exe();
+                        let primary_exe = self.primary_terminal_exe();
                         let mut order_switch_primary: Option<String> = None;
                         egui::ScrollArea::vertical()
                             .id_salt("order_targets_scroll")
@@ -499,7 +679,7 @@ impl AdvancedMetaApp {
                                 }
                             });
                         if let Some(exe) = order_switch_primary {
-                            self.select_terminal(exe);
+                            self.set_primary_terminal(exe);
                         }
                     }
                 }
@@ -510,7 +690,7 @@ impl AdvancedMetaApp {
                 let tk = self.ticks.get(&ord_sym);
                 let bid_str = tk.map(|t| format!("{:.d$}", t.bid)).unwrap_or_else(|| "---".into());
                 let ask_str = tk.map(|t| format!("{:.d$}", t.ask)).unwrap_or_else(|| "---".into());
-                let primary_exe = self.active_terminal_exe();
+                let primary_exe = self.primary_terminal_exe();
                 let has_pipe = if self.multi_copy_enabled && self.broadcast_all_accounts {
                     self.multi_slots
                         .iter()
@@ -561,10 +741,36 @@ impl AdvancedMetaApp {
     }
 }
 
+/// Folds same-symbol, same-side `(entry, sl, volume)` legs into one `(entry, sl, volume)`
+/// carrying their summed SL risk. `None` when no leg can lose.
+// shortcut: per-account lot normalization then applies to the summed volume, not per leg.
+fn combined_leg(side: &str, legs: &[(f64, f64, f64)]) -> Option<(f64, f64, f64)> {
+    let dist = |entry: f64, sl: f64| {
+        if entry <= 0.0 || sl <= 0.0 {
+            0.0
+        } else if side.eq_ignore_ascii_case("BUY") {
+            (entry - sl).max(0.0)
+        } else {
+            (sl - entry).max(0.0)
+        }
+    };
+    let &(entry, sl, _) = legs.iter().find(|&&(e, s, _)| dist(e, s) > 0.0)?;
+    let total: f64 = legs.iter().map(|&(e, s, v)| dist(e, s) * v).sum();
+    Some((entry, sl, total / dist(entry, sl)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::restricted_block;
+    use super::{combined_leg, restricted_block};
     use crate::i18n::Language;
+
+    #[test]
+    fn combined_leg_sums_risk_of_all_legs() {
+        let (entry, sl, vol) =
+            combined_leg("BUY", &[(110.0, 100.0, 1.0), (105.0, 100.0, 2.0)]).unwrap();
+        assert!(((entry - sl) * vol - 20.0).abs() < 1e-9);
+        assert!(combined_leg("SELL", &[(110.0, 100.0, 1.0)]).is_none());
+    }
 
     #[test]
     fn restricted_mode_blocks_with_warning_and_unrestricted_allows() {

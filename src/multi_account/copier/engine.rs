@@ -6,7 +6,7 @@ use crate::multi_account::copier::types::{
 };
 use crate::multi_account::copier::worker::{Mt5Worker, TradeResult};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -15,6 +15,8 @@ const MAX_FAIL_COUNT: u32 = 5;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedState {
+    #[serde(default)]
+    master_login: i64,
     positions: Vec<PosMapRecord>,
     orders: Vec<OrdMapRecord>,
 }
@@ -110,9 +112,16 @@ pub struct CopierEngine<W: Mt5Worker> {
     test_time_offset_sec: f64,
     pub initial_sync_done: bool,
     pub paused_new_entries: bool,
+    pub guardian_blocked: bool,
+    pub guardian_remaining_budget: Option<f64>,
+    /// Copier symbol -> (tick_value, tick_size), supplied by the host; the copier bridge does not report them.
+    pub tick_specs: HashMap<String, (f64, f64)>,
+    guardian_logged: HashSet<(i64, &'static str)>,
     pub is_netting: bool,
     pub copier_login: i64,
     pub master_login: i64,
+    /// Master login that `pos_maps`/`ord_maps` belong to (0 = not bound yet).
+    state_master_login: i64,
     pub last_view: CopierSnapshotView,
     last_master_reconnect_ts: f64,
     last_copier_reconnect_ts: f64,
@@ -138,9 +147,14 @@ impl<W: Mt5Worker> CopierEngine<W> {
             test_time_offset_sec: 0.0,
             initial_sync_done: false,
             paused_new_entries: false,
+            guardian_blocked: false,
+            guardian_remaining_budget: None,
+            tick_specs: HashMap::new(),
+            guardian_logged: HashSet::new(),
             is_netting: false,
             copier_login: 0,
             master_login: 0,
+            state_master_login: 0,
             last_view: CopierSnapshotView::default(),
             last_master_reconnect_ts: -10.0,
             last_copier_reconnect_ts: -10.0,
@@ -179,6 +193,45 @@ impl<W: Mt5Worker> CopierEngine<W> {
         std::mem::take(&mut self.notifications)
     }
 
+    /// Gate for every new copier exposure. Logs once per master ticket, even when not verbose.
+    fn guardian_allows(
+        &mut self,
+        master_ticket: i64,
+        sym: &str,
+        is_buy: bool,
+        entry: f64,
+        sl: f64,
+        lot: f64,
+    ) -> bool {
+        let (allow, kind, why) = if self.guardian_blocked {
+            (false, "blocked", "trading is blocked".to_string())
+        } else {
+            let Some(budget) = self.guardian_remaining_budget.filter(|_| sl > 0.0) else {
+                return true;
+            };
+            match self.tick_specs.get(sym) {
+                Some(&(value, size)) if value > 0.0 && size > 0.0 => {
+                    let dist = if is_buy { entry - sl } else { sl - entry };
+                    let risk = dist.max(0.0) / size * value * lot;
+                    if risk <= budget + 0.01 {
+                        return true;
+                    }
+                    let why = format!("SL risk {:.2} exceeds remaining budget {:.2}", risk, budget);
+                    (false, "budget", why)
+                }
+                _ => (true, "no-spec", "no tick data, SL risk NOT checked".to_string()),
+            }
+        };
+        if self.guardian_logged.insert((master_ticket, kind)) {
+            let verb = if allow { "WARNING" } else { "Skipped" };
+            self.logs.push(format!(
+                "[GUARDIAN] {} Master #{} ({} {:.2}): {}",
+                verb, master_ticket, sym, lot, why
+            ));
+        }
+        allow
+    }
+
     fn state_path(&self) -> PathBuf {
         let safe_ch: String = self
             .cfg
@@ -197,6 +250,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
         let Ok(parsed) = serde_json::from_str::<PersistedState>(&raw) else {
             return;
         };
+        self.state_master_login = parsed.master_login;
         self.pos_maps.clear();
         for mut rec in parsed.positions {
             rec.last_attempt_ts = 0.0;
@@ -217,6 +271,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
             let _ = std::fs::create_dir_all(parent);
         }
         let payload = PersistedState {
+            master_login: self.state_master_login,
             positions: self.pos_maps.values().cloned().collect(),
             orders: self.ord_maps.values().cloned().collect(),
         };
@@ -495,6 +550,32 @@ impl<W: Mt5Worker> CopierEngine<W> {
             return true;
         }
 
+        // This position came from a master pending order we mirrored (MT5: position id == order ticket).
+        // A market copy now would double up with our own order.
+        let mirrored = self
+            .ord_maps
+            .get(&m_pid)
+            .filter(|o| self.cfg.copy_pending_orders && o.copier_ticket > 0)
+            .map(|o| o.state);
+        match mirrored {
+            // Still resting (or just filled and not listed yet): wait for adoption.
+            Some(STATE_ACTIVE) => return false,
+            // Our order is gone without leaving a position: do not reopen it.
+            Some(_) => {
+                self.pos_maps.insert(
+                    m_pid,
+                    PosMapRecord {
+                        master_pos_id: m_pid,
+                        master_last_vol: mpos.volume,
+                        state: STATE_IGNORED,
+                        ..Default::default()
+                    },
+                );
+                return true;
+            }
+            None => {}
+        }
+
         if !self.initial_sync_done && !self.cfg.copy_existing_on_start {
             self.pos_maps.insert(
                 m_pid,
@@ -601,6 +682,12 @@ impl<W: Mt5Worker> CopierEngine<W> {
         };
         let comment = format!("CT:{}", m_pid);
 
+        let is_buy = mpos.pos_type == POS_TYPE_BUY;
+        let entry = if is_buy { sym_info.ask } else { sym_info.bid };
+        if !self.guardian_allows(m_pid, &sym, is_buy, entry, sl, lot) {
+            return false;
+        }
+
         let res = self.copier.open_market(
             &sym,
             mpos.pos_type,
@@ -684,6 +771,8 @@ impl<W: Mt5Worker> CopierEngine<W> {
         copier_acc: &AccountInfo,
         m_positions: &[Position],
         live_all_positions: &[Position],
+        m_orders: &[Order],
+        live_orders: &[Order],
     ) -> bool {
         let live: Vec<Position> = live_all_positions
             .iter()
@@ -813,7 +902,35 @@ impl<W: Mt5Worker> CopierEngine<W> {
                         master_acc,
                         copier_acc,
                     );
-                    if add_lot > 0.0 {
+                    // Netting master: a pending fill grows the same position. If our mirror of a
+                    // vanished master order is still resting, let sync_orders cancel it first;
+                    // if it is already gone it filled, so count it instead of adding again.
+                    let mirrored = self
+                        .ord_maps
+                        .values()
+                        .find(|o| {
+                            master_acc.margin_mode != MARGIN_MODE_HEDGING
+                                && self.cfg.copy_pending_orders
+                                && o.state == STATE_ACTIVE
+                                && o.copier_ticket > 0
+                                && o.copier_symbol == lp.symbol
+                                && !m_orders.iter().any(|m| m.ticket == o.master_ticket)
+                        })
+                        .map(|o| (o.master_ticket, o.copier_ticket));
+                    if let Some((o_tkt, c_tkt)) = mirrored {
+                        if Self::find_live_ord(live_orders, o_tkt, c_tkt).is_some() {
+                            continue;
+                        }
+                        self.ord_maps.remove(&o_tkt);
+                        if let Some(r) = self.pos_maps.get_mut(&m_pid) {
+                            r.master_last_vol = mpos.volume;
+                            r.copier_last_vol += add_lot;
+                            dirty = true;
+                        }
+                    } else if add_lot > 0.0 {
+                        // A skipped scale-in keeps master_last_vol, so it is re-evaluated; SL/TP sync still runs.
+                        let is_buy = mpos.pos_type == POS_TYPE_BUY;
+                        let entry = if is_buy { sym_info.ask } else { sym_info.bid };
                         let sl = if self.cfg.copy_sl_tp {
                             norm_price(mpos.sl, sym_info.digits)
                         } else {
@@ -824,33 +941,35 @@ impl<W: Mt5Worker> CopierEngine<W> {
                         } else {
                             0.0
                         };
-                        if let Some(r) = self.pos_maps.get_mut(&m_pid) {
-                            r.last_attempt_ts = now;
-                        }
-                        let comment = format!("CT:{}", m_pid);
-                        let res = self.copier.open_market(
-                            &lp.symbol,
-                            mpos.pos_type,
-                            add_lot,
-                            sl,
-                            tp,
-                            self.cfg.max_slippage_points,
-                            self.cfg.magic_number,
-                            &comment,
-                        );
-                        if res.ok {
+                        if self.guardian_allows(m_pid, &lp.symbol, is_buy, entry, sl, add_lot) {
                             if let Some(r) = self.pos_maps.get_mut(&m_pid) {
-                                r.master_last_vol = mpos.volume;
-                                r.copier_last_vol += add_lot;
-                                r.fail_count = 0;
-                                dirty = true;
+                                r.last_attempt_ts = now;
                             }
-                            self.log(format!(
-                                "[Copier] SCALE IN +{:.2} {} (Master #{})",
-                                add_lot, lp.symbol, m_pid
-                            ));
-                        } else if let Some(r) = self.pos_maps.get_mut(&m_pid) {
-                            r.fail_count += 1;
+                            let comment = format!("CT:{}", m_pid);
+                            let res = self.copier.open_market(
+                                &lp.symbol,
+                                mpos.pos_type,
+                                add_lot,
+                                sl,
+                                tp,
+                                self.cfg.max_slippage_points,
+                                self.cfg.magic_number,
+                                &comment,
+                            );
+                            if res.ok {
+                                if let Some(r) = self.pos_maps.get_mut(&m_pid) {
+                                    r.master_last_vol = mpos.volume;
+                                    r.copier_last_vol += add_lot;
+                                    r.fail_count = 0;
+                                    dirty = true;
+                                }
+                                self.log(format!(
+                                    "[Copier] SCALE IN +{:.2} {} (Master #{})",
+                                    add_lot, lp.symbol, m_pid
+                                ));
+                            } else if let Some(r) = self.pos_maps.get_mut(&m_pid) {
+                                r.fail_count += 1;
+                            }
                         }
                     }
                 }
@@ -987,6 +1106,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
         copier_acc: &AccountInfo,
         m_orders: &[Order],
         live_all_orders: &[Order],
+        m_positions: &[Position],
     ) -> bool {
         if !self.cfg.copy_pending_orders {
             return false;
@@ -1025,7 +1145,47 @@ impl<W: Mt5Worker> CopierEngine<W> {
             let m_tkt = mo.ticket;
             master_tkts.push(m_tkt);
 
-            let rec_opt = self.ord_maps.get(&m_tkt).cloned();
+            let mut rec_opt = self.ord_maps.get(&m_tkt).cloned();
+
+            // Adopt an order already tagged for this master ticket (tracking reset, lost reply).
+            if rec_opt.as_ref().map_or(true, |r| r.state == STATE_ACTIVE && r.copier_ticket == 0) {
+                if let Some(lo) = Self::find_live_ord(&live, m_tkt, 0) {
+                    let rec = OrdMapRecord {
+                        master_ticket: m_tkt,
+                        copier_ticket: lo.ticket,
+                        copier_symbol: lo.symbol.clone(),
+                        master_last_vol: mo.volume,
+                        last_price_sent: lo.open_price,
+                        last_sl_sent: lo.sl,
+                        last_tp_sent: lo.tp,
+                        last_exp_sent: lo.expiration,
+                        state: STATE_ACTIVE,
+                        last_attempt_ts: 0.0,
+                        fail_count: 0,
+                    };
+                    self.ord_maps.insert(m_tkt, rec.clone());
+                    rec_opt = Some(rec);
+                    dirty = true;
+                }
+            }
+
+            // A failed placement is retried below, carrying its failure count forward.
+            let mut prev_fails = 0;
+            if let Some(r) = rec_opt.as_ref().filter(|r| r.state == STATE_ACTIVE && r.copier_ticket == 0) {
+                if r.fail_count >= MAX_FAIL_COUNT {
+                    if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
+                        r.state = STATE_IGNORED;
+                        dirty = true;
+                    }
+                    continue;
+                }
+                if now - r.last_attempt_ts < RETRY_COOLDOWN_SEC {
+                    continue;
+                }
+                prev_fails = r.fail_count;
+                rec_opt = None;
+            }
+
             let Some(rec) = rec_opt else {
                 if !self.initial_sync_done && !self.cfg.copy_existing_on_start {
                     self.ord_maps.insert(
@@ -1112,6 +1272,10 @@ impl<W: Mt5Worker> CopierEngine<W> {
                     0.0
                 };
                 let comment = format!("CTO:{}", m_tkt);
+                let is_buy = matches!(mo.ord_type, ORD_TYPE_BUY_LIMIT | ORD_TYPE_BUY_STOP);
+                if !self.guardian_allows(m_tkt, &sym, is_buy, price, sl, lot) {
+                    continue;
+                }
                 let res = self.copier.place_pending(
                     &sym,
                     mo.ord_type,
@@ -1159,7 +1323,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
                             last_exp_sent: 0,
                             state: STATE_ACTIVE,
                             last_attempt_ts: now,
-                            fail_count: 1,
+                            fail_count: prev_fails + 1,
                         },
                     );
                     self.log(format!(
@@ -1173,18 +1337,6 @@ impl<W: Mt5Worker> CopierEngine<W> {
             if rec.state == STATE_IGNORED {
                 continue;
             }
-            if rec.copier_ticket == 0 {
-                if rec.fail_count >= MAX_FAIL_COUNT {
-                    if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
-                        r.state = STATE_IGNORED;
-                        dirty = true;
-                    }
-                } else if now - rec.last_attempt_ts >= RETRY_COOLDOWN_SEC {
-                    self.ord_maps.remove(&m_tkt);
-                }
-                continue;
-            }
-
             let Some(lo) = Self::find_live_ord(&live, m_tkt, rec.copier_ticket).cloned() else {
                 continue;
             };
@@ -1242,8 +1394,12 @@ impl<W: Mt5Worker> CopierEngine<W> {
             if master_tkts.contains(&m_tkt) {
                 continue;
             }
+            // Filled on master but not yet settled on copier: keep the order and its record.
+            if m_positions.iter().any(|p| p.pos_id == m_tkt) && !self.pos_maps.contains_key(&m_tkt) {
+                continue;
+            }
             let rec = self.ord_maps[&m_tkt].clone();
-            if rec.state == STATE_IGNORED || rec.copier_ticket == 0 {
+            if rec.state == STATE_IGNORED {
                 self.ord_maps.remove(&m_tkt);
                 dirty = true;
                 continue;
@@ -1254,9 +1410,8 @@ impl<W: Mt5Worker> CopierEngine<W> {
                 continue;
             };
             let now = self.now_sec();
-            if rec.fail_count >= MAX_FAIL_COUNT
-                || (rec.fail_count > 0 && now - rec.last_attempt_ts < RETRY_COOLDOWN_SEC)
-            {
+            // No attempt cap: a live order the master dropped must not be abandoned.
+            if rec.fail_count > 0 && now - rec.last_attempt_ts < RETRY_COOLDOWN_SEC {
                 continue;
             }
             if let Some(r) = self.ord_maps.get_mut(&m_tkt) {
@@ -1276,6 +1431,27 @@ impl<W: Mt5Worker> CopierEngine<W> {
         }
 
         dirty
+    }
+
+    /// Tickets of one master account mean nothing on another: drop them instead of reading them as closes.
+    fn bind_master(&mut self, login: i64) {
+        if self.state_master_login == login {
+            return;
+        }
+        if self.state_master_login != 0 {
+            self.pos_maps.clear();
+            self.ord_maps.clear();
+            self.guardian_logged.clear();
+            self.initial_sync_done = false;
+            let msg = format!(
+                "Master login changed {} -> {}. Tracking reset; existing copier trades are left open and unmanaged.",
+                self.state_master_login, login
+            );
+            self.log(format!("[Copier] {}", msg));
+            self.notify("Copy Trader — Master Account Changed", msg);
+        }
+        self.state_master_login = login;
+        self.save_state();
     }
 
     pub fn step(&mut self) {
@@ -1366,8 +1542,10 @@ impl<W: Mt5Worker> CopierEngine<W> {
         self.master_login = m_snap.account.login;
         self.copier_login = c_snap.account.login;
 
-        let mut status_text = if self.master_login == self.copier_login {
+        let status_text = if self.master_login == self.copier_login {
             "ERROR: Master and Copier are on the same login!".to_string()
+        } else if !m_snap.terminal.connected || !c_snap.terminal.connected {
+            "WARNING: MT5 terminal not connected to broker; sync paused.".to_string()
         } else if !c_snap.terminal.trade_allowed {
             "WARNING: Algo Trading is disabled in Copier MT5!".to_string()
         } else if !c_snap.account.trade_allowed {
@@ -1398,18 +1576,24 @@ impl<W: Mt5Worker> CopierEngine<W> {
             })
             .collect();
 
-        if self.master_login != self.copier_login {
+        // A disconnected terminal can report empty lists, which must not be read as closes.
+        let synced = m_snap.terminal.connected && c_snap.terminal.connected && self.master_login > 0;
+        if self.master_login != self.copier_login && synced {
+            self.bind_master(self.master_login);
             let dirty_pos = self.sync_positions(
                 &m_snap.account,
                 &c_snap.account,
                 &m_positions,
                 &c_snap.positions,
+                &m_orders,
+                &c_snap.orders,
             );
             let dirty_ord = self.sync_orders(
                 &m_snap.account,
                 &c_snap.account,
                 &m_orders,
                 &c_snap.orders,
+                &m_positions,
             );
 
             if !self.initial_sync_done {
@@ -1418,8 +1602,6 @@ impl<W: Mt5Worker> CopierEngine<W> {
             if dirty_pos || dirty_ord {
                 self.save_state();
             }
-        } else {
-            status_text = "ERROR: Master and Copier are on the same login!".to_string();
         }
 
         // Reuse the copier positions already fetched above for GUI rows
@@ -1506,6 +1688,8 @@ mod tests {
         next_ticket: i64,
         strip_sltp_on_open: bool,
         fail_modify_remaining: u32,
+        fail_place: bool,
+        place_calls: u32,
         disconnected: bool,
         reconnect_calls: u32,
     }
@@ -1552,6 +1736,8 @@ mod tests {
                 next_ticket: 5000,
                 strip_sltp_on_open: false,
                 fail_modify_remaining: 0,
+                fail_place: false,
+                place_calls: 0,
                 disconnected: false,
                 reconnect_calls: 0,
             }
@@ -1690,6 +1876,10 @@ mod tests {
             magic: i64,
             comment: &str,
         ) -> TradeResult {
+            self.place_calls += 1;
+            if self.fail_place {
+                return TradeResult::default();
+            }
             self.next_ticket += 1;
             let tkt = self.next_ticket;
             self.orders.push(Order {
@@ -2215,6 +2405,137 @@ mod tests {
         // that after reconnect succeeds, no false "closed" notification is stuck.
         eng.step();
         assert!(!eng.copier_disconnected_notified);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn engine_with_pending(name: &str) -> (CopierEngine<MockWorker>, PathBuf) {
+        let dir = temp_dir(name);
+        let mut cfg = CopierConfig::default();
+        cfg.state_dir = dir.to_string_lossy().to_string();
+        cfg.verbose = false;
+        let mut eng = CopierEngine::new(
+            cfg,
+            MockWorker::new(1001, 10_000.0, 10_000.0),
+            MockWorker::new(2002, 10_000.0, 10_000.0),
+        );
+        eng.initialize().unwrap();
+        eng.step();
+        eng.master.orders.push(Order {
+            ticket: 300,
+            symbol: "EURUSD".to_string(),
+            ord_type: ORD_TYPE_BUY_LIMIT,
+            volume: 1.0,
+            open_price: 1.09500,
+            ..Default::default()
+        });
+        (eng, dir)
+    }
+
+    fn add_master_position(eng: &mut CopierEngine<MockWorker>, id: i64) {
+        eng.master.orders.clear();
+        eng.master.positions.push(Position {
+            pos_id: id,
+            ticket: id,
+            symbol: "EURUSD".to_string(),
+            pos_type: POS_TYPE_BUY,
+            volume: 1.0,
+            open_price: 1.09500,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn test_master_fill_waits_for_copier_pending() {
+        let (mut eng, dir) = engine_with_pending("fill_wait");
+        eng.step();
+        add_master_position(&mut eng, 300);
+        eng.step();
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 0);
+        assert_eq!(eng.copier.orders.len(), 1);
+        // Master closes before our order ever filled: cancel it.
+        eng.master.positions.clear();
+        eng.step();
+        assert!(eng.copier.orders.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_pending_placement_stops_after_max_attempts() {
+        let (mut eng, dir) = engine_with_pending("place_cap");
+        eng.copier.fail_place = true;
+        for _ in 0..12 {
+            eng.step();
+            eng.test_time_offset_sec += RETRY_COOLDOWN_SEC + 0.1;
+        }
+        assert_eq!(eng.copier.place_calls, MAX_FAIL_COUNT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disconnect_and_master_switch_do_not_close() {
+        let (mut eng, dir) = engine_with_pending("no_false_close");
+        add_master_position(&mut eng, 500);
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+        eng.master.positions.clear();
+        eng.master.terminal.connected = false;
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+        eng.master.terminal.connected = true;
+        eng.master.account.login = 3003;
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+        assert!(eng.pos_maps.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_guardian_blocks_breached_and_oversized_copies() {
+        let (mut eng, dir) = engine_with_pending("guardian");
+        let guardian_logs = |eng: &mut CopierEngine<MockWorker>| {
+            eng.drain_logs().iter().filter(|l| l.starts_with("[GUARDIAN]")).count()
+        };
+        eng.master.orders[0].sl = 1.09000; // 500 ticks * $1 * 1 lot = $500
+        eng.master.positions.push(Position {
+            pos_id: 301,
+            ticket: 301,
+            symbol: "EURUSD".to_string(),
+            pos_type: POS_TYPE_BUY,
+            volume: 1.0,
+            open_price: 1.10010,
+            sl: 1.09000, // ask 1.10010 -> $1010
+            ..Default::default()
+        });
+
+        eng.guardian_blocked = true;
+        eng.step();
+        eng.step();
+        assert!(eng.copier.positions.is_empty() && eng.copier.orders.is_empty());
+        assert_eq!(guardian_logs(&mut eng), 2); // once per ticket, not per poll
+
+        eng.guardian_blocked = false;
+        eng.tick_specs.insert("EURUSD".to_string(), (1.0, 0.00001));
+        eng.guardian_remaining_budget = Some(400.0);
+        eng.step();
+        eng.step();
+        assert!(eng.copier.positions.is_empty() && eng.copier.orders.is_empty());
+        assert_eq!(guardian_logs(&mut eng), 2);
+
+        eng.guardian_remaining_budget = Some(600.0);
+        eng.step();
+        assert!(eng.copier.positions.is_empty());
+        assert_eq!(eng.copier.orders.len(), 1);
+
+        eng.guardian_remaining_budget = Some(2000.0);
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+
+        // Scale-in is new exposure too.
+        eng.guardian_blocked = true;
+        eng.master.positions[0].volume = 2.0;
+        eng.step();
+        assert!((eng.copier.positions[0].volume - 1.0).abs() < 1e-6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
