@@ -11,16 +11,17 @@ A native Rust desktop charting and trading front end for MetaTrader 5, built wit
 
 ## Features
 
-- GPU candlestick, bar and line charts with live Ask/Bid price lines, chart tabs, split layouts and a lower-timeframe Magnifier.
+- Multicharts, supports up to 8 charts, chart hoover mode, fast rendering.
+- Candlestick, bar and line charts with live Ask/Bid price lines, chart tabs, split layouts and a lower-timeframe Magnifier.
 - Customizable timeframes, including `45m` and custom ones.
 - Drawing tools with magnet and angle snapping, undo and redo.
 - One-click Quick Order, Setup tool with SL/TP snap-to-box, and a full order ticket (market, limit, stop, SL/TP).
 - Watchlist with collapsible symbol groups, card drag-and-drop, and unified `SymbolSearch` modal.
-- Multi-Accounts & Copy Trader (`src/multi_account/`): account-hashed `H4` Pair Matching, Trade Match System, proportional equity sizing, and isolated MT5 terminal copies.
+- Multi-Accounts & Copy Trader: account-hashed `H4` Symbol Matching, Trade Match System, proportional equity sizing, and isolated MT5 terminal copies.
 - Guardian risk rules: pre-trade max-risk blocking, Protect SL, daily loss/drawdown limits, and cooldowns.
 - Agenda: monthly PnL calendar and performance metrics.
 - Economic news from ForexFactory, TradingView or FXStreet, with day boxes, red live-time line, automatic post-release `Actual` enrichment, chart markers, and high-impact alerts.
-- Price alarms with priority colors (`I` red / `II` orange / `III` yellow), custom sounds, and chart lines.
+- Price alarms with priority colors, custom sounds, and chart lines.
 - Native Windows notifications, Notification Center, Hide MT5 taskbar windows, and transparency / click-through overlay.
 - English and Turkish interface.
 
