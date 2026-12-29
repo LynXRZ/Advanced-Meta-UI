@@ -5,7 +5,7 @@
 ![rust](https://img.shields.io/badge/Rust-eframe%20%2F%20egui-b7410e)
 ![license](https://img.shields.io/badge/license-Apache--2.0-green)
 
-A native Rust desktop charting and trading front end for MetaTrader 5, built with `eframe` / `egui`. No Node.js, no WebView and no Expert Advisors.
+Advanced charting and trading front end for MetaTrader 5, built with rust.
 
 > **Beta software that can place real orders.** Try it on a demo account first.
 
