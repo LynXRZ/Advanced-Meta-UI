@@ -1197,14 +1197,13 @@ impl AdvancedMetaApp {
                                     {
                                         actions.push(ToolboxAction::DeleteAlert(a.id));
                                     }
-                                    let state_lbl = if a.enabled { s.alarms.armed_label } else { s.alarms.paused_label };
-                                    let state_col = if a.enabled {
-                                        pal.ok_fg
+                                    let state_lbl = if a.enabled {
+                                        s.alarms.armed_label
                                     } else {
-                                        pal.muted_fg
+                                        s.alarms.paused_label
                                     };
-                                    if ui
-                                        .small_button(RichText::new(state_lbl).color(state_col))
+                                    if crate::toolbox::alarm_pill_toggle(ui, a.enabled, pal.ok_fg, pal.muted_fg)
+                                        .on_hover_text(state_lbl)
                                         .clicked()
                                     {
                                         actions.push(ToolboxAction::ToggleAlert(a.id));
@@ -1354,13 +1353,34 @@ impl AdvancedMetaApp {
                 })
                 .collect();
 
-        if catalog_matches.is_empty() {
+        let vol_matches = query.is_empty()
+            || "vol".contains(&query)
+            || "volume".contains(&query)
+            || "hacim".contains(&query);
+
+        if catalog_matches.is_empty() && !vol_matches {
             ui.weak(if tr {
                 "Eşleşen gösterge bulunamadı."
             } else {
                 "No matching indicators."
             });
         } else {
+            if vol_matches {
+                ui.horizontal(|ui| {
+                    ui.strong("VOL");
+                    ui.weak(if tr { "Hacim" } else { "Volume" });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let lbl = if self.show_volume {
+                            if tr { "Açık" } else { "On" }
+                        } else if tr {
+                            "Kapalı"
+                        } else {
+                            "Off"
+                        };
+                        ui.toggle_value(&mut self.show_volume, lbl);
+                    });
+                });
+            }
             for kind in catalog_matches {
                 ui.horizontal(|ui| {
                     ui.strong(kind.short_name());

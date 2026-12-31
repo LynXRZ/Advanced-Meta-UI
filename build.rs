@@ -1,4 +1,9 @@
 fn main() {
+    let build_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    println!("cargo:rustc-env=APP_BUILD_UNIX_TS={build_ts}");
+
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=assets/icon.ico");

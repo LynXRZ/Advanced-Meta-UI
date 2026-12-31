@@ -86,6 +86,12 @@ pub enum MultiCommand {
         primary_ticket: u64,
         sync_linked: bool,
     },
+    PartialClosePositionAll {
+        primary_exe: String,
+        primary_ticket: u64,
+        close_fraction: f64,
+        sync_linked: bool,
+    },
     CancelOrderAll {
         primary_exe: String,
         primary_ticket: u64,

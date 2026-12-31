@@ -1,4 +1,4 @@
-use chrono::{DateTime, Datelike, Local, TimeZone, Weekday};
+use chrono::{DateTime, Datelike, TimeZone, Weekday};
 use eframe::egui::{self, Pos2, Rect, Stroke};
 
 use crate::i18n::Language;
@@ -103,10 +103,10 @@ pub(crate) fn fmt_axis_time(ts: i64, tf: Timeframe, lang: Language) -> String {
     fmt_axis_time_dt(&dt, tf, lang)
 }
 
-/// Converts a broker-server-clock timestamp (`ts`) to PC local time using `server_offset`.
+/// Converts a broker-server-clock timestamp (`ts`) to app timezone using `server_offset`.
 pub(crate) fn fmt_time_local(ts: i64, _tf: Timeframe, lang: Language, server_offset: i64) -> String {
     let utc_ts = ts - server_offset;
-    if let Some(dt) = Local.timestamp_opt(utc_ts, 0).single() {
+    if let Some(dt) = crate::config::ts_in_app_tz(utc_ts) {
         fmt_time_dt(&dt, lang)
     } else if let Some(dt) = DateTime::from_timestamp(utc_ts, 0) {
         fmt_time_dt(&dt, lang)
@@ -115,10 +115,10 @@ pub(crate) fn fmt_time_local(ts: i64, _tf: Timeframe, lang: Language, server_off
     }
 }
 
-/// Converts a broker-server-clock timestamp (`ts`) to PC local axis label using `server_offset`.
+/// Converts a broker-server-clock timestamp (`ts`) to app timezone axis label using `server_offset`.
 pub(crate) fn fmt_axis_time_local(ts: i64, tf: Timeframe, lang: Language, server_offset: i64) -> String {
     let utc_ts = ts - server_offset;
-    if let Some(dt) = Local.timestamp_opt(utc_ts, 0).single() {
+    if let Some(dt) = crate::config::ts_in_app_tz(utc_ts) {
         fmt_axis_time_dt(&dt, tf, lang)
     } else if let Some(dt) = DateTime::from_timestamp(utc_ts, 0) {
         fmt_axis_time_dt(&dt, tf, lang)
@@ -281,6 +281,7 @@ pub fn sync_chart_dataset_state(
         state.alarm_drag = None;
         state.context_menu_price = None;
         state.context_menu_alarm = None;
+        state.context_menu_trade = None;
     }
     state.prev_bar_count = bar_count;
 }

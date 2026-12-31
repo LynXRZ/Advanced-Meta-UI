@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Datelike, Local, TimeZone, Timelike, Utc, Weekday};
 use eframe::egui::{self, Color32, RichText};
 
 use crate::config::{workspace_file_path, NewsImpact, NewsSource, WorkspaceConfig};
@@ -309,6 +309,298 @@ mod tests {
         assert_eq!(state.errors[&NewsSource::ForexFactory], "HTTP 429");
         let _ = std::fs::remove_file(&path);
     }
+
+    #[test]
+    fn fx_sessions_handle_wraparound_and_weekends() {
+        // Tuesday 14:00 UTC -> London (08-17) & New York (13-22) open; Sydney & Tokyo closed.
+        let tue_14 = Utc.with_ymd_and_hms(2026, 12, 29, 14, 0, 0).unwrap();
+        assert!(is_fx_market_open_utc(tue_14));
+        assert!(!is_session_open_now(22 * 60, 7 * 60, tue_14));
+        assert!(!is_session_open_now(0, 9 * 60, tue_14));
+        assert!(is_session_open_now(8 * 60, 17 * 60, tue_14));
+        assert!(is_session_open_now(13 * 60, 22 * 60, tue_14));
+
+        // Saturday 12:00 UTC -> weekend closed.
+        let sat_12 = Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap();
+        assert!(!is_fx_market_open_utc(sat_12));
+
+        // Sunday 22:00 UTC -> market reopens (Sydney).
+        let sun_22 = Utc.with_ymd_and_hms(2026, 12, 27, 22, 0, 0).unwrap();
+        assert!(is_fx_market_open_utc(sun_22));
+
+        // Sydney 22:00-07:00 UTC at UTC+0 splits into [22/24..1.0] and [0.0..7/24].
+        let segs = session_local_segments(22 * 60, 7 * 60, 0);
+        assert_eq!(segs.len(), 2);
+        assert!((segs[0].0 - 22.0 / 24.0).abs() < 1e-4);
+        assert!((segs[0].1 - 1.0).abs() < 1e-4);
+        assert!((segs[1].0 - 0.0).abs() < 1e-4);
+        assert!((segs[1].1 - 7.0 / 24.0).abs() < 1e-4);
+    }
+}
+
+struct FxSessionDef {
+    name_en: &'static str,
+    name_tr: &'static str,
+    open_utc_min: i64,
+    close_utc_min: i64,
+    color: Color32,
+}
+
+const FX_SESSIONS: [FxSessionDef; 4] = [
+    FxSessionDef {
+        name_en: "Sydney",
+        name_tr: "Sidney",
+        open_utc_min: 22 * 60,
+        close_utc_min: 7 * 60,
+        color: Color32::from_rgb(55, 145, 225),
+    },
+    FxSessionDef {
+        name_en: "Tokyo",
+        name_tr: "Tokyo",
+        open_utc_min: 0,
+        close_utc_min: 9 * 60,
+        color: Color32::from_rgb(235, 145, 45),
+    },
+    FxSessionDef {
+        name_en: "London",
+        name_tr: "Londra",
+        open_utc_min: 8 * 60,
+        close_utc_min: 17 * 60,
+        color: Color32::from_rgb(45, 180, 110),
+    },
+    FxSessionDef {
+        name_en: "New York",
+        name_tr: "New York",
+        open_utc_min: 13 * 60,
+        close_utc_min: 22 * 60,
+        color: Color32::from_rgb(225, 85, 85),
+    },
+];
+
+fn is_fx_market_open_utc(utc_dt: chrono::DateTime<Utc>) -> bool {
+    let mins = utc_dt.hour() as i64 * 60 + utc_dt.minute() as i64;
+    match utc_dt.weekday() {
+        Weekday::Sat => false,
+        Weekday::Sun => mins >= 22 * 60,
+        Weekday::Fri => mins < 22 * 60,
+        _ => true,
+    }
+}
+
+fn is_session_open_now(open_utc_min: i64, close_utc_min: i64, utc_dt: chrono::DateTime<Utc>) -> bool {
+    if !is_fx_market_open_utc(utc_dt) {
+        return false;
+    }
+    let now_min = utc_dt.hour() as i64 * 60 + utc_dt.minute() as i64;
+    if open_utc_min < close_utc_min {
+        now_min >= open_utc_min && now_min < close_utc_min
+    } else {
+        now_min >= open_utc_min || now_min < close_utc_min
+    }
+}
+
+fn session_local_segments(open_utc_min: i64, close_utc_min: i64, offset_sec: i64) -> Vec<(f32, f32)> {
+    let offset_min = offset_sec / 60;
+    let start = (open_utc_min + offset_min).rem_euclid(1440);
+    let end = (close_utc_min + offset_min).rem_euclid(1440);
+    if start < end {
+        vec![(start as f32 / 1440.0, end as f32 / 1440.0)]
+    } else {
+        vec![(start as f32 / 1440.0, 1.0), (0.0, end as f32 / 1440.0)]
+    }
+}
+
+fn fmt_hhmm(min_of_day: i64) -> String {
+    let m = min_of_day.rem_euclid(1440);
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
+fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
+    let utc_now = Utc::now();
+    let local_now = crate::config::now_in_app_tz();
+    let offset_sec = local_now.offset().local_minus_utc() as i64;
+    let offset_min = offset_sec / 60;
+    let now_local_frac =
+        ((local_now.hour() as f32 * 60.0) + local_now.minute() as f32) / 1440.0;
+    let market_open = is_fx_market_open_utc(utc_now);
+
+    let active_names: Vec<&str> = FX_SESSIONS
+        .iter()
+        .filter(|s| is_session_open_now(s.open_utc_min, s.close_utc_min, utc_now))
+        .map(|s| if tr { s.name_tr } else { s.name_en })
+        .collect();
+
+    egui::Frame::NONE
+        .fill(pal.rail_fill)
+        .stroke(egui::Stroke::new(1.0, pal.chart_border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if tr { "SEANSLAR" } else { "SESSIONS" })
+                        .small()
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(local_now.format("%H:%M").to_string())
+                            .small()
+                            .monospace()
+                            .color(pal.muted_fg),
+                    );
+                    if !market_open {
+                        ui.label(
+                            RichText::new(if tr { "Hafta Sonu" } else { "Weekend" })
+                                .small()
+                                .color(pal.muted_fg),
+                        );
+                    } else if !active_names.is_empty() {
+                        ui.label(
+                            RichText::new(active_names.join(" · "))
+                                .small()
+                                .color(pal.ok_fg),
+                        );
+                    }
+                });
+            });
+            ui.add_space(3.0);
+
+            let label_w = 64.0;
+            let row_w = ui.available_width().max(100.0);
+            let track_w = (row_w - label_w - 6.0).max(40.0);
+
+            // Hour scale header (00, 06, 12, 18, 24) + small 1h/3h/6h tick marks.
+            let (ruler_rect, _) =
+                ui.allocate_exact_size(egui::vec2(row_w, 15.0), egui::Sense::hover());
+            let ruler_x0 = ruler_rect.left() + label_w + 6.0;
+            for h in 0..=24 {
+                let frac = h as f32 / 24.0;
+                let x = ruler_x0 + track_w * frac;
+                let is_major = h % 6 == 0;
+                let is_mid = h % 3 == 0;
+                let tick_h = if is_major { 4.5 } else if is_mid { 3.5 } else { 2.0 };
+                let tick_alpha = if is_major { 0.55 } else if is_mid { 0.35 } else { 0.22 };
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(x, ruler_rect.bottom() - tick_h),
+                        egui::pos2(x, ruler_rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.0, pal.muted_fg.gamma_multiply(tick_alpha)),
+                );
+                if is_major {
+                    let align = match h {
+                        0 => egui::Align2::LEFT_TOP,
+                        24 => egui::Align2::RIGHT_TOP,
+                        _ => egui::Align2::CENTER_TOP,
+                    };
+                    ui.painter().text(
+                        egui::pos2(x, ruler_rect.top()),
+                        align,
+                        format!("{h:02}"),
+                        egui::FontId::monospace(9.5),
+                        pal.muted_fg,
+                    );
+                }
+            }
+
+            let mut tracks_top: Option<f32> = None;
+            let mut tracks_bot: f32 = 0.0;
+            let mut track_x0: f32 = ruler_x0;
+            let mut track_x1: f32 = ruler_x0 + track_w;
+
+            for sess in &FX_SESSIONS {
+                let is_open = is_session_open_now(sess.open_utc_min, sess.close_utc_min, utc_now);
+                let (rect, resp) =
+                    ui.allocate_exact_size(egui::vec2(row_w, 16.0), egui::Sense::hover());
+                let t_rect = egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + label_w + 6.0, rect.top() + 3.0),
+                    egui::pos2(rect.right(), rect.bottom() - 3.0),
+                );
+                tracks_top.get_or_insert(t_rect.top());
+                tracks_bot = t_rect.bottom();
+                track_x0 = t_rect.left();
+                track_x1 = t_rect.right();
+
+                let dot_c = if is_open {
+                    sess.color
+                } else {
+                    pal.muted_fg.gamma_multiply(0.45)
+                };
+                ui.painter()
+                    .circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 3.0, dot_c);
+                let name = if tr { sess.name_tr } else { sess.name_en };
+                let name_col = if is_open {
+                    ui.visuals().strong_text_color()
+                } else {
+                    pal.muted_fg
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 11.0, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::FontId::proportional(11.5),
+                    name_col,
+                );
+
+                ui.painter().rect_filled(
+                    t_rect,
+                    egui::CornerRadius::same(3),
+                    pal.extreme_bg,
+                );
+                for h in 1..24 {
+                    let x = t_rect.left() + t_rect.width() * (h as f32 / 24.0);
+                    let alpha = if h % 6 == 0 {
+                        0.26
+                    } else if h % 3 == 0 {
+                        0.15
+                    } else {
+                        0.08
+                    };
+                    ui.painter().line_segment(
+                        [egui::pos2(x, t_rect.top()), egui::pos2(x, t_rect.bottom())],
+                        egui::Stroke::new(1.0, pal.muted_fg.gamma_multiply(alpha)),
+                    );
+                }
+                let bar_col = if is_open {
+                    sess.color
+                } else {
+                    sess.color.gamma_multiply(0.28)
+                };
+                for (a, b) in session_local_segments(sess.open_utc_min, sess.close_utc_min, offset_sec)
+                {
+                    let seg_rect = egui::Rect::from_min_max(
+                        egui::pos2(t_rect.left() + t_rect.width() * a, t_rect.top()),
+                        egui::pos2(t_rect.left() + t_rect.width() * b, t_rect.bottom()),
+                    );
+                    ui.painter()
+                        .rect_filled(seg_rect, egui::CornerRadius::same(3), bar_col);
+                }
+
+                let open_local = fmt_hhmm(sess.open_utc_min + offset_min);
+                let close_local = fmt_hhmm(sess.close_utc_min + offset_min);
+                let status = if !market_open {
+                    if tr { "Kapalı (Hafta Sonu)" } else { "Closed (Weekend)" }
+                } else if is_open {
+                    if tr { "Açık" } else { "Open" }
+                } else if tr {
+                    "Kapalı"
+                } else {
+                    "Closed"
+                };
+                resp.on_hover_text(format!("{name}: {open_local} – {close_local} ({status})"));
+            }
+
+            // Red current-time vertical marker across all 4 session tracks.
+            if let Some(top) = tracks_top {
+                let x = track_x0 + (track_x1 - track_x0) * now_local_frac;
+                ui.painter().line_segment(
+                    [egui::pos2(x, top - 2.0), egui::pos2(x, tracks_bot + 2.0)],
+                    egui::Stroke::new(1.5, pal.err_fg),
+                );
+            }
+        });
 }
 
 pub(crate) fn impact_color(impact: NewsImpact, pal: &ThemePalette) -> Color32 {
@@ -363,9 +655,12 @@ impl AdvancedMetaApp {
     pub(super) fn render_right_news(&mut self, ui: &mut egui::Ui) {
         let s = self.s().news;
         let pal = self.palette();
+        let tr = matches!(self.language, crate::i18n::Language::Turkish);
         let symbol = self.panes.get(self.active_pane).map(|p| p.symbol.clone()).unwrap_or_default();
         let now = Utc::now().timestamp();
         let ctx = ui.ctx().clone();
+        render_fx_sessions(ui, &pal, tr);
+        ui.add_space(4.0);
         let news = &mut self.news_state;
 
         ui.checkbox(&mut news.show_on_chart, s.show_on_chart);
@@ -447,7 +742,7 @@ impl AdvancedMetaApp {
         }
 
         let draw_now_line = |ui: &mut egui::Ui, color: Color32| {
-            let now_str = Local::now().format("%H:%M").to_string();
+            let now_str = crate::config::now_in_app_tz().format("%H:%M").to_string();
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(now_str).small().strong().color(color));
@@ -463,10 +758,10 @@ impl AdvancedMetaApp {
             ui.add_space(2.0);
         };
 
-        let today = Local::now().date_naive();
-        let mut days: Vec<(chrono::NaiveDate, Vec<(&NewsItem, chrono::DateTime<Local>)>)> = Vec::new();
+        let today = crate::config::now_in_app_tz().date_naive();
+        let mut days: Vec<(chrono::NaiveDate, Vec<(&NewsItem, chrono::DateTime<chrono::FixedOffset>)>)> = Vec::new();
         for item in shown {
-            let Some(local) = Local.timestamp_opt(item.time, 0).single() else { continue };
+            let Some(local) = crate::config::ts_in_app_tz(item.time) else { continue };
             let d = local.date_naive();
             if days.last().is_some_and(|(cur, _)| *cur == d) {
                 days.last_mut().unwrap().1.push((item, local));
@@ -622,8 +917,8 @@ pub(super) fn future_news_icon_state(
         if rem < 0 {
             continue;
         }
-        let is_today = chrono::DateTime::from_timestamp(item.time, 0)
-            .is_some_and(|dt| dt.with_timezone(&Local).date_naive() == today);
+        let is_today = crate::config::ts_in_app_tz(item.time)
+            .is_some_and(|dt| dt.date_naive() == today);
         if !is_today {
             continue;
         }

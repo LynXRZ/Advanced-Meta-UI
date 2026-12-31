@@ -4,7 +4,7 @@ use crate::i18n::{
     order_result_msg,
 };
 use crate::indicators::{
-    find_suspicious_gap, infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars,
+    infer_digits, merge_latest_bars, merge_tick_into_bars, prepend_historical_bars,
 };
 use crate::multi_account::MultiEvent;
 use crate::protocol::{daily_ref, DriverCommand, DriverEvent};
@@ -92,6 +92,9 @@ impl AdvancedMetaApp {
                     self.terminal_switching = false;
                     self.mt5_wait_dismissed = false;
                     self.unavailable_symbols.clear();
+                    if self.hello.as_ref().is_some_and(|prev| prev.account != h.account) {
+                        self.bar_cache.clear();
+                    }
                     let bridge_tag = self.active_primary_bridge.label();
                     let msg = if self.hide_sensitive_info {
                         format!("Connected ({}, {bridge_tag})", h.trade_mode)
@@ -165,9 +168,8 @@ impl AdvancedMetaApp {
                             self.daily_ref_prices.insert(symbol.clone(), ref_price);
                         }
                     }
-                    const MAX_GAP_RETRIES: u32 = 2;
-                    const GAP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
-                    for pane in &mut self.panes {
+                    let mut auto_backfill: Vec<(usize, u32)> = Vec::new();
+                    for (idx, pane) in self.panes.iter_mut().enumerate() {
                         if pane.symbol == symbol && pane.timeframe.as_str() == timeframe {
                             if start_pos == 0
                                 && !request_id.is_empty()
@@ -180,7 +182,6 @@ impl AdvancedMetaApp {
                                 continue;
                             }
                             pane.digits = infer_digits(&symbol, Some(digits));
-                            let internal_gap = find_suspicious_gap(&bars, pane.timeframe);
                             let mut history_exhausted = false;
                             if start_pos > 0 {
                                 let added = prepend_historical_bars(&mut pane.bars, bars.clone());
@@ -192,11 +193,16 @@ impl AdvancedMetaApp {
                             } else {
                                 merge_latest_bars(&mut pane.bars, bars.clone());
                                 pane.has_more_history = has_more;
-                                pane.last_verified_bucket = if internal_gap {
-                                    None
-                                } else {
-                                    bars.last().map(|b| b.time)
-                                };
+                                pane.last_verified_bucket = bars.last().map(|b| b.time);
+                            }
+                            if !pane.bars.is_empty() {
+                                if self.bar_cache.len() >= 24 {
+                                    self.bar_cache.clear();
+                                }
+                                self.bar_cache.insert(
+                                    (pane.symbol.clone(), pane.timeframe),
+                                    (pane.bars.clone(), pane.digits),
+                                );
                             }
                             pane.pending_bars_req = None;
                             pane.bars_error = None;
@@ -211,22 +217,27 @@ impl AdvancedMetaApp {
                                 );
                             }
 
-                            let suspicious = internal_gap || history_exhausted;
-                            if suspicious {
-                                if pane.gap_retry_count < MAX_GAP_RETRIES && pane.gap_retry.is_none() {
-                                    pane.gap_retry =
-                                        Some((std::time::Instant::now() + GAP_RETRY_DELAY, start_pos > 0));
-                                    pane.gap_retry_count += 1;
-                                    pane.loading_history = true;
-                                } else if pane.gap_retry.is_none() {
-                                    pane.loading_history = false;
-                                    if history_exhausted {
-                                        pane.has_more_history = false;
-                                    }
-                                }
+                            if history_exhausted {
+                                pane.has_more_history = false;
+                                pane.loading_history = false;
+                                pane.gap_retry = None;
+                                pane.gap_retry_count = 0;
                             } else if pane.gap_retry.is_none() {
                                 pane.loading_history = false;
                                 pane.gap_retry_count = 0;
+                            }
+                            if !pane.loading_history
+                                && pane.has_more_history
+                                && pane.gap_retry.is_none()
+                                && !pane.bars.is_empty()
+                                && pane.bars.len() < 2000
+                            {
+                                let sp = pane.bars.len().saturating_sub(10) as u32;
+                                if !auto_backfill.iter().any(|&(_, s)| s == sp) {
+                                    pane.last_history_req_at = std::time::Instant::now();
+                                    pane.loading_history = true;
+                                    auto_backfill.push((idx, sp));
+                                }
                             }
                         }
                         // Magnifier fetch for this pane's lower timeframe (initial or older backfill).
@@ -240,6 +251,9 @@ impl AdvancedMetaApp {
                             }
                             pane.magnifier_loading = false;
                         }
+                    }
+                    for (idx, sp) in auto_backfill {
+                        self.request_pane_bars(idx, sp);
                     }
                 }
                 DriverEvent::Positions { items } => {

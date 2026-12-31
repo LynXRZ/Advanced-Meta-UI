@@ -455,6 +455,22 @@ pub(super) fn spawn_pair_match_scan(
                 role: &str,
                 sym: &str,
             ) -> (Vec<BarItem>, bool) {
+                match client.symbol_info_no_select(sym) {
+                    Ok(si) if si.bid <= 0.0 && si.ask <= 0.0 && si.tick_time == 0 => {
+                        return (Vec::new(), true);
+                    }
+                    Err(e) if e.contains("timed out") || e.contains("Pipe is closed") => {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if let Ok(mut nc) = DirectMt5Client::connect_existing(exe_path, role, 2000) {
+                            nc.set_read_timeout(Some(Duration::from_millis(1500)));
+                            *client = nc;
+                            return (Vec::new(), true);
+                        } else {
+                            return (Vec::new(), false);
+                        }
+                    }
+                    _ => {}
+                }
                 match client.copy_rates_from_pos(sym, PERIOD_H4, 0, 120) {
                     Ok(b) => (b, true),
                     Err(e) if e.contains("timed out") || e.contains("Pipe is closed") => {

@@ -700,6 +700,7 @@ fn broker_symbol_name_score(missing: &str, candidate: &str) -> f32 {
         &["XAGUSD", "SILVER"],
         &["USOIL", "WTI", "XTIUSD", "CL"],
         &["UKOIL", "BRENT", "XBRUSD"],
+        &["DXY", "USDX", "DX"],
     ];
     for group in ALIAS_GROUPS {
         let has_a = group.iter().any(|k| a.contains(k));
@@ -717,11 +718,9 @@ fn scan_broker_symbols(
     cached_symbols: &mut Vec<String>,
     missing_symbol: &str,
     target_price: Option<f64>,
-) -> Vec<crate::protocol::BrokerSymbolCandidate> {
+) -> Result<Vec<crate::protocol::BrokerSymbolCandidate>, String> {
     if cached_symbols.is_empty() {
-        if let Ok(syms) = client.list_symbols() {
-            *cached_symbols = syms;
-        }
+        *cached_symbols = client.list_symbols()?;
     }
     let mut ranked_names: Vec<(String, f32)> = cached_symbols
         .iter()
@@ -734,22 +733,42 @@ fn scan_broker_symbols(
     });
 
     let mut out = Vec::new();
-    for (sym, name_score) in ranked_names.into_iter().take(350) {
-        if let Ok(si) = client.symbol_info(&sym) {
-            if si.bid > 0.0 && si.ask > 0.0 {
-                let mid = 0.5 * (si.bid + si.ask);
-                let price_diff_pct = target_price
-                    .filter(|&tp| tp > 0.0)
-                    .map(|tp| ((mid - tp).abs() / tp) * 100.0);
-                out.push(crate::protocol::BrokerSymbolCandidate {
-                    symbol: sym,
-                    bid: si.bid,
-                    ask: si.ask,
-                    digits: si.digits,
-                    price_diff_pct,
-                    name_score,
-                });
+    let scan_limit = if target_price.is_some() { 150 } else { 100 };
+    let scan_start = Instant::now();
+    for (sym, name_score) in ranked_names.into_iter().take(scan_limit) {
+        if scan_start.elapsed() >= Duration::from_secs(10) {
+            break;
+        }
+        if sym.eq_ignore_ascii_case(missing_symbol) {
+            continue;
+        }
+        let info_res = match client.symbol_info_no_select(&sym) {
+            Ok(si) if (si.bid <= 0.0 || si.ask <= 0.0) && name_score >= 0.45 => {
+                client.symbol_info(&sym)
             }
+            other => other,
+        };
+        match info_res {
+            Ok(si) => {
+                if si.bid > 0.0 && si.ask > 0.0 {
+                    let mid = 0.5 * (si.bid + si.ask);
+                    let price_diff_pct = target_price
+                        .filter(|&tp| tp > 0.0)
+                        .map(|tp| ((mid - tp).abs() / tp) * 100.0);
+                    out.push(crate::protocol::BrokerSymbolCandidate {
+                        symbol: sym,
+                        bid: si.bid,
+                        ask: si.ask,
+                        digits: si.digits,
+                        price_diff_pct,
+                        name_score,
+                    });
+                }
+            }
+            Err(err) if is_pipe_transport_error(&err) || !client.is_connected() => {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
 
@@ -769,7 +788,7 @@ fn scan_broker_symbols(
             .then_with(|| a.symbol.cmp(&b.symbol)),
     });
     out.truncate(60);
-    out
+    Ok(out)
 }
 
 fn terminal_ready_for_data(acct_login: i64, term_connected: bool) -> Result<(), String> {
@@ -804,7 +823,7 @@ fn try_connect_rust_primary(
                     let acct = client.fetch_account_info()?;
                     let term = client.fetch_terminal_info()?;
                     terminal_ready_for_data(acct.login, term.connected)?;
-                    let all_syms = client.list_symbols().unwrap_or_default();
+                    let all_syms = client.list_symbols()?;
                     let visible: Vec<String> = all_syms.iter().take(250).cloned().collect();
                     let data_path = term.data_path.clone();
                     let hello = HelloPayload {
@@ -922,10 +941,12 @@ fn trim_agg_overlap(
 type AggCursors = HashMap<(String, String), BTreeMap<u32, u32>>;
 
 fn is_pipe_transport_error(err: &str) -> bool {
-    err.contains("NamedPipe")
-        || err.contains("pipe")
-        || err.contains("ReadFile")
-        || err.contains("WriteFile")
+    let lower = err.to_ascii_lowercase();
+    lower.contains("namedpipe")
+        || lower.contains("pipe")
+        || lower.contains("readfile")
+        || lower.contains("writefile")
+        || lower.contains("timed out")
 }
 
 #[derive(Debug, Clone)]
@@ -940,9 +961,19 @@ struct PendingRustBarTask {
     prev_sig: Option<(usize, i64, i64)>,
 }
 
+fn symbol_in_broker_list(resolved: &str, rust_symbols: &[String]) -> bool {
+    rust_symbols.is_empty() || rust_symbols.iter().any(|s| s.eq_ignore_ascii_case(resolved))
+}
+
+fn symbol_set_contains(set: &std::collections::HashSet<String>, sym: &str) -> bool {
+    let key = sym.to_ascii_uppercase();
+    set.contains(&key)
+}
+
 fn fetch_bars_via_rust(
     client: &mut DirectMt5Client,
     rust_symbols: &mut Vec<String>,
+    timed_out_symbols: &std::collections::HashSet<String>,
     agg_cursors: &mut AggCursors,
     request_id: &str,
     req_symbol: &str,
@@ -951,7 +982,7 @@ fn fetch_bars_via_rust(
     start_pos: u32,
 ) -> Result<(Vec<BarItem>, i32, bool), String> {
     let mut resolved = resolve_symbol_for_account(req_symbol, rust_symbols);
-    if !rust_symbols.iter().any(|s| s.eq_ignore_ascii_case(&resolved)) {
+    if rust_symbols.is_empty() {
         if let Ok(fresh) = client.list_symbols() {
             if !fresh.is_empty() {
                 *rust_symbols = fresh;
@@ -959,9 +990,24 @@ fn fetch_bars_via_rust(
             }
         }
     }
+    if !symbol_in_broker_list(&resolved, rust_symbols)
+        || symbol_set_contains(timed_out_symbols, req_symbol)
+        || symbol_set_contains(timed_out_symbols, &resolved)
+    {
+        return Err(format!(
+            "symbol_not_found: {resolved} is not available on this broker"
+        ));
+    }
 
-    let _ = client.symbol_select(&resolved, true);
-    let si = client.symbol_info(&resolved)?;
+    let si = client.symbol_info_no_select(&resolved)?;
+    if si.bid <= 0.0 && si.ask <= 0.0 && si.tick_time == 0 {
+        return Err(format!(
+            "symbol_not_found: {resolved} has no live quotes on this broker"
+        ));
+    }
+    if start_pos == 0 {
+        let _ = client.symbol_select(&resolved, true);
+    }
     let digits = si.digits.clamp(0, 8);
     let count = count_in.clamp(10, 5000);
 
@@ -986,7 +1032,10 @@ fn fetch_bars_via_rust(
         // return few candles per page; loop over several requests if that matters.
         let src_count = count.saturating_mul(factor).saturating_add(extra).min(15000);
         let code = timeframe_to_mt5_code(source.as_str());
-        let rates = client.copy_rates_from_pos(&resolved, code, src_start, src_count)?;
+        client.set_read_timeout(Some(Duration::from_secs(20)));
+        let rates = client.copy_rates_from_pos(&resolved, code, src_start, src_count);
+        client.set_read_timeout(Some(Duration::from_secs(8)));
+        let rates = rates?;
         if rates.is_empty() {
             return Ok((Vec::new(), digits, false));
         }
@@ -1010,7 +1059,10 @@ fn fetch_bars_via_rust(
     }
 
     let tf_code = timeframe_to_mt5_code(tf_str);
-    let rates = client.copy_rates_from_pos(&resolved, tf_code, start_pos, count)?;
+    client.set_read_timeout(Some(Duration::from_secs(20)));
+    let rates = client.copy_rates_from_pos(&resolved, tf_code, start_pos, count);
+    client.set_read_timeout(Some(Duration::from_secs(8)));
+    let rates = rates?;
     if rates.is_empty() {
         return Ok((Vec::new(), digits, false));
     }
@@ -1227,6 +1279,8 @@ impl WorkerBridge {
             let mut rust_positions = Vec::new();
             let mut rust_orders = Vec::new();
             let mut rust_sym_specs: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut timed_out_symbols: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut rust_agg_cursors = AggCursors::new();
             let mut pending_rust_bars: Vec<PendingRustBarTask> = Vec::new();
             let mut last_ticks: HashMap<String, (f64, f64, i64)> = HashMap::new();
@@ -1265,7 +1319,7 @@ impl WorkerBridge {
                             active_bridge: ActiveBridge::Rust,
                         });
                         let _ = event_tx.send(DriverEvent::Hello(hello));
-                        let _ = sync_rust_primary_state(
+                        let sync_res = sync_rust_primary_state(
                             &mut c,
                             rust_pos,
                             rust_ord,
@@ -1273,6 +1327,21 @@ impl WorkerBridge {
                             &event_tx,
                             &bg_alarms_thread,
                         );
+                        if let Err(err) = sync_res {
+                            if is_pipe_transport_error(&err) || !c.is_connected() {
+                                let _ = event_tx.send(DriverEvent::IpcStatus {
+                                    connected: false,
+                                    terminal_path: target_exe.to_string(),
+                                    active_bridge: ActiveBridge::None,
+                                });
+                                let _ = event_tx.send(DriverEvent::Error {
+                                    request_id: String::new(),
+                                    message: format!("NativeBridge pipe failed: {err}"),
+                                });
+                                ctx.request_repaint();
+                                return ActiveBridge::None;
+                            }
+                        }
                         *rust_c = Some(c);
                         ctx.request_repaint();
                         ActiveBridge::Rust
@@ -1360,6 +1429,7 @@ impl WorkerBridge {
                 }
 
                 let mut trigger_pipe_err: Option<String> = None;
+                let mut defer_daily_ref = false;
 
                 match cmd_rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(cmd) => match cmd {
@@ -1382,6 +1452,7 @@ impl WorkerBridge {
                         }
                         DriverCommand::SelectTerminal { path } => {
                             target_terminal = path.clone();
+                            timed_out_symbols.clear();
                             let resolved_exe = resolve_rust_target_exe(&target_terminal, &terminals);
                             let _ = activate_bridge(
                                 &resolved_exe,
@@ -1399,6 +1470,7 @@ impl WorkerBridge {
                         DriverCommand::Subscribe { symbols } => {
                             subscribed_symbols = symbols;
                             last_ticks.clear();
+                            defer_daily_ref = true;
                         }
                         DriverCommand::SyncState => {
                             if let Some(c) = rust_client.as_mut() {
@@ -1410,7 +1482,9 @@ impl WorkerBridge {
                                     &event_tx,
                                     &bg_alarms_thread,
                                 ) {
-                                    trigger_pipe_err = Some(err);
+                                    if is_pipe_transport_error(&err) || !c.is_connected() {
+                                        trigger_pipe_err = Some(err);
+                                    }
                                 } else {
                                     last_rust_state_sync = Instant::now();
                                 }
@@ -1423,7 +1497,18 @@ impl WorkerBridge {
                             count,
                             start_pos,
                         } if rust_client.is_some() => {
+                            defer_daily_ref = true;
                             let c = rust_client.as_mut().unwrap();
+                            let prev_attempt = pending_rust_bars
+                                .iter()
+                                .find(|t| {
+                                    t.symbol == symbol
+                                        && t.timeframe == timeframe
+                                        && t.start_pos == start_pos
+                                        && t.prev_sig.is_none()
+                                })
+                                .map(|t| t.attempt)
+                                .unwrap_or(0);
                             pending_rust_bars.retain(|t| {
                                 !(t.symbol == symbol
                                     && t.timeframe == timeframe
@@ -1432,6 +1517,7 @@ impl WorkerBridge {
                             match fetch_bars_via_rust(
                                 c,
                                 &mut rust_symbols,
+                                &timed_out_symbols,
                                 &mut rust_agg_cursors,
                                 &request_id,
                                 &symbol,
@@ -1440,19 +1526,55 @@ impl WorkerBridge {
                                 start_pos,
                             ) {
                                 Ok((bars, digits, has_more)) => {
-                                    if bars.is_empty() {
-                                        pending_rust_bars.push(PendingRustBarTask {
+                                    if bars.is_empty() && start_pos > 0 {
+                                        let _ = event_tx.send(DriverEvent::Bars {
                                             request_id,
                                             symbol,
                                             timeframe,
-                                            count,
+                                            digits,
                                             start_pos,
-                                            attempt: 1,
-                                            due: Instant::now() + Duration::from_secs(1),
-                                            prev_sig: None,
+                                            has_more: false,
+                                            bars: Vec::new(),
                                         });
-                                        if pending_rust_bars.len() > 8 {
-                                            pending_rust_bars.remove(0);
+                                        ctx.request_repaint();
+                                    } else if bars.is_empty() {
+                                        let next_attempt = prev_attempt + 1;
+                                        if next_attempt <= 8 {
+                                            let delay = if next_attempt <= 3 {
+                                                Duration::from_millis(300)
+                                            } else {
+                                                Duration::from_millis(750)
+                                            };
+                                            pending_rust_bars.push(PendingRustBarTask {
+                                                request_id,
+                                                symbol,
+                                                timeframe,
+                                                count,
+                                                start_pos,
+                                                attempt: next_attempt,
+                                                due: Instant::now() + delay,
+                                                prev_sig: None,
+                                            });
+                                            if pending_rust_bars.len() > 8 {
+                                                pending_rust_bars.remove(0);
+                                            }
+                                        } else if start_pos > 0 {
+                                            let _ = event_tx.send(DriverEvent::Bars {
+                                                request_id,
+                                                symbol,
+                                                timeframe,
+                                                digits,
+                                                start_pos,
+                                                has_more: false,
+                                                bars: Vec::new(),
+                                            });
+                                        } else {
+                                            let _ = event_tx.send(DriverEvent::Error {
+                                                request_id,
+                                                message: format!(
+                                                    "No {timeframe} candles available for {symbol}"
+                                                ),
+                                            });
                                         }
                                     } else {
                                         let sig = (
@@ -1485,7 +1607,12 @@ impl WorkerBridge {
                                     }
                                 }
                                 Err(err) => {
-                                    if is_pipe_transport_error(&err) {
+                                    if is_pipe_transport_error(&err) || !c.is_connected() {
+                                        let _ = event_tx.send(DriverEvent::Error {
+                                            request_id,
+                                            message: err.clone(),
+                                        });
+                                        ctx.request_repaint();
                                         trigger_pipe_err = Some(err);
                                     } else {
                                         if is_symbol_unavailable_err(&err) {
@@ -1598,7 +1725,14 @@ impl WorkerBridge {
                         {
                             let c = rust_client.as_mut().unwrap();
                             let resolved = resolve_symbol_for_account(&symbol, &rust_symbols);
-                            match c.symbol_info(&resolved) {
+                            if !symbol_in_broker_list(&resolved, &rust_symbols)
+                                || symbol_set_contains(&timed_out_symbols, &symbol)
+                                || symbol_set_contains(&timed_out_symbols, &resolved)
+                            {
+                                let _ = event_tx.send(DriverEvent::SymbolUnavailable { symbol });
+                                ctx.request_repaint();
+                            } else {
+                                match c.symbol_info(&resolved) {
                                 Ok(si) => {
                                     let _ = event_tx.send(DriverEvent::SymbolSpec {
                                         request_id,
@@ -1613,7 +1747,15 @@ impl WorkerBridge {
                                     ctx.request_repaint();
                                 }
                                 Err(err) => {
-                                    if is_pipe_transport_error(&err) {
+                                    if err.to_ascii_lowercase().contains("timed out") {
+                                        timed_out_symbols.insert(symbol.to_ascii_uppercase());
+                                        timed_out_symbols.insert(resolved.to_ascii_uppercase());
+                                        let _ = event_tx.send(DriverEvent::SymbolUnavailable {
+                                            symbol,
+                                        });
+                                        ctx.request_repaint();
+                                        trigger_pipe_err = Some(err);
+                                    } else if is_pipe_transport_error(&err) {
                                         trigger_pipe_err = Some(err);
                                     } else if is_symbol_unavailable_err(&err) {
                                         let _ = event_tx.send(DriverEvent::SymbolUnavailable {
@@ -1629,23 +1771,51 @@ impl WorkerBridge {
                                     }
                                 }
                             }
+                            }
                         }
                         DriverCommand::ScanBrokerSymbols {
                             missing_symbol,
                             target_price,
                         } => {
-                            if let Some(c) = rust_client.as_mut() {
-                                let candidates = scan_broker_symbols(
-                                    c,
-                                    &mut rust_symbols,
-                                    &missing_symbol,
-                                    target_price,
-                                );
-                                let _ = event_tx.send(DriverEvent::BrokerSymbolScanResult {
-                                    missing_symbol,
-                                    target_price,
-                                    candidates,
-                                    error: None,
+                            if rust_client.is_some() {
+                                let scan_exe = resolve_rust_target_exe(&target_terminal, &terminals);
+                                let mut cached_syms = rust_symbols.clone();
+                                let tx = event_tx.clone();
+                                let repaint_ctx = ctx.clone();
+                                std::thread::spawn(move || {
+                                    let res = (|| -> Result<Vec<crate::protocol::BrokerSymbolCandidate>, String> {
+                                        let mut scan_client = DirectMt5Client::connect_existing(
+                                            &scan_exe,
+                                            "BrokerScan",
+                                            3_000,
+                                        )?;
+                                        scan_client.set_read_timeout(Some(Duration::from_secs(2)));
+                                        scan_broker_symbols(
+                                            &mut scan_client,
+                                            &mut cached_syms,
+                                            &missing_symbol,
+                                            target_price,
+                                        )
+                                    })();
+                                    match res {
+                                        Ok(candidates) => {
+                                            let _ = tx.send(DriverEvent::BrokerSymbolScanResult {
+                                                missing_symbol,
+                                                target_price,
+                                                candidates,
+                                                error: None,
+                                            });
+                                        }
+                                        Err(err) => {
+                                            let _ = tx.send(DriverEvent::BrokerSymbolScanResult {
+                                                missing_symbol,
+                                                target_price,
+                                                candidates: Vec::new(),
+                                                error: Some(err),
+                                            });
+                                        }
+                                    }
+                                    repaint_ctx.request_repaint();
                                 });
                             } else {
                                 let _ = event_tx.send(DriverEvent::BrokerSymbolScanResult {
@@ -1930,6 +2100,7 @@ impl WorkerBridge {
                         match fetch_bars_via_rust(
                             c,
                             &mut rust_symbols,
+                            &timed_out_symbols,
                             &mut rust_agg_cursors,
                             &task.request_id,
                             &task.symbol,
@@ -1942,7 +2113,12 @@ impl WorkerBridge {
                                     if bars.is_empty() {
                                         if task.attempt < 8 {
                                             task.attempt += 1;
-                                            task.due = now + Duration::from_secs(1);
+                                            let delay = if task.attempt <= 3 {
+                                                Duration::from_millis(300)
+                                            } else {
+                                                Duration::from_millis(750)
+                                            };
+                                            task.due = now + delay;
                                             next_tasks.push(task);
                                         } else if task.start_pos > 0 {
                                             let _ = event_tx.send(DriverEvent::Bars {
@@ -2010,6 +2186,12 @@ impl WorkerBridge {
                     if trigger_pipe_err.is_none() {
                         for req_sym in &subscribed_symbols {
                             let resolved = resolve_symbol_for_account(req_sym, &rust_symbols);
+                            if !symbol_in_broker_list(&resolved, &rust_symbols)
+                                || symbol_set_contains(&timed_out_symbols, req_sym)
+                                || symbol_set_contains(&timed_out_symbols, &resolved)
+                            {
+                                continue;
+                            }
                             match c.symbol_tick(&resolved) {
                                 Ok(mut t) => {
                                     let key = (t.bid, t.ask, t.time_msc);
@@ -2021,11 +2203,12 @@ impl WorkerBridge {
                                         ctx.request_repaint();
                                     }
                                 }
-                                Err(e) if is_pipe_transport_error(&e) => {
-                                    trigger_pipe_err = Some(e);
-                                    break;
+                                Err(e) => {
+                                    if is_pipe_transport_error(&e) || !c.is_connected() {
+                                        trigger_pipe_err = Some(e);
+                                        break;
+                                    }
                                 }
-                                Err(_) => {}
                             }
                         }
                     }
@@ -2037,18 +2220,48 @@ impl WorkerBridge {
                         daily_ref_key = (utc_day, rust_data_path.clone());
                         daily_ref_due.clear();
                     }
-                    // At most one symbol per loop pass, so ticks are not held up.
-                    let next = subscribed_symbols.iter().find(|s| {
-                        daily_ref_due
-                            .get(*s)
-                            .is_none_or(|due| due.is_some_and(|at| Instant::now() >= at))
-                    });
+                    // At most one symbol per loop pass, and defer when chart bars are queued.
+                    let next = if defer_daily_ref || !pending_rust_bars.is_empty() {
+                        None
+                    } else {
+                        subscribed_symbols.iter().find(|s| {
+                            daily_ref_due
+                                .get(*s)
+                                .is_none_or(|due| due.is_some_and(|at| Instant::now() >= at))
+                        })
+                    };
                     if let Some(req_sym) = next.filter(|_| trigger_pipe_err.is_none()) {
                         let resolved = resolve_symbol_for_account(req_sym, &rust_symbols);
-                        let _ = c.symbol_select(&resolved, true);
+                        if !symbol_in_broker_list(&resolved, &rust_symbols)
+                            || symbol_set_contains(&timed_out_symbols, req_sym)
+                            || symbol_set_contains(&timed_out_symbols, &resolved)
+                        {
+                            daily_ref_due.insert(req_sym.clone(), None);
+                        } else {
                         let retry = Some(Instant::now() + Duration::from_secs(30));
+                        let has_quotes = match c.symbol_info_no_select(&resolved) {
+                            Ok(si) => !(si.bid <= 0.0 && si.ask <= 0.0 && si.tick_time == 0),
+                            Err(e) => {
+                                if is_pipe_transport_error(&e) || !c.is_connected() {
+                                    trigger_pipe_err = Some(e);
+                                }
+                                false
+                            }
+                        };
+                        if !has_quotes {
+                            daily_ref_due.insert(req_sym.clone(), if trigger_pipe_err.is_some() { retry } else { None });
+                        } else {
+                        let select_err = c.symbol_select(&resolved, true).err().filter(|_| !c.is_connected());
                         let d1 = timeframe_to_mt5_code("D1");
-                        let due = match c.copy_rates_from_pos(&resolved, d1, 0, 2) {
+                        let rates_res = if let Some(err) = select_err {
+                            Err(err)
+                        } else {
+                            c.set_read_timeout(Some(Duration::from_secs(20)));
+                            let res = c.copy_rates_from_pos(&resolved, d1, 0, 2);
+                            c.set_read_timeout(Some(Duration::from_secs(8)));
+                            res
+                        };
+                        let due = match rates_res {
                             Ok(rates) => {
                                 let bars: Vec<BarItem> = rates
                                     .iter()
@@ -2072,13 +2285,15 @@ impl WorkerBridge {
                                 if bars.len() >= 2 { None } else { retry }
                             }
                             Err(e) => {
-                                if is_pipe_transport_error(&e) {
+                                if is_pipe_transport_error(&e) || !c.is_connected() {
                                     trigger_pipe_err = Some(e);
                                 }
                                 retry
                             }
                         };
                         daily_ref_due.insert(req_sym.clone(), due);
+                        }
+                        }
                     }
 
                     if trigger_pipe_err.is_none() {
@@ -2097,7 +2312,9 @@ impl WorkerBridge {
                                 &event_tx,
                                 &bg_alarms_thread,
                             ) {
-                                trigger_pipe_err = Some(e);
+                                if is_pipe_transport_error(&e) || !c.is_connected() {
+                                    trigger_pipe_err = Some(e);
+                                }
                             } else {
                                 ctx.request_repaint();
                             }

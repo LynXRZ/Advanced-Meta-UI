@@ -117,6 +117,9 @@ impl AdvancedMetaApp {
         if accepted {
             self.restricted_mode = false;
             self.show_restricted_disclaimer = false;
+            self.multi_copy_enabled = false;
+            self.guardian_config.enabled = false;
+            self.sync_multi_config_if_changed();
         } else if declined || !open {
             self.restricted_mode = true;
             self.show_restricted_disclaimer = false;

@@ -16,6 +16,7 @@ impl AdvancedMetaApp {
         if matches!(
             action,
             ToolboxAction::ClosePosition(_)
+                | ToolboxAction::PartialClosePosition { .. }
                 | ToolboxAction::ModifyPosition { .. }
                 | ToolboxAction::ModifyOrder { .. }
                 | ToolboxAction::CancelOrder(_)
@@ -114,6 +115,42 @@ impl AdvancedMetaApp {
                     });
                 }
             }
+            ToolboxAction::PartialClosePosition { ticket, volume } => {
+                let close_fraction = self
+                    .positions
+                    .iter()
+                    .find(|p| p.ticket == ticket)
+                    .map(|p| {
+                        if p.volume > 0.0 {
+                            (volume / p.volume).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
+                    })
+                    .unwrap_or(1.0);
+                let req_id = self.next_req_id("pcls");
+                self.worker.send(&DriverCommand::ClosePosition {
+                    request_id: req_id,
+                    ticket,
+                    volume,
+                });
+                if self.multi_copy_enabled && self.sync_linked_sltp_close {
+                    if close_fraction >= 1.0 - 1e-6 {
+                        self.multi_bridge.send(MultiCommand::ClosePositionAll {
+                            primary_exe: self.active_terminal_exe(),
+                            primary_ticket: ticket,
+                            sync_linked: true,
+                        });
+                    } else {
+                        self.multi_bridge.send(MultiCommand::PartialClosePositionAll {
+                            primary_exe: self.active_terminal_exe(),
+                            primary_ticket: ticket,
+                            close_fraction,
+                            sync_linked: true,
+                        });
+                    }
+                }
+            }
             ToolboxAction::ModifyPosition { ticket, sl, tp } => {
                 let req_id = self.next_req_id("mod");
                 self.worker.send(&DriverCommand::ModifyPosition {
@@ -201,12 +238,6 @@ impl AdvancedMetaApp {
                 self.news_error.clear();
                 let req_id = self.next_req_id("news");
                 self.worker.send(&DriverCommand::GetNews { request_id: req_id });
-            }
-            ToolboxAction::RefreshCalendar => {
-                self.calendar_loading = true;
-                self.calendar_error.clear();
-                let req_id = self.next_req_id("cal");
-                self.worker.send(&DriverCommand::GetCalendar { request_id: req_id });
             }
             ToolboxAction::RefreshCodebase => {
                 if self.mt5_connected {
@@ -314,9 +345,6 @@ impl AdvancedMetaApp {
                 news_error: &self.news_error,
                 news_loading: self.news_loading,
                 mailbox: &self.mailbox,
-                calendar: &self.calendar,
-                calendar_error: &self.calendar_error,
-                calendar_loading: self.calendar_loading,
                 alerts: &self.alerts,
                 symbols: all_symbols,
                 codebase: &self.codebase,
@@ -436,9 +464,6 @@ impl AdvancedMetaApp {
             match tab {
                 ToolboxTab::History if self.history_deals.is_empty() && self.history_orders.is_empty() => {
                     actions.push(ToolboxAction::ChangeHistoryDays(self.history_days));
-                }
-                ToolboxTab::Calendar if self.calendar.is_empty() && !self.calendar_loading => {
-                    actions.push(ToolboxAction::RefreshCalendar);
                 }
                 ToolboxTab::Codebase if self.codebase.is_empty() => {
                     actions.push(ToolboxAction::RefreshCodebase);

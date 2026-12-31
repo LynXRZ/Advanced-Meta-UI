@@ -226,6 +226,8 @@ pub struct ChartOutput {
     pub modify_position: Option<(u64, f64, f64)>,
     /// `(ticket, price, new_sl, new_tp)` emitted on drag release when pending order SL or TP changed.
     pub modify_order: Option<(u64, f64, f64, f64)>,
+    pub close_position: Option<u64>,
+    pub cancel_order: Option<u64>,
     pub hovered_crosshair: Option<SharedCrosshair>,
     pub add_alert: Option<f64>,
     pub move_alert: Option<(u64, f64)>,
@@ -265,6 +267,7 @@ pub struct ChartState {
     pub alarm_drag: Option<AlarmDragState>,
     pub context_menu_price: Option<f64>,
     pub context_menu_alarm: Option<AlarmDragState>,
+    pub context_menu_trade: Option<TradeDragState>,
     /// Id of the `TradeSetup` drawing that was right-clicked to open the context
     /// menu, if any -- lets `show_chart_context_menu` render that setup's risk/entry
     /// config instead of (or alongside) the generic chart menu.
@@ -343,6 +346,7 @@ impl Default for ChartState {
             alarm_drag: None,
             context_menu_price: None,
             context_menu_alarm: None,
+            context_menu_trade: None,
             context_menu_setup: None,
             drawing_settings_id: None,
             drawing_settings_tab: DrawingSettingsTab::Style,

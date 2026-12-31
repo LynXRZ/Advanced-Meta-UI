@@ -533,6 +533,12 @@ pub struct WorkspaceConfig {
     /// Last version whose startup changelog/donation modal the user dismissed.
     #[serde(default)]
     pub last_seen_version: String,
+    /// Automatically follow the PC's local timezone; when false, use `timezone_offset_minutes`.
+    #[serde(default = "default_true")]
+    pub timezone_auto: bool,
+    /// Manual UTC offset in minutes when `timezone_auto` is false (clamped to -720..=840).
+    #[serde(default)]
+    pub timezone_offset_minutes: i32,
 }
 
 impl Default for WorkspaceConfig {
@@ -572,7 +578,7 @@ impl Default for WorkspaceConfig {
             primary_terminal: String::new(),
             bridge_mode: BridgeMode::NativeBridge,
             multi_enabled: HashMap::new(),
-            multi_copy_enabled: true,
+            multi_copy_enabled: false,
             broadcast_all_accounts: true,
             sync_linked_sltp_close: true,
             manual_ticket_links: Vec::new(),
@@ -628,8 +634,89 @@ impl Default for WorkspaceConfig {
             news_pulse_high_impact: true,
             news_server_offset_sec: 0,
             last_seen_version: String::new(),
+            timezone_auto: true,
+            timezone_offset_minutes: 0,
         }
     }
+}
+
+pub const TIMEZONE_OFFSETS: &[(i32, &str)] = &[
+    (-720, "UTC-12:00"),
+    (-660, "UTC-11:00"),
+    (-600, "UTC-10:00 (Honolulu)"),
+    (-540, "UTC-09:00 (Anchorage)"),
+    (-480, "UTC-08:00 (Los Angeles)"),
+    (-420, "UTC-07:00 (Denver)"),
+    (-360, "UTC-06:00 (Chicago)"),
+    (-300, "UTC-05:00 (New York)"),
+    (-240, "UTC-04:00 (Halifax / Santiago)"),
+    (-210, "UTC-03:30 (St. John's)"),
+    (-180, "UTC-03:00 (Sao Paulo)"),
+    (-120, "UTC-02:00"),
+    (-60, "UTC-01:00 (Azores)"),
+    (0, "UTC+00:00 (London / UTC)"),
+    (60, "UTC+01:00 (Berlin / Paris)"),
+    (120, "UTC+02:00 (Athens / Cairo)"),
+    (180, "UTC+03:00 (Istanbul / Moscow)"),
+    (210, "UTC+03:30 (Tehran)"),
+    (240, "UTC+04:00 (Dubai)"),
+    (270, "UTC+04:30 (Kabul)"),
+    (300, "UTC+05:00 (Karachi)"),
+    (330, "UTC+05:30 (Mumbai)"),
+    (345, "UTC+05:45 (Kathmandu)"),
+    (360, "UTC+06:00 (Dhaka)"),
+    (390, "UTC+06:30 (Yangon)"),
+    (420, "UTC+07:00 (Bangkok)"),
+    (480, "UTC+08:00 (Singapore / Hong Kong)"),
+    (540, "UTC+09:00 (Tokyo / Seoul)"),
+    (570, "UTC+09:30 (Adelaide)"),
+    (600, "UTC+10:00 (Sydney)"),
+    (660, "UTC+11:00 (Noumea)"),
+    (720, "UTC+12:00 (Auckland)"),
+    (780, "UTC+13:00 (Apia)"),
+    (840, "UTC+14:00 (Kiritimati)"),
+];
+
+static APP_TZ_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static APP_TZ_OFFSET_MIN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+pub fn set_app_timezone(auto: bool, offset_minutes: i32) {
+    APP_TZ_AUTO.store(auto, std::sync::atomic::Ordering::Relaxed);
+    APP_TZ_OFFSET_MIN.store(offset_minutes.clamp(-720, 840), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pc_local_offset_minutes() -> i32 {
+    chrono::Local::now().offset().local_minus_utc() / 60
+}
+
+pub fn effective_tz_offset_secs() -> i32 {
+    if APP_TZ_AUTO.load(std::sync::atomic::Ordering::Relaxed) {
+        chrono::Local::now().offset().local_minus_utc()
+    } else {
+        APP_TZ_OFFSET_MIN.load(std::sync::atomic::Ordering::Relaxed) * 60
+    }
+}
+
+pub fn app_tz() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(effective_tz_offset_secs())
+        .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap())
+}
+
+pub fn now_in_app_tz() -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::Utc::now().with_timezone(&app_tz())
+}
+
+pub fn ts_in_app_tz(utc_ts: i64) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::from_timestamp(utc_ts, 0).map(|dt| dt.with_timezone(&app_tz()))
+}
+
+pub fn format_utc_offset_label(offset_minutes: i32) -> String {
+    if let Some((_, lbl)) = TIMEZONE_OFFSETS.iter().find(|(m, _)| *m == offset_minutes) {
+        return (*lbl).to_string();
+    }
+    let sign = if offset_minutes >= 0 { '+' } else { '-' };
+    let abs = offset_minutes.abs();
+    format!("UTC{}{:02}:{:02}", sign, abs / 60, abs % 60)
 }
 
 fn default_font_size() -> f32 {
@@ -739,6 +826,80 @@ fn sanitize_chart_tab(tab: &mut ChartTabConfig) {
     if tab.name.trim().is_empty() {
         tab.name = tab.panes[tab.active_pane].symbol.clone();
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct TabDrawingsFile {
+    panes: Vec<HashMap<String, Vec<SavedDrawing>>>,
+    layout_panes: Vec<Vec<HashMap<String, Vec<SavedDrawing>>>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DrawingsFile {
+    panes: Vec<HashMap<String, Vec<SavedDrawing>>>,
+    layout_panes: Vec<Vec<HashMap<String, Vec<SavedDrawing>>>>,
+    chart_tabs: Vec<TabDrawingsFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct AccountsFile {
+    selected_terminal: String,
+    primary_terminal: String,
+    bridge_mode: BridgeMode,
+    multi_enabled: HashMap<String, bool>,
+    multi_copy_enabled: bool,
+    broadcast_all_accounts: bool,
+    sync_linked_sltp_close: bool,
+    manual_ticket_links: Vec<ManualTicketLink>,
+    broadcast_lot_mode: BroadcastLotMode,
+    faster_meta_copy: bool,
+    auto_copy_enabled: bool,
+    multi_account_order: Vec<String>,
+    lock_account_order: bool,
+}
+
+impl Default for AccountsFile {
+    fn default() -> Self {
+        let w = WorkspaceConfig::default();
+        Self {
+            selected_terminal: w.selected_terminal,
+            primary_terminal: w.primary_terminal,
+            bridge_mode: w.bridge_mode,
+            multi_enabled: w.multi_enabled,
+            multi_copy_enabled: w.multi_copy_enabled,
+            broadcast_all_accounts: w.broadcast_all_accounts,
+            sync_linked_sltp_close: w.sync_linked_sltp_close,
+            manual_ticket_links: w.manual_ticket_links,
+            broadcast_lot_mode: w.broadcast_lot_mode,
+            faster_meta_copy: w.faster_meta_copy,
+            auto_copy_enabled: w.auto_copy_enabled,
+            multi_account_order: w.multi_account_order,
+            lock_account_order: w.lock_account_order,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct GuardianFile {
+    guardian_config: GuardianConfig,
+    guardian_accounts: HashMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitWorkspaceJsons {
+    pub workspace: String,
+    pub drawings: String,
+    pub accounts: String,
+    pub guardian: String,
+}
+
+fn load_json_opt<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 impl WorkspaceConfig {
@@ -887,6 +1048,7 @@ impl WorkspaceConfig {
         }
         self.guardian_config.cooldown_minutes = self.guardian_config.cooldown_minutes.clamp(1, 1440);
         self.history_days = self.history_days.min(3650);
+        self.timezone_offset_minutes = self.timezone_offset_minutes.clamp(-720, 840);
     }
 
     pub fn load_from_path(path: &Path) -> Self {
@@ -908,8 +1070,135 @@ impl WorkspaceConfig {
         cfg
     }
 
+    /// Loads `workspace.json` and overlays separated `drawings.json`,
+    /// `accounts.json`, and `guardian.json` when present (migrating seamlessly
+    /// from legacy single-file `workspace.json` when the split files do not exist yet).
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let mut cfg = Self::load_from_path(&dir.join("workspace.json"));
+        if let Some(df) = load_json_opt::<DrawingsFile>(&dir.join("drawings.json")) {
+            for (p, d) in cfg.panes.iter_mut().zip(df.panes) {
+                p.drawings_by_symbol = d;
+            }
+            for ((_, panes), d_panes) in cfg.layout_panes.iter_mut().zip(df.layout_panes) {
+                for (p, d) in panes.iter_mut().zip(d_panes) {
+                    p.drawings_by_symbol = d;
+                }
+            }
+            for (tab, tdf) in cfg.chart_tabs.iter_mut().zip(df.chart_tabs) {
+                for (p, d) in tab.panes.iter_mut().zip(tdf.panes) {
+                    p.drawings_by_symbol = d;
+                }
+                for ((_, panes), d_panes) in tab.layout_panes.iter_mut().zip(tdf.layout_panes) {
+                    for (p, d) in panes.iter_mut().zip(d_panes) {
+                        p.drawings_by_symbol = d;
+                    }
+                }
+            }
+        }
+        if let Some(af) = load_json_opt::<AccountsFile>(&dir.join("accounts.json")) {
+            cfg.selected_terminal = af.selected_terminal;
+            cfg.primary_terminal = af.primary_terminal;
+            cfg.bridge_mode = af.bridge_mode;
+            cfg.multi_enabled = af.multi_enabled;
+            cfg.multi_copy_enabled = af.multi_copy_enabled;
+            cfg.broadcast_all_accounts = af.broadcast_all_accounts;
+            cfg.sync_linked_sltp_close = af.sync_linked_sltp_close;
+            cfg.manual_ticket_links = af.manual_ticket_links;
+            cfg.broadcast_lot_mode = af.broadcast_lot_mode;
+            cfg.faster_meta_copy = af.faster_meta_copy;
+            cfg.auto_copy_enabled = af.auto_copy_enabled;
+            cfg.multi_account_order = af.multi_account_order;
+            cfg.lock_account_order = af.lock_account_order;
+        }
+        if let Some(gf) = load_json_opt::<GuardianFile>(&dir.join("guardian.json")) {
+            cfg.guardian_config = gf.guardian_config;
+            cfg.guardian_accounts = gf.guardian_accounts;
+        }
+        cfg.sanitize();
+        cfg.always_on_top = false;
+        cfg
+    }
+
     pub fn load() -> Self {
-        Self::load_from_path(&workspace_file_path())
+        let ws_path = workspace_file_path();
+        let cfg = if let Some(dir) = ws_path.parent() {
+            if ws_path.file_name().and_then(|n| n.to_str()) == Some("workspace.json") {
+                Self::load_from_dir(dir)
+            } else {
+                Self::load_from_path(&ws_path)
+            }
+        } else {
+            Self::load_from_path(&ws_path)
+        };
+        set_app_timezone(cfg.timezone_auto, cfg.timezone_offset_minutes);
+        cfg
+    }
+
+    pub fn to_split_jsons(&self) -> SplitWorkspaceJsons {
+        let drawings = DrawingsFile {
+            panes: self.panes.iter().map(|p| p.drawings_by_symbol.clone()).collect(),
+            layout_panes: self
+                .layout_panes
+                .iter()
+                .map(|(_, panes)| panes.iter().map(|p| p.drawings_by_symbol.clone()).collect())
+                .collect(),
+            chart_tabs: self
+                .chart_tabs
+                .iter()
+                .map(|t| TabDrawingsFile {
+                    panes: t.panes.iter().map(|p| p.drawings_by_symbol.clone()).collect(),
+                    layout_panes: t
+                        .layout_panes
+                        .iter()
+                        .map(|(_, panes)| panes.iter().map(|p| p.drawings_by_symbol.clone()).collect())
+                        .collect(),
+                })
+                .collect(),
+        };
+        let accounts = AccountsFile {
+            selected_terminal: self.selected_terminal.clone(),
+            primary_terminal: self.primary_terminal.clone(),
+            bridge_mode: self.bridge_mode,
+            multi_enabled: self.multi_enabled.clone(),
+            multi_copy_enabled: self.multi_copy_enabled,
+            broadcast_all_accounts: self.broadcast_all_accounts,
+            sync_linked_sltp_close: self.sync_linked_sltp_close,
+            manual_ticket_links: self.manual_ticket_links.clone(),
+            broadcast_lot_mode: self.broadcast_lot_mode,
+            faster_meta_copy: self.faster_meta_copy,
+            auto_copy_enabled: self.auto_copy_enabled,
+            multi_account_order: self.multi_account_order.clone(),
+            lock_account_order: self.lock_account_order,
+        };
+        let guardian = GuardianFile {
+            guardian_config: self.guardian_config,
+            guardian_accounts: self.guardian_accounts.clone(),
+        };
+        let mut slim = self.clone();
+        for p in &mut slim.panes {
+            p.drawings_by_symbol.clear();
+        }
+        for (_, panes) in &mut slim.layout_panes {
+            for p in panes {
+                p.drawings_by_symbol.clear();
+            }
+        }
+        for t in &mut slim.chart_tabs {
+            for p in &mut t.panes {
+                p.drawings_by_symbol.clear();
+            }
+            for (_, panes) in &mut t.layout_panes {
+                for p in panes {
+                    p.drawings_by_symbol.clear();
+                }
+            }
+        }
+        SplitWorkspaceJsons {
+            workspace: serde_json::to_string_pretty(&slim).unwrap_or_default(),
+            drawings: serde_json::to_string_pretty(&drawings).unwrap_or_default(),
+            accounts: serde_json::to_string_pretty(&accounts).unwrap_or_default(),
+            guardian: serde_json::to_string_pretty(&guardian).unwrap_or_default(),
+        }
     }
 
     pub fn save_json_to_path(json: &str, path: &Path) {
@@ -963,15 +1252,15 @@ mod tests {
     }
 
     #[test]
-    fn multi_copy_enabled_roundtrips_and_defaults_on() {
+    fn multi_copy_enabled_roundtrips_and_defaults_off() {
         let mut cfg = WorkspaceConfig::default();
-        assert!(cfg.multi_copy_enabled);
-        cfg.multi_copy_enabled = false;
+        assert!(!cfg.multi_copy_enabled);
+        cfg.multi_copy_enabled = true;
         let back: WorkspaceConfig =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
-        assert!(!back.multi_copy_enabled);
+        assert!(back.multi_copy_enabled);
         let old: WorkspaceConfig = serde_json::from_str("{}").unwrap();
-        assert!(old.multi_copy_enabled);
+        assert!(!old.multi_copy_enabled);
     }
 
     #[test]
@@ -1150,6 +1439,8 @@ mod tests {
             top_bar_timeframes: vec![Timeframe::M15, Timeframe::H1],
             timeframe_bar_mode: TimeframeBarMode::Small,
             last_seen_version: APP_VERSION.to_string(),
+            timezone_auto: true,
+            timezone_offset_minutes: 0,
         };
 
         let tmp_dir = std::env::temp_dir().join("advanced_meta_ui_cfg_test");
@@ -1586,5 +1877,48 @@ mod overlay_tests {
         assert_eq!(cfg.indicators[0].line_width, 1.5);
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(serde_json::from_str::<super::WorkspaceConfig>(&json).is_ok());
+    }
+
+    #[test]
+    fn split_workspace_separates_drawings_accounts_and_guardian() {
+        use super::{SavedDrawing, WorkspaceConfig};
+        use crate::drawings::DrawingGeometry;
+
+        let dir = std::env::temp_dir().join(format!(
+            "amui_split_ws_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut cfg = WorkspaceConfig::default();
+        cfg.multi_copy_enabled = true;
+        cfg.guardian_config.enabled = true;
+        cfg.panes[0].drawings_by_symbol.insert(
+            "EURUSD".into(),
+            vec![SavedDrawing {
+                geometry: DrawingGeometry::HorizontalLine { price: 1.085 },
+                ..Default::default()
+            }],
+        );
+        cfg.sanitize();
+
+        let split = cfg.to_split_jsons();
+        WorkspaceConfig::save_json_to_path(&split.workspace, &dir.join("workspace.json"));
+        WorkspaceConfig::save_json_to_path(&split.drawings, &dir.join("drawings.json"));
+        WorkspaceConfig::save_json_to_path(&split.accounts, &dir.join("accounts.json"));
+        WorkspaceConfig::save_json_to_path(&split.guardian, &dir.join("guardian.json"));
+
+        let ws_only = WorkspaceConfig::load_from_path(&dir.join("workspace.json"));
+        assert!(ws_only.panes[0].drawings_by_symbol.is_empty());
+
+        let loaded = WorkspaceConfig::load_from_dir(&dir);
+        assert!(loaded.multi_copy_enabled);
+        assert!(loaded.guardian_config.enabled);
+        assert_eq!(loaded.panes[0].drawings_by_symbol["EURUSD"].len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

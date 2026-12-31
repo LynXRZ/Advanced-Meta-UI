@@ -91,8 +91,8 @@ pub(super) fn draw_news(
         let lines: Vec<String> = hovered
             .iter()
             .map(|i| {
-                let time = chrono::DateTime::from_timestamp(i.time, 0)
-                    .map(|t| t.with_timezone(&chrono::Local).format("%d.%m %H:%M").to_string())
+                let time = crate::config::ts_in_app_tz(i.time)
+                    .map(|t| t.format("%d.%m %H:%M").to_string())
                     .unwrap_or_default();
                 let mut line = format!("{time}  {}  [{:?}]  {}", i.currency, i.impact, i.title);
                 if !i.forecast.is_empty() || !i.previous.is_empty() {

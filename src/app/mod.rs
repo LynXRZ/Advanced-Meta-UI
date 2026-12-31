@@ -152,6 +152,7 @@ pub struct AdvancedMetaApp {
     /// reset the user's chosen tickers.
     layout_pane_cache: Vec<(ChartLayout, Vec<PaneConfig>)>,
     ticks: HashMap<String, TickItem>,
+    bar_cache: HashMap<(String, crate::protocol::Timeframe), (Vec<crate::protocol::BarItem>, usize)>,
     daily_ref_prices: HashMap<String, f64>,
     /// Lazily-fetched tick_value/tick_size/volume spec per symbol, for risk-based lot
     /// sizing where there's no open position/order to read it from already.
@@ -241,11 +242,16 @@ pub struct AdvancedMetaApp {
     last_seen_version: String,
     show_welcome_changelog: bool,
     welcome_step: WelcomeStep,
+    timezone_auto: bool,
+    timezone_offset_minutes: i32,
     donation_qr_idx: Option<usize>,
     donation_copied_until: Option<(usize, Instant)>,
     author_avatar_tex: Option<egui::TextureHandle>,
     author_avatar_rx: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
     author_avatar_attempted: bool,
+    update_check_rx: Option<std::sync::mpsc::Receiver<Option<UpdateAvailable>>>,
+    update_available: Option<UpdateAvailable>,
+    show_update_modal: bool,
     settings_tab: SettingsTab,
     symbol_search: Option<symbol_search::SymbolSearch>,
     timeframe_search: Option<timeframe_search::TimeframeSearch>,
@@ -290,7 +296,7 @@ pub struct AdvancedMetaApp {
     last_applied_font_size: f32,
     prev_click_through_hotkey: bool,
     native_theme_sync_frames: u8,
-    last_saved_config_json: String,
+    last_saved_split: crate::config::SplitWorkspaceJsons,
     last_config_save_at: Instant,
     last_sent_sync_sig: String,
     server_clock_ref: Option<(i64, Instant)>,
@@ -367,6 +373,12 @@ pub(super) struct SymbolScanUiState {
     pub(super) selected_symbol: Option<String>,
     pub(super) candidates: Vec<crate::protocol::BrokerSymbolCandidate>,
     pub(super) error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct UpdateAvailable {
+    pub latest_tag: String,
+    pub release_url: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,9 +479,10 @@ impl AdvancedMetaApp {
         let alerts = load_alerts();
         worker.sync_alarms(&alerts, cfg.alarm_sound);
         let next_id = next_id.max(alerts.iter().map(|a| a.id).max().unwrap_or(0) + 1);
-        let initial_json = serde_json::to_string_pretty(&cfg).unwrap_or_default();
+        let initial_split = cfg.to_split_jsons();
         // Built before `cfg`'s fields are moved into the app.
         let news = news::NewsState::new(&cfg);
+        let update_check_rx = Some(shell::spawn_update_check(cc.egui_ctx.clone()));
 
         let mut app = Self {
             worker,
@@ -524,6 +537,7 @@ impl AdvancedMetaApp {
             active_pane,
             layout_pane_cache,
             ticks: HashMap::new(),
+            bar_cache: HashMap::new(),
             daily_ref_prices: HashMap::new(),
             symbol_specs: HashMap::new(),
             symbol_spec_pending: HashMap::new(),
@@ -604,11 +618,16 @@ impl AdvancedMetaApp {
             last_seen_version: cfg.last_seen_version.clone(),
             show_welcome_changelog: cfg.last_seen_version != crate::config::APP_VERSION,
             welcome_step: WelcomeStep::Changelog,
+            timezone_auto: cfg.timezone_auto,
+            timezone_offset_minutes: cfg.timezone_offset_minutes,
             donation_qr_idx: None,
             donation_copied_until: None,
             author_avatar_tex: None,
             author_avatar_rx: None,
             author_avatar_attempted: false,
+            update_check_rx,
+            update_available: None,
+            show_update_modal: false,
             symbol_search: None,
             timeframe_search: None,
             top_bar_timeframes: cfg.top_bar_timeframes,
@@ -646,7 +665,7 @@ impl AdvancedMetaApp {
             last_applied_font_size: cfg.font_size,
             prev_click_through_hotkey: false,
             native_theme_sync_frames: 4,
-            last_saved_config_json: initial_json,
+            last_saved_split: initial_split,
             last_config_save_at: Instant::now(),
             last_sent_sync_sig: String::new(),
             server_clock_ref: None,
@@ -872,6 +891,7 @@ impl eframe::App for AdvancedMetaApp {
         self.render_about_modal(&ctx);
         self.render_mt5_connecting_popup(&ctx, &pal);
         self.render_welcome_changelog_modal(&ctx, &pal);
+        self.render_update_modal(&ctx, &pal);
         self.render_restricted_disclaimer(&ctx);
         self.render_faster_meta_copy_warning(&ctx);
         self.render_pair_match_window(&ctx, &pal);

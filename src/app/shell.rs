@@ -219,7 +219,8 @@ impl AdvancedMetaApp {
             self.render_timeframe_bar(ui, narrow, chosen_tf);
 
             ui.separator();
-            ui.toggle_value(&mut self.show_volume, s.shell.toolbar_vol);
+            ui.toggle_value(&mut self.news_state.show_on_chart, s.shell.toolbar_news)
+                .on_hover_text(s.news.show_on_chart);
             ui.toggle_value(&mut self.show_trade_lines, s.shell.toolbar_orders);
 
             ui.separator();
@@ -1697,6 +1698,210 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
         });
     }
 
+}
+
+const RELEASES_API_URL: &str = "https://api.github.com/repos/LynXRZ/Advanced-Meta-UI/releases?per_page=20";
+const RELEASES_PAGE_URL: &str = "https://github.com/LynXRZ/Advanced-Meta-UI/releases";
+const APP_BUILD_UNIX_TS: &str = env!("APP_BUILD_UNIX_TS");
+
+pub(super) fn spawn_update_check(
+    ctx: egui::Context,
+) -> std::sync::mpsc::Receiver<Option<super::UpdateAvailable>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+        cmd.args([
+            "-sSL",
+            "--max-time",
+            "8",
+            "-A",
+            "Advanced-Meta-UI",
+            "-H",
+            "Accept: application/vnd.github+json",
+            RELEASES_API_URL,
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let build_ts = APP_BUILD_UNIX_TS.parse::<i64>().unwrap_or(0);
+        let result = cmd.output().ok().and_then(|out| {
+            if !out.status.success() {
+                return None;
+            }
+            let body = std::str::from_utf8(&out.stdout).ok()?;
+            let (tag, url) = parse_latest_release_by_date(body, crate::config::APP_VERSION, build_ts)?;
+            Some(super::UpdateAvailable {
+                latest_tag: tag,
+                release_url: url,
+            })
+        });
+        let _ = tx.send(result);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn parse_release_ts(item: &serde_json::Value) -> Option<i64> {
+    let date_str = item
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            item.get("created_at")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })?;
+    chrono::DateTime::parse_from_rfc3339(date_str.trim())
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn parse_latest_release_by_date(
+    json_str: &str,
+    current_ver: &str,
+    build_ts: i64,
+) -> Option<(String, String)> {
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let items = val.as_array()?;
+
+    // Prefer the published_at date of the matching current tag if present in GitHub's list;
+    // otherwise fall back to the compiled binary's build timestamp.
+    let current_release_ts = items
+        .iter()
+        .filter(|item| !item.get("draft").and_then(|d| d.as_bool()).unwrap_or(false))
+        .find_map(|item| {
+            let tag = item.get("tag_name").and_then(|t| t.as_str())?.trim();
+            if tag.eq_ignore_ascii_case(current_ver.trim()) {
+                parse_release_ts(item)
+            } else {
+                None
+            }
+        });
+    let baseline_ts = current_release_ts.unwrap_or(build_ts);
+
+    let mut best: Option<(i64, String, String)> = None;
+    for item in items {
+        if item.get("draft").and_then(|d| d.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag) = item.get("tag_name").and_then(|t| t.as_str()).map(str::trim) else {
+            continue;
+        };
+        if tag.is_empty() || tag.eq_ignore_ascii_case(current_ver.trim()) {
+            continue;
+        }
+        let Some(ts) = parse_release_ts(item) else {
+            continue;
+        };
+        if ts <= baseline_ts {
+            continue;
+        }
+        let url = item
+            .get("html_url")
+            .and_then(|u| u.as_str())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(RELEASES_PAGE_URL)
+            .to_string();
+        if best.as_ref().is_none_or(|(b_ts, _, _)| ts > *b_ts) {
+            best = Some((ts, tag.to_string(), url));
+        }
+    }
+    best.map(|(_, tag, url)| (tag, url))
+}
+
+impl AdvancedMetaApp {
+    pub(super) fn render_update_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok(Some(info)) => {
+                    self.update_available = Some(info);
+                    self.show_update_modal = true;
+                    self.update_check_rx = None;
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.show_update_modal || self.show_welcome_changelog {
+            return;
+        }
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        let tr = matches!(self.language, Language::Turkish);
+        let title = if tr {
+            "Güncelleme Mevcut"
+        } else {
+            "Update Available"
+        };
+        let mut open = true;
+        let mut close_now = false;
+        let mut open_releases = false;
+
+        egui::Window::new(title)
+            .id(egui::Id::NULL.with("update_available_modal"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                super::modal_title_bar(ui, title, &mut open);
+                ui.add_space(4.0);
+                ui.label(if tr {
+                    format!(
+                        "Advanced Meta UI için yeni bir sürüm yayınlandı: {}",
+                        info.latest_tag
+                    )
+                } else {
+                    format!(
+                        "A new version of Advanced Meta UI is available: {}",
+                        info.latest_tag
+                    )
+                });
+                ui.small(
+                    egui::RichText::new(format!(
+                        "{}: {}  →  {}",
+                        if tr { "Mevcut" } else { "Current" },
+                        crate::config::APP_VERSION,
+                        info.latest_tag
+                    ))
+                    .color(pal.muted_fg),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let btn_lbl = if tr {
+                        "Sürümler Sayfasını Aç"
+                    } else {
+                        "Open Releases Page"
+                    };
+                    if ui.button(egui::RichText::new(btn_lbl).strong()).clicked() {
+                        open_releases = true;
+                        close_now = true;
+                    }
+                    ui.hyperlink_to(RELEASES_PAGE_URL, &info.release_url);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(if tr { "Daha Sonra" } else { "Later" }).clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if open_releases {
+            ctx.open_url(egui::OpenUrl::new_tab(info.release_url));
+        }
+        if close_now || !open {
+            self.show_update_modal = false;
+        }
+    }
+
     pub(super) fn render_right_settings(&mut self, ui: &mut egui::Ui) {
         let mut chosen_theme: Option<AppTheme> = None;
         let mut chosen_language: Option<Language> = None;
@@ -1782,6 +1987,48 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                                     chosen_language = Some(lang_opt);
                                 }
                             }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.strong(s.settings.timezone_heading);
+                        ui.add_space(4.0);
+                        if ui.checkbox(&mut self.timezone_auto, s.settings.timezone_auto).changed() {
+                            if !self.timezone_auto && self.timezone_offset_minutes == 0 {
+                                self.timezone_offset_minutes = crate::config::pc_local_offset_minutes();
+                            }
+                            crate::config::set_app_timezone(self.timezone_auto, self.timezone_offset_minutes);
+                        }
+                        let shown_offset = if self.timezone_auto {
+                            crate::config::pc_local_offset_minutes()
+                        } else {
+                            self.timezone_offset_minutes
+                        };
+                        let tz_label = crate::config::format_utc_offset_label(shown_offset);
+                        ui.add_enabled_ui(!self.timezone_auto, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(s.settings.timezone_select_label);
+                                egui::ComboBox::from_id_salt("settings_timezone_combo")
+                                    .width(230.0)
+                                    .selected_text(tz_label)
+                                    .show_ui(ui, |ui| {
+                                        for &(mins, label) in crate::config::TIMEZONE_OFFSETS {
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.timezone_offset_minutes,
+                                                    mins,
+                                                    label,
+                                                )
+                                                .changed()
+                                            {
+                                                crate::config::set_app_timezone(
+                                                    self.timezone_auto,
+                                                    self.timezone_offset_minutes,
+                                                );
+                                            }
+                                        }
+                                    });
+                            });
                         });
 
                         ui.add_space(8.0);
@@ -2195,4 +2442,31 @@ fn edit_color_and_style(
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn picks_newer_release_by_published_date_ignoring_tag_format() {
+        let json = r#"[
+            {"tag_name":"draft-future","draft":true,"published_at":"2027-01-05T00:00:00Z","html_url":"https://example.com/draft"},
+            {"tag_name":"hotfix-dec31","draft":false,"published_at":"2026-12-31T10:00:00Z","html_url":"https://github.com/LynXRZ/Advanced-Meta-UI/releases/tag/hotfix-dec31"},
+            {"tag_name":"v0.2.0-Beta","draft":false,"published_at":"2026-12-29T18:00:00Z","html_url":"https://github.com/LynXRZ/Advanced-Meta-UI/releases/tag/v0.2.0-Beta"},
+            {"tag_name":"v0.1.9","draft":false,"published_at":"2026-12-20T12:00:00Z","html_url":"https://github.com/LynXRZ/Advanced-Meta-UI/releases/tag/v0.1.9"}
+        ]"#;
+        let (tag, url) = parse_latest_release_by_date(json, "v0.2.0-Beta", 0).unwrap();
+        assert_eq!(tag, "hotfix-dec31");
+        assert!(url.contains("/releases/tag/hotfix-dec31"));
+
+        // Already on the newest release -> None.
+        assert!(parse_latest_release_by_date(json, "hotfix-dec31", 0).is_none());
+
+        // Fallback to build_ts when current_ver isn't in the list.
+        let future_build_ts = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert!(parse_latest_release_by_date(json, "local-dev", future_build_ts).is_none());
+    }
 }

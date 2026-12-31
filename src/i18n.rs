@@ -780,7 +780,7 @@ const MENU_TR: MenuStrings = MenuStrings {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShellStrings {
-    pub toolbar_vol: &'static str,
+    pub toolbar_news: &'static str,
     pub toolbar_orders: &'static str,
     pub toolbar_charts_label: &'static str,
     pub toolbar_layout_hover: &'static str,
@@ -826,7 +826,7 @@ pub struct ShellStrings {
 }
 
 const SHELL_EN: ShellStrings = ShellStrings {
-    toolbar_vol: "Vol",
+    toolbar_news: "News",
     toolbar_orders: "Orders",
     toolbar_charts_label: "Charts:",
     toolbar_layout_hover: "Split chart screen into 1-8 independent sections",
@@ -868,7 +868,7 @@ const SHELL_EN: ShellStrings = ShellStrings {
 };
 
 const SHELL_TR: ShellStrings = ShellStrings {
-    toolbar_vol: "Hcm",
+    toolbar_news: "Haber",
     toolbar_orders: "Emirler",
     toolbar_charts_label: "Grafikler:",
     toolbar_layout_hover: "Grafik ekranını 1-8 bağımsız bölüme ayır",
@@ -894,7 +894,7 @@ const SHELL_TR: ShellStrings = ShellStrings {
     drawer_drawings_title: "ÇİZİMLER",
     drawer_indicators_title: "GÖSTERGELER",
     drawer_alarms_title: "ALARMLAR",
-    drawer_accounts_title: "ÇOK HESAP",
+    drawer_accounts_title: "ÇOKLU HESAP",
     drawer_guardian_title: "GUARDIAN",
     drawer_collapse_hover: "Paneli daralt",
 
@@ -961,6 +961,9 @@ pub struct SettingsStrings {
     pub font_default: &'static str,
     pub font_size_label: &'static str,
     pub language_heading: &'static str,
+    pub timezone_heading: &'static str,
+    pub timezone_auto: &'static str,
+    pub timezone_select_label: &'static str,
     pub chart_indicators_heading: &'static str,
     pub style_label: &'static str,
     pub style_bars: &'static str,
@@ -1030,6 +1033,9 @@ const SETTINGS_EN: SettingsStrings = SettingsStrings {
     font_default: "egui Default",
     font_size_label: "Font Size:",
     language_heading: "Language",
+    timezone_heading: "Timezone",
+    timezone_auto: "Auto (PC Timezone)",
+    timezone_select_label: "Timezone:",
     chart_indicators_heading: "Chart & Indicators",
     style_label: "Style:",
     style_bars: "Bars",
@@ -1098,6 +1104,9 @@ const SETTINGS_TR: SettingsStrings = SettingsStrings {
     font_default: "egui Varsayılanı",
     font_size_label: "Yazı Boyutu:",
     language_heading: "Dil",
+    timezone_heading: "Saat Dilimi",
+    timezone_auto: "Otomatik (Bilgisayar Saat Dilimi)",
+    timezone_select_label: "Saat Dilimi:",
     chart_indicators_heading: "Grafik ve Göstergeler",
     style_label: "Stil:",
     style_bars: "Çubuklar",
@@ -1821,8 +1830,8 @@ const ALARMS_EN: AlarmsStrings = AlarmsStrings {
     theme_default: "Theme default",
     no_alarms_hint: "No alarms configured.",
     delete_alarm_hover: "Delete alarm",
-    armed_label: "Armed",
-    paused_label: "Paused",
+    armed_label: "Active",
+    paused_label: "Passive",
 };
 
 const ALARMS_TR: AlarmsStrings = AlarmsStrings {
@@ -1845,7 +1854,7 @@ const ALARMS_TR: AlarmsStrings = AlarmsStrings {
     no_alarms_hint: "Yapılandırılmış alarm yok.",
     delete_alarm_hover: "Alarmı sil",
     armed_label: "Aktif",
-    paused_label: "Duraklatıldı",
+    paused_label: "Pasif",
 };
 
 /// "Hits: {n} ({last_triggered})" alarm history line.
@@ -2098,6 +2107,7 @@ pub struct ToolboxStrings {
     #[allow(dead_code)]
     pub tab_news: &'static str,
     pub tab_mailbox: &'static str,
+    #[allow(dead_code)]
     pub tab_calendar: &'static str,
     pub tab_alerts: &'static str,
     pub tab_articles: &'static str,
@@ -2113,6 +2123,7 @@ pub struct ToolboxStrings {
     pub btn_cancel: &'static str,
     pub btn_edit: &'static str,
     pub btn_close: &'static str,
+    pub btn_partial_close: &'static str,
     pub btn_delete: &'static str,
     pub pending_label: &'static str,
 
@@ -2166,14 +2177,23 @@ pub struct ToolboxStrings {
     pub clear_mailbox_btn: &'static str,
     pub inbox_empty: &'static str,
 
+    #[allow(dead_code)]
     pub currency_label: &'static str,
+    #[allow(dead_code)]
     pub refresh_calendar_btn: &'static str,
+    #[allow(dead_code)]
     pub col_date: &'static str,
+    #[allow(dead_code)]
     pub col_currency: &'static str,
+    #[allow(dead_code)]
     pub col_impact: &'static str,
+    #[allow(dead_code)]
     pub col_event: &'static str,
+    #[allow(dead_code)]
     pub col_forecast: &'static str,
+    #[allow(dead_code)]
     pub col_previous: &'static str,
+    #[allow(dead_code)]
     pub calendar_empty: &'static str,
 
     pub create_alert_btn: &'static str,
@@ -2230,6 +2250,7 @@ const TOOLBOX_EN: ToolboxStrings = ToolboxStrings {
     btn_cancel: "Cancel",
     btn_edit: "Edit",
     btn_close: "Close",
+    btn_partial_close: "Partial",
     btn_delete: "Delete",
     pending_label: "Pending",
 
@@ -2340,6 +2361,7 @@ const TOOLBOX_TR: ToolboxStrings = ToolboxStrings {
     btn_cancel: "Vazgeç",
     btn_edit: "Düzenle",
     btn_close: "Kapat",
+    btn_partial_close: "Kısmi",
     btn_delete: "Sil",
     pending_label: "Beklemede",
 
@@ -2495,6 +2517,7 @@ pub fn news_error_line(lang: Language, err: &str) -> String {
 }
 
 /// "Calendar error: {err}" line.
+#[allow(dead_code)]
 pub fn calendar_error_line(lang: Language, err: &str) -> String {
     match lang {
         Language::English => format!("Calendar error: {err}"),

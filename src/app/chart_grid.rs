@@ -65,6 +65,8 @@ pub(super) struct PaneFrameActions {
     pub(super) close_pane: Option<usize>,
     pub(super) mod_positions: Vec<(u64, f64, f64)>,
     pub(super) mod_orders: Vec<(u64, f64, f64, f64)>,
+    pub(super) close_positions: Vec<u64>,
+    pub(super) cancel_orders: Vec<u64>,
     pub(super) add_alerts: Vec<(String, f64)>,
     pub(super) move_alerts: Vec<(u64, f64)>,
     pub(super) toggle_alerts: Vec<u64>,
@@ -1137,6 +1139,8 @@ impl AdvancedMetaApp {
         let frame_crosshair = acts.frame_crosshair;
         let mod_positions = acts.mod_positions;
         let mod_orders = acts.mod_orders;
+        let close_positions = acts.close_positions;
+        let cancel_orders = acts.cancel_orders;
         let add_alerts = acts.add_alerts;
         let move_alerts = acts.move_alerts;
         let toggle_alerts = acts.toggle_alerts;
@@ -1214,6 +1218,12 @@ impl AdvancedMetaApp {
                 tp,
             });
         }
+        for ticket in close_positions {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::ClosePosition(ticket));
+        }
+        for ticket in cancel_orders {
+            self.handle_toolbox_action(crate::toolbox::ToolboxAction::CancelOrder(ticket));
+        }
         for (symbol, value) in add_alerts {
             self.handle_toolbox_action(crate::toolbox::ToolboxAction::AddAlert {
                 symbol,
@@ -1256,7 +1266,7 @@ impl AdvancedMetaApp {
                 if !pane.loading_history
                     && pane.has_more_history
                     && pane.bars.len() > 10
-                    && pane.last_history_req_at.elapsed() >= Duration::from_millis(350)
+                    && pane.last_history_req_at.elapsed() >= Duration::from_millis(100)
                 {
                     pane.last_history_req_at = Instant::now();
                     pane.loading_history = true;
@@ -1606,7 +1616,7 @@ fn render_chart_pane_cell(
                                 info.push_str(&format!("Bid {:.d$}  Ask {:.d$}  Spread {pts} pts", t.bid, t.ask));
                             }
                         }
-                        if pane.loading_history {
+                        if pane.loading_history && pane.bars.is_empty() {
                             if !info.is_empty() {
                                 info.push_str("   ");
                             }
@@ -1751,6 +1761,12 @@ fn render_chart_pane_cell(
             }
             if let Some((ticket, price, sl, tp)) = chart_out.modify_order {
                 acts.mod_orders.push((ticket, price, sl, tp));
+            }
+            if let Some(ticket) = chart_out.close_position {
+                acts.close_positions.push(ticket);
+            }
+            if let Some(ticket) = chart_out.cancel_order {
+                acts.cancel_orders.push(ticket);
             }
             if let Some(ch) = chart_out.hovered_crosshair {
                 acts.frame_crosshair = Some(ch);

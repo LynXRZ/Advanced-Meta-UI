@@ -129,6 +129,8 @@ impl AdvancedMetaApp {
             news_pulse_high_impact: self.news_state.pulse_high_impact,
             news_server_offset_sec: self.news_state.server_offset,
             last_seen_version: self.last_seen_version.clone(),
+            timezone_auto: self.timezone_auto,
+            timezone_offset_minutes: self.timezone_offset_minutes,
         };
         cfg.sanitize();
         cfg
@@ -140,11 +142,32 @@ impl AdvancedMetaApp {
         }
         self.last_config_save_at = Instant::now();
         let cfg = self.snapshot_config();
-        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            if force || json != self.last_saved_config_json {
-                WorkspaceConfig::save_json_to_path(&json, &workspace_file_path());
-                self.last_saved_config_json = json;
+        let split = cfg.to_split_jsons();
+        let ws_path = workspace_file_path();
+        if let Some(dir) = ws_path.parent() {
+            if ws_path.file_name().and_then(|n| n.to_str()) == Some("workspace.json") {
+                if force || split.workspace != self.last_saved_split.workspace {
+                    WorkspaceConfig::save_json_to_path(&split.workspace, &ws_path);
+                    self.last_saved_split.workspace = split.workspace;
+                }
+                if force || split.drawings != self.last_saved_split.drawings {
+                    WorkspaceConfig::save_json_to_path(&split.drawings, &dir.join("drawings.json"));
+                    self.last_saved_split.drawings = split.drawings;
+                }
+                if force || split.accounts != self.last_saved_split.accounts {
+                    WorkspaceConfig::save_json_to_path(&split.accounts, &dir.join("accounts.json"));
+                    self.last_saved_split.accounts = split.accounts;
+                }
+                if force || split.guardian != self.last_saved_split.guardian {
+                    WorkspaceConfig::save_json_to_path(&split.guardian, &dir.join("guardian.json"));
+                    self.last_saved_split.guardian = split.guardian;
+                }
+                return;
             }
+        }
+        if force || split.workspace != self.last_saved_split.workspace {
+            WorkspaceConfig::save_json_to_path(&split.workspace, &ws_path);
+            self.last_saved_split.workspace = split.workspace;
         }
     }
 }

@@ -870,7 +870,12 @@ impl<W: Mt5Worker> CopierEngine<W> {
             {
                 if rec.fail_count == 0 || (now - rec.last_attempt_ts >= RETRY_COOLDOWN_SEC) {
                     let frac = (rec.master_last_vol - mpos.volume) / rec.master_last_vol;
-                    let close_vol = rec.copier_last_vol * frac;
+                    let base_vol = if rec.copier_last_vol > 0.0 {
+                        rec.copier_last_vol
+                    } else {
+                        lp.volume
+                    };
+                    let close_vol = lp.volume.min(base_vol * frac);
                     if let Some(r) = self.pos_maps.get_mut(&m_pid) {
                         r.last_attempt_ts = now;
                     }
@@ -1556,14 +1561,60 @@ impl<W: Mt5Worker> CopierEngine<W> {
             "CONNECTED (Live)".to_string()
         };
 
+        let synced = m_snap.terminal.connected && c_snap.terminal.connected && self.master_login > 0;
+        let can_copy = self.master_login != self.copier_login && synced;
+        if can_copy {
+            self.bind_master(self.master_login);
+        }
+
         let ratio = self.compute_ratio(&m_snap.account, &c_snap.account);
+        let mut broadcast_dirty = false;
         let m_positions: Vec<Position> = m_snap
             .positions
             .into_iter()
             .filter(|p| {
-                self.passes_filters(&p.symbol, p.magic, &p.comment)
-                    && !(p.comment.starts_with("AMUI:")
-                        && c_snap.positions.iter().any(|cp| cp.comment == p.comment))
+                if !self.passes_filters(&p.symbol, p.magic, &p.comment) {
+                    // Remember skipped broadcast positions (`AMUI:B...`) by position ID so a
+                    // subsequent partial close (which overwrites MT5's position comment to
+                    // "Close AMUI") never causes the remainder to be copied as a new trade.
+                    if p.comment.starts_with("AMUI:B") && can_copy {
+                        let m_pid = p.pos_id;
+                        if !self.pos_maps.contains_key(&m_pid) {
+                            self.pos_maps.insert(
+                                m_pid,
+                                PosMapRecord {
+                                    master_pos_id: m_pid,
+                                    master_last_vol: p.volume,
+                                    state: STATE_IGNORED,
+                                    ..Default::default()
+                                },
+                            );
+                            broadcast_dirty = true;
+                        }
+                    }
+                    return false;
+                }
+                if p.comment.starts_with("AMUI:")
+                    && c_snap.positions.iter().any(|cp| cp.comment == p.comment)
+                {
+                    if can_copy {
+                        let m_pid = p.pos_id;
+                        if !self.pos_maps.contains_key(&m_pid) {
+                            self.pos_maps.insert(
+                                m_pid,
+                                PosMapRecord {
+                                    master_pos_id: m_pid,
+                                    master_last_vol: p.volume,
+                                    state: STATE_IGNORED,
+                                    ..Default::default()
+                                },
+                            );
+                            broadcast_dirty = true;
+                        }
+                    }
+                    return false;
+                }
+                true
             })
             .collect();
         let m_orders: Vec<Order> = m_snap
@@ -1577,9 +1628,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
             .collect();
 
         // A disconnected terminal can report empty lists, which must not be read as closes.
-        let synced = m_snap.terminal.connected && c_snap.terminal.connected && self.master_login > 0;
-        if self.master_login != self.copier_login && synced {
-            self.bind_master(self.master_login);
+        if can_copy {
             let dirty_pos = self.sync_positions(
                 &m_snap.account,
                 &c_snap.account,
@@ -1599,7 +1648,7 @@ impl<W: Mt5Worker> CopierEngine<W> {
             if !self.initial_sync_done {
                 self.initial_sync_done = true;
             }
-            if dirty_pos || dirty_ord {
+            if broadcast_dirty || dirty_pos || dirty_ord {
                 self.save_state();
             }
         }
@@ -2536,6 +2585,46 @@ mod tests {
         eng.master.positions[0].volume = 2.0;
         eng.step();
         assert!((eng.copier.positions[0].volume - 1.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_broadcast_partial_close_comment_overwrite_not_recopied() {
+        let (mut eng, dir) = engine_with_pending("broadcast_partial_close");
+        eng.master.orders.clear();
+
+        eng.master.positions.push(Position {
+            ticket: 656327608,
+            pos_id: 656327608,
+            symbol: "NZDUSD".to_string(),
+            pos_type: 1,
+            volume: 0.04,
+            open_price: 0.53729,
+            sl: 0.54021,
+            tp: 0.53052,
+            comment: "AMUI:B19412".to_string(),
+            ..Default::default()
+        });
+        eng.copier.positions.push(Position {
+            ticket: 656327609,
+            pos_id: 656327609,
+            symbol: "NZDUSD".to_string(),
+            pos_type: 1,
+            volume: 0.04,
+            open_price: 0.53727,
+            sl: 0.54021,
+            tp: 0.53052,
+            comment: "AMUI:B19412".to_string(),
+            ..Default::default()
+        });
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
+
+        // Master partial-closes 0.02 and MT5 overwrites the position comment to "Close AMUI".
+        eng.master.positions[0].volume = 0.02;
+        eng.master.positions[0].comment = "Close AMUI".to_string();
+        eng.step();
+        assert_eq!(eng.copier.positions.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

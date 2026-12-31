@@ -305,17 +305,25 @@ impl AdvancedMetaApp {
         }
         let req_id = self.next_req_id("bars");
         let sym = self.panes[pane_idx].symbol.clone();
-        let tf = self.panes[pane_idx].timeframe.as_str().to_string();
+        let tf_val = self.panes[pane_idx].timeframe;
+        let tf = tf_val.as_str().to_string();
         if start_pos == 0 {
             self.panes[pane_idx].pending_bars_req = Some((req_id.clone(), Instant::now()));
             self.panes[pane_idx].bars_error = None;
             self.panes[pane_idx].empty_retry = None;
         }
+        // Initial load stays at 500 for instant first paint without stalling cold D1;
+        // scroll-back/backfill fetches 2000 on intraday (1000 on D1+) for fast history loading.
+        let count = if start_pos > 0 {
+            if tf_val.seconds() < 86_400 { 2000 } else { 1000 }
+        } else {
+            500
+        };
         self.worker.send(&DriverCommand::GetBars {
             request_id: req_id,
             symbol: sym,
             timeframe: tf,
-            count: 500,
+            count,
             start_pos,
         });
     }
@@ -444,11 +452,14 @@ impl AdvancedMetaApp {
             let pending_fresh = self.panes[idx]
                 .pending_bars_req
                 .as_ref()
-                .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(5));
+                .is_some_and(|(_, t)| t.elapsed() < Duration::from_secs(22));
             if pending_fresh {
                 continue;
             }
             let pane = &self.panes[idx];
+            if pane.bars_error.is_some() || self.unavailable_symbols.contains(&pane.symbol) {
+                continue;
+            }
             if needs_latest_bar_refresh(
                 &pane.bars,
                 server_now_sec,
@@ -473,11 +484,15 @@ impl AdvancedMetaApp {
             return;
         }
         let changed_sym = self.panes[pane_idx].symbol != symbol;
+        let cached = self.bar_cache.get(&(symbol.clone(), tf)).cloned();
         {
             let pane = &mut self.panes[pane_idx];
             pane.symbol = symbol.clone();
             pane.timeframe = tf;
-            pane.digits = infer_digits(&symbol, None);
+            pane.digits = cached
+                .as_ref()
+                .map(|(_, d)| *d)
+                .unwrap_or_else(|| infer_digits(&symbol, None));
             pane.has_more_history = true;
             pane.loading_history = false;
             pane.pending_bars_req = None;
@@ -487,7 +502,11 @@ impl AdvancedMetaApp {
             pane.empty_retry = None;
             pane.empty_retry_count = 0;
             pane.last_verified_bucket = None;
-            pane.bars.clear();
+            if let Some((bars, _)) = cached {
+                pane.bars = bars;
+            } else {
+                pane.bars.clear();
+            }
             pane.magnifier_bars.clear();
             pane.magnifier_loading = false;
             if changed_sym {

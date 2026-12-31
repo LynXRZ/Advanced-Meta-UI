@@ -3103,15 +3103,12 @@ fn render_geometry(
                 if show_axis_badges {
                     let utc_ts = *time - setup_spec.map_or(0, |s| s.server_offset);
                     let dt_fmt = {
-                        use chrono::TimeZone;
                         let fmt_str = if xf.timeframe.seconds() >= 86400 {
                             "%Y-%m-%d"
                         } else {
                             "%m-%d %H:%M"
                         };
-                        chrono::Local
-                            .timestamp_opt(utc_ts, 0)
-                            .single()
+                        crate::config::ts_in_app_tz(utc_ts)
                             .map(|dt| dt.format(fmt_str).to_string())
                             .or_else(|| {
                                 chrono::DateTime::from_timestamp(utc_ts, 0)
@@ -3582,10 +3579,20 @@ pub fn trade_setup_summary(
     })
 }
 
+/// Returns `true` when `entry_time` falls within the horizontal span of the last candle.
+pub fn is_on_last_candle(entry_time: i64, last_bar_time: Option<i64>, tf_secs: i64) -> bool {
+    let Some(last) = last_bar_time else {
+        return false;
+    };
+    let half = (tf_secs.max(1) / 2).max(1);
+    entry_time >= last - half && entry_time <= last + half
+}
+
 /// Builds the concrete order(s) to submit for a `TradeSetup`: one per summary leg.
-/// Market vs. pending order type is picked per-entry from `current_price` (within ~2
-/// ticks of the entry price submits at market; otherwise a resting limit/stop in the
-/// implied direction). Returns `None` when `trade_setup_summary` does.
+/// Market vs. pending order type is picked per-entry from `current_price` (on the last
+/// candle in `Auto` mode or within ~2 ticks of the entry price submits at market;
+/// otherwise a resting limit/stop in the implied direction). Returns `None` when
+/// `trade_setup_summary` does.
 pub fn build_setup_orders(
     geom: &DrawingGeometry,
     symbol: &str,
@@ -3596,6 +3603,7 @@ pub fn build_setup_orders(
     volume_max: f64,
     volume_step: f64,
     current_price: f64,
+    on_last_candle: bool,
 ) -> Option<Vec<PlannedOrder>> {
     let DrawingGeometry::TradeSetup {
         is_long,
@@ -3624,7 +3632,7 @@ pub fn build_setup_orders(
             SetupOrderType::Limit => "LIMIT",
             SetupOrderType::Stop => "STOP",
             SetupOrderType::Auto => {
-                if (entry - current_price).abs() <= tol {
+                if on_last_candle || (entry - current_price).abs() <= tol {
                     "MARKET"
                 } else if *is_long {
                     if *entry < current_price {
@@ -3850,9 +3858,30 @@ mod tests {
             panic!("expected TradeSetup");
         }
 
-        let orders = build_setup_orders(&moved, "EURUSD", 10_000.0, 1.0, 0.0001, 0.01, 100.0, 0.01, 1.1000)
+        let orders = build_setup_orders(&moved, "EURUSD", 10_000.0, 1.0, 0.0001, 0.01, 100.0, 0.01, 1.1000, false)
             .expect("orders");
         assert!(orders.iter().all(|o| o.order_kind == "LIMIT"));
+    }
+
+    #[test]
+    fn trade_setup_auto_on_last_candle_is_market() {
+        let mut geom = sizing_setup(RiskMode::Dollar(100.0));
+        if let DrawingGeometry::TradeSetup { order_type, .. } = &mut geom {
+            *order_type = SetupOrderType::Auto;
+        }
+        let orders_on_last = build_setup_orders(
+            &geom, "EURUSD", 10_000.0, 1.0, 0.00001, 0.01, 50.0, 0.01, 1.1050, true,
+        )
+        .expect("orders");
+        assert_eq!(orders_on_last[0].order_kind, "MARKET");
+        assert_eq!(orders_on_last[0].price, 0.0);
+
+        let orders_off_last = build_setup_orders(
+            &geom, "EURUSD", 10_000.0, 1.0, 0.00001, 0.01, 50.0, 0.01, 1.1050, false,
+        )
+        .expect("orders");
+        assert_eq!(orders_off_last[0].order_kind, "LIMIT");
+        assert!((orders_off_last[0].price - 1.1000).abs() < 1e-9);
     }
 
     #[test]
@@ -4166,7 +4195,7 @@ mod tests {
             let s = trade_setup_summary(&geom, 1000.0, 1.0, 0.00001, 0.001, 50.0, 0.001).unwrap();
             assert!((s.total_volume - 0.01).abs() < 1e-9, "{mode:?}: {}", s.total_volume);
             let orders =
-                build_setup_orders(&geom, "EURUSD", 1000.0, 1.0, 0.00001, 0.01, 50.0, 0.01, 1.1010)
+                build_setup_orders(&geom, "EURUSD", 1000.0, 1.0, 0.00001, 0.01, 50.0, 0.01, 1.1010, false)
                     .unwrap();
             assert!((orders[0].volume - 0.01).abs() < 1e-9);
         }

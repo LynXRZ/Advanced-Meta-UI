@@ -1,8 +1,8 @@
 use eframe::egui::{self, RichText};
 
 use crate::drawings::{
-    build_setup_orders, trade_setup_summary, DrawingGeometry, DrawingTool, PlannedOrder, RiskMode,
-    SetupOrderType, TfRange, TimeframeVisibility, ToolDrawingDefaults,
+    build_setup_orders, is_on_last_candle, trade_setup_summary, DrawingGeometry, DrawingTool,
+    PlannedOrder, RiskMode, SetupOrderType, TfRange, TimeframeVisibility, ToolDrawingDefaults,
 };
 use crate::i18n::{
     add_alarm_at_label, arm_alarm_label, delete_alarm_label, drawing_tool_label, pause_alarm_label,
@@ -18,6 +18,7 @@ pub(crate) fn show_chart_context_menu(
     state: &mut ChartState,
     params: &ChartParams<'_>,
     hovered_alarm: Option<AlarmDragState>,
+    hovered_trade: Option<super::TradeDragState>,
     hover_price: Option<f64>,
     hovered_setup: Option<u64>,
     out: &mut ChartOutput,
@@ -106,6 +107,28 @@ pub(crate) fn show_chart_context_menu(
                 }
                 return;
             }
+        }
+        if let Some(td) = hovered_trade {
+            let lbl = if td.is_order {
+                match lang {
+                    Language::English => format!("Close Order #{}", td.ticket),
+                    Language::Turkish => format!("Emri Kapat #{}", td.ticket),
+                }
+            } else {
+                match lang {
+                    Language::English => format!("Close Trade #{}", td.ticket),
+                    Language::Turkish => format!("İşlemi Kapat #{}", td.ticket),
+                }
+            };
+            if ui.button(lbl).clicked() {
+                if td.is_order {
+                    out.cancel_order = Some(td.ticket);
+                } else {
+                    out.close_position = Some(td.ticket);
+                }
+                ui.close();
+            }
+            return;
         }
         if let Some(al) = hovered_alarm {
             let is_enabled = params
@@ -305,6 +328,7 @@ fn render_setup_editor(
         let before = summarize(&d.geometry);
         let DrawingGeometry::TradeSetup {
             is_long,
+            entry_time,
             entry_price,
             sl_price,
             tp_price,
@@ -316,6 +340,11 @@ fn render_setup_editor(
         else {
             return false;
         };
+        let on_last_candle = is_on_last_candle(
+            *entry_time,
+            params.bars.last().map(|b| b.time),
+            params.timeframe.seconds(),
+        );
 
         ui.horizontal(|ui| {
             let (side, fill) = if *is_long {
@@ -360,7 +389,9 @@ fn render_setup_editor(
                                 *order_type = kind;
                                 order_type_changed_to = Some(kind);
                             }
-                            if kind == SetupOrderType::Market {
+                            if kind == SetupOrderType::Market
+                                || (kind == SetupOrderType::Auto && on_last_candle)
+                            {
                                 if let Some(p) = params
                                     .latest_tick
                                     .map(|t| if *is_long { t.ask } else { t.bid })
@@ -543,8 +574,10 @@ fn render_setup_editor(
                 ui.end_row();
 
                 ui.label(m.entry_label);
+                let is_market_entry = *order_type == SetupOrderType::Market
+                    || (*order_type == SetupOrderType::Auto && on_last_candle);
                 ui.add_enabled(
-                    *order_type != SetupOrderType::Market,
+                    !is_market_entry,
                     egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits),
                 );
                 ui.end_row();
@@ -667,13 +700,18 @@ fn render_setup_editor(
     if place {
         let mut placed_any = false;
         if let Some(d) = state.drawings.drawings_for(params.symbol).iter().find(|d| d.id == setup_id) {
-            if let DrawingGeometry::TradeSetup { is_long, .. } = &d.geometry {
+            if let DrawingGeometry::TradeSetup { is_long, entry_time, .. } = &d.geometry {
                 let current_price = params
                     .latest_tick
                     .map(|t| if *is_long { t.ask } else { t.bid })
                     .filter(|p| *p > 0.0)
                     .or_else(|| params.bars.last().map(|b| b.close))
                     .unwrap_or(0.0);
+                let on_last_candle = is_on_last_candle(
+                    *entry_time,
+                    params.bars.last().map(|b| b.time),
+                    params.timeframe.seconds(),
+                );
                 if let Some(orders) = build_setup_orders(
                     &d.geometry,
                     params.symbol,
@@ -684,6 +722,7 @@ fn render_setup_editor(
                     params.setup_volume_max,
                     params.setup_volume_step,
                     current_price,
+                    on_last_candle,
                 ) {
                     out.place_setup_orders.extend(orders);
                     placed_any = true;

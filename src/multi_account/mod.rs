@@ -776,6 +776,104 @@ fn run_multi_loop(
                     force_poll = true;
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
                 }
+                MultiCommand::PartialClosePositionAll {
+                    primary_exe,
+                    primary_ticket,
+                    close_fraction,
+                    sync_linked,
+                } => {
+                    let frac = close_fraction.clamp(0.0, 1.0);
+                    let targets = find_linked_positions(
+                        &pipes,
+                        &comment_links,
+                        &primary_exe,
+                        primary_ticket as i64,
+                        "",
+                        sync_linked,
+                    );
+                    let mut logs = if sync_linked {
+                        skipped_follower_logs(&pipes, &sync_cfg, &comment_links, &primary_exe, &targets)
+                    } else {
+                        Vec::new()
+                    };
+                    let mut to_close: Vec<(usize, AnyMt5Client, String, i64, String, i32, f64)> = Vec::new();
+                    for t in targets {
+                        if let Some(idx) = pipes
+                            .iter()
+                            .position(|p| p.info.exe_path.eq_ignore_ascii_case(&t.exe_path))
+                        {
+                            let pos_match = pipes[idx]
+                                .state
+                                .positions
+                                .iter()
+                                .find(|p| p.ticket == t.ticket)
+                                .cloned();
+                            if let (Some(pm), Some(client)) = (pos_match, pipes[idx].client.take()) {
+                                to_close.push((
+                                    idx,
+                                    client,
+                                    pipes[idx].state.label.clone(),
+                                    pm.ticket,
+                                    pm.symbol,
+                                    pm.pos_type,
+                                    pm.volume,
+                                ));
+                            }
+                        }
+                    }
+                    let results: Vec<(usize, AnyMt5Client, String, String, PipeTradeResult)> =
+                        thread::scope(|s| {
+                            let mut handles = Vec::new();
+                            for (idx, mut client, lbl, ticket, sym, pos_type, vol) in to_close {
+                                handles.push(s.spawn(move || {
+                                    let close_vol = if frac >= 1.0 - 1e-6 {
+                                        vol
+                                    } else if let Ok(info) = client.symbol_info(&sym) {
+                                        let raw = vol * frac;
+                                        let nv = crate::mt5_pipe::normalize_lot(
+                                            raw,
+                                            info.volume_min,
+                                            info.volume_max,
+                                            info.volume_step,
+                                        );
+                                        if nv >= vol - 1e-9 || (vol - nv) < (info.volume_min - 1e-9) {
+                                            vol
+                                        } else {
+                                            nv
+                                        }
+                                    } else {
+                                        vol * frac
+                                    };
+                                    let res = client.close_position(
+                                        ticket,
+                                        &sym,
+                                        pos_type,
+                                        close_vol,
+                                        30,
+                                        MAGIC_MULTI_TRADER,
+                                    );
+                                    (idx, client, lbl, sym, res)
+                                }));
+                            }
+                            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                        });
+                    for (idx, client, lbl, sym, res) in results {
+                        pipes[idx].client = Some(client);
+                        logs.push(AccountExecLog {
+                            label: lbl,
+                            ok: res.ok,
+                            message: format_trade_msg("Partial Close", &sym, None, &res),
+                        });
+                    }
+                    if !logs.is_empty() {
+                        let _ = event_tx.send(MultiEvent::BatchLog {
+                            title: format!("Sync Partial Close #{primary_ticket}"),
+                            results: logs,
+                        });
+                    }
+                    force_poll = true;
+                    fast_poll_until = Instant::now() + Duration::from_secs(2);
+                }
                 MultiCommand::CancelOrderAll {
                     primary_exe,
                     primary_ticket,

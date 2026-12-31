@@ -154,7 +154,7 @@ pub fn render_chart(
                 out.refresh_chart = true;
             }
         }
-        show_chart_context_menu(&response, state, &params, None, None, None, &mut out);
+        show_chart_context_menu(&response, state, &params, None, None, None, None, &mut out);
         return out;
     }
 
@@ -358,6 +358,7 @@ pub fn render_chart(
             .filter(|(p, _)| plot_rect.contains(*p))
             .map(|(p, xf)| round_price(xf.y_to_price(p.y), params.digits));
         state.context_menu_alarm = hovered_alarm_line;
+        state.context_menu_trade = hovered_trade_line;
         state.context_menu_setup = right_clicked_setup;
     }
 
@@ -390,20 +391,28 @@ pub fn render_chart(
         None
     };
 
-    // Middle-click deletes the hovered drawing under the cursor.
-    if !chord && response.clicked_by(egui::PointerButton::Middle) && state.drawings.show_drawings {
-        if let (Some(p), Some(xf)) = (hover_pos, prev_xf.as_ref()) {
-            if plot_rect.contains(p) {
-                let vis = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
-                if let Some((id, _)) = hit_test_drawings(p, &vis, state.drawings.selected_id, xf) {
-                    if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
-                        list.retain(|d| d.id != id);
-                    }
-                    if state.drawings.selected_id == Some(id) {
-                        state.drawings.selected_id = None;
-                    }
-                    if state.drawings.active_drag.as_ref().is_some_and(|d| d.id == id) {
-                        state.drawings.active_drag = None;
+    // Middle-click closes/cancels a hovered trade/order, or deletes a hovered drawing.
+    if !chord && response.clicked_by(egui::PointerButton::Middle) {
+        if let Some(td) = hovered_trade_line {
+            if td.is_order {
+                out.cancel_order = Some(td.ticket);
+            } else {
+                out.close_position = Some(td.ticket);
+            }
+        } else if state.drawings.show_drawings {
+            if let (Some(p), Some(xf)) = (hover_pos, prev_xf.as_ref()) {
+                if plot_rect.contains(p) {
+                    let vis = state.drawings.visible_drawings_for_tf(params.symbol, params.timeframe);
+                    if let Some((id, _)) = hit_test_drawings(p, &vis, state.drawings.selected_id, xf) {
+                        if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
+                            list.retain(|d| d.id != id);
+                        }
+                        if state.drawings.selected_id == Some(id) {
+                            state.drawings.selected_id = None;
+                        }
+                        if state.drawings.active_drag.as_ref().is_some_and(|d| d.id == id) {
+                            state.drawings.active_drag = None;
+                        }
                     }
                 }
             }
@@ -552,7 +561,15 @@ pub fn render_chart(
                             .filter(|p| *p > 0.0)
                             .or_else(|| params.bars.last().map(|b| b.close))
                             .unwrap_or(pt.price);
-                        let entry_price = if order_type == crate::drawings::SetupOrderType::Market {
+                        let on_last_candle = crate::drawings::is_on_last_candle(
+                            pt.time,
+                            params.bars.last().map(|b| b.time),
+                            params.timeframe.seconds(),
+                        );
+                        let entry_price = if order_type == crate::drawings::SetupOrderType::Market
+                            || (order_type == crate::drawings::SetupOrderType::Auto
+                                && on_last_candle)
+                        {
                             ladder_from_price
                         } else {
                             pt.price
@@ -973,7 +990,9 @@ pub fn render_chart(
 
     let start_idx = (left_idx_f.floor() as isize).max(0) as usize;
     let end_idx = ((right_idx_f.ceil() as isize) + 1).clamp(0, n as isize) as usize;
-    out.need_more = start_idx < 25;
+    // Preload well off-screen to the left so scrolling never hits an empty edge.
+    let preload_margin = (visible_bars_f.ceil() as usize).max(200) + 200;
+    out.need_more = start_idx < preload_margin;
 
     if start_idx >= end_idx {
         return out;
@@ -1319,16 +1338,25 @@ pub fn render_chart(
         &pal,
     );
 
-    // Keep any Market-mode TradeSetup's entry locked to the live market price.
+    // Keep any Market-mode (or Auto-on-last-candle) TradeSetup's entry locked to the live market price.
+    let last_bar_time = params.bars.last().map(|b| b.time);
+    let tf_secs = params.timeframe.seconds();
     if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
         for d in list.iter_mut() {
             if let DrawingGeometry::TradeSetup {
                 is_long,
+                entry_time,
                 entry_price,
-                order_type: crate::drawings::SetupOrderType::Market,
+                order_type,
                 ..
             } = &mut d.geometry
             {
+                let is_market = *order_type == crate::drawings::SetupOrderType::Market
+                    || (*order_type == crate::drawings::SetupOrderType::Auto
+                        && crate::drawings::is_on_last_candle(*entry_time, last_bar_time, tf_secs));
+                if !is_market {
+                    continue;
+                }
                 if let Some(p) = params
                     .latest_tick
                     .map(|t| if *is_long { t.ask } else { t.bid })
@@ -1394,18 +1422,64 @@ pub fn render_chart(
     );
     let placed_right_rects = std::cell::RefCell::new(Vec::<Rect>::new());
     let placed_left_rects = std::cell::RefCell::new(Vec::<Rect>::new());
-    let draw_tagged_line_segments = |price: f64,
-                                     border_color: Color32,
-                                     line_style: LineStyle,
-                                     thickness: f32,
-                                     segments: &[(String, Color32)]|
+    let draw_tagged_line_segments_glow = |price: f64,
+                                          border_color: Color32,
+                                          line_style: LineStyle,
+                                          thickness: f32,
+                                          glow: bool,
+                                          offscreen_tag: Option<&str>,
+                                          segments: &[(String, Color32)]|
      -> Option<Rect> {
-        if price <= 0.0 || price < min_p || price > max_p {
+        if price <= 0.0 {
+            return None;
+        }
+        if price < min_p || price > max_p {
+            if glow {
+                if let Some(tag) = offscreen_tag {
+                    let above = price > max_p;
+                    let arrow = if above { "▲" } else { "▼" };
+                    let label = format!("{arrow} {tag} {}", fmt_price(price, params.digits));
+                    let galley = plot_painter.layout_no_wrap(
+                        label,
+                        FontId::monospace(11.5),
+                        contrast_text(border_color),
+                    );
+                    let sz = galley.size() + egui::Vec2::new(10.0, 4.0);
+                    let y = if above {
+                        plot_rect.min.y + 4.0
+                    } else {
+                        plot_rect.max.y - sz.y - 4.0
+                    };
+                    let pill = Rect::from_min_size(
+                        Pos2::new((plot_rect.max.x - sz.x - 8.0).max(plot_rect.min.x + 4.0), y),
+                        sz,
+                    );
+                    plot_painter.rect_filled(pill, CornerRadius::same(4), border_color);
+                    plot_painter.galley(
+                        pill.min + egui::Vec2::new(5.0, 2.0),
+                        galley,
+                        contrast_text(border_color),
+                    );
+                }
+            }
             return None;
         }
         let y = price_to_y(price);
+        if glow {
+            plot_painter.line_segment(
+                [Pos2::new(plot_rect.min.x, y), Pos2::new(plot_rect.max.x, y)],
+                Stroke::new(thickness + 4.0, border_color.gamma_multiply(0.30)),
+            );
+        }
         let stroke = Stroke::new(thickness, border_color);
-        draw_styled_hline(&plot_painter, plot_rect.min.x, plot_rect.max.x, y, stroke, line_style);
+        draw_styled_hline(
+            &plot_painter,
+            plot_rect.min.x,
+            plot_rect.max.x,
+            y,
+            stroke,
+            if glow { LineStyle::Solid } else { line_style },
+        );
         let badge_rect = Rect::from_min_max(
             Pos2::new(plot_rect.max.x + 1.0, y - 10.0),
             Pos2::new(full_rect.max.x, y + 10.0),
@@ -1434,7 +1508,7 @@ pub fn render_chart(
         Some(pill_rect)
     };
     let draw_tagged_line = |price: f64, color: Color32, line_style: LineStyle, thickness: f32, label: String| -> Option<Rect> {
-        draw_tagged_line_segments(price, color, line_style, thickness, &[(label, color)])
+        draw_tagged_line_segments_glow(price, color, line_style, thickness, false, None, &[(label, color)])
     };
 
     let mut next_pill_hits: Vec<(Rect, TradeDragState)> = Vec::new();
@@ -1597,13 +1671,18 @@ pub fn render_chart(
                         }
                     }
                     _ => {
+                        let trade_hovered = hovered.is_some();
                         if sl > 0.0 {
-                            let sl_thick = if hovered.is_some_and(|td| td.kind == TradeDragKind::Sl) {
-                                1.8
-                            } else {
-                                1.0
-                            };
-                            if let Some(r) = draw_tagged_line(sl, sl_color, pal.sl_line_style, sl_thick, sl_label(sl, false)) {
+                            let sl_thick = if trade_hovered { 2.0 } else { 1.0 };
+                            if let Some(r) = draw_tagged_line_segments_glow(
+                                sl,
+                                sl_color,
+                                pal.sl_line_style,
+                                sl_thick,
+                                trade_hovered,
+                                Some("SL"),
+                                &[(sl_label(sl, false), sl_color)],
+                            ) {
                                 hits.push((
                                     r,
                                     TradeDragState {
@@ -1620,12 +1699,16 @@ pub fn render_chart(
                             }
                         }
                         if tp > 0.0 {
-                            let tp_thick = if hovered.is_some_and(|td| td.kind == TradeDragKind::Tp) {
-                                1.8
-                            } else {
-                                1.0
-                            };
-                            if let Some(r) = draw_tagged_line(tp, tp_color, pal.tp_line_style, tp_thick, tp_label(tp, false)) {
+                            let tp_thick = if trade_hovered { 2.0 } else { 1.0 };
+                            if let Some(r) = draw_tagged_line_segments_glow(
+                                tp,
+                                tp_color,
+                                pal.tp_line_style,
+                                tp_thick,
+                                trade_hovered,
+                                Some("TP"),
+                                &[(tp_label(tp, false), tp_color)],
+                            ) {
                                 hits.push((
                                     r,
                                     TradeDragState {
@@ -1653,11 +1736,8 @@ pub fn render_chart(
             let hovered = hovered_trade_line.filter(|td| !td.is_order && td.ticket == pos.ticket);
 
             let c = if pos.side == "BUY" { pal.entry_buy_line } else { pal.entry_sell_line };
-            let entry_thick = if hovered.is_some_and(|td| td.kind == TradeDragKind::FromEntry) {
-                2.0
-            } else {
-                1.0
-            };
+            let trade_hovered = hovered.is_some();
+            let entry_thick = if trade_hovered { 2.0 } else { 1.0 };
             let pos_segments = format_position_line_segments(
                 pos,
                 params.hide_sensitive_info,
@@ -1665,11 +1745,13 @@ pub fn render_chart(
                 pal.ok_fg,
                 pal.err_fg,
             );
-            if let Some(r) = draw_tagged_line_segments(
+            if let Some(r) = draw_tagged_line_segments_glow(
                 pos.open_price,
                 c,
                 pal.entry_line_style,
                 entry_thick,
+                trade_hovered,
+                None,
                 &pos_segments,
             ) {
                 next_pill_hits.push((
@@ -1704,17 +1786,17 @@ pub fn render_chart(
             }
             let active_drag = state.trade_drag.filter(|td| td.is_order && td.ticket == ord.ticket);
             let hovered = hovered_trade_line.filter(|td| td.is_order && td.ticket == ord.ticket);
-            let entry_thick = if hovered.is_some_and(|td| td.kind == TradeDragKind::FromEntry) {
-                2.0
-            } else {
-                1.0
-            };
-            if let Some(r) = draw_tagged_line(
+            let trade_hovered = hovered.is_some();
+            let entry_thick = if trade_hovered { 2.0 } else { 1.0 };
+            let ord_lbl = format_order_line_label(ord, params.hide_sensitive_info);
+            if let Some(r) = draw_tagged_line_segments_glow(
                 ord.price,
                 pal.pending_order,
                 pal.pending_line_style,
                 entry_thick,
-                format_order_line_label(ord, params.hide_sensitive_info),
+                trade_hovered,
+                None,
+                &[(ord_lbl, pal.pending_order)],
             ) {
                 next_pill_hits.push((
                     r,
@@ -2065,6 +2147,7 @@ pub fn render_chart(
             state,
             &params,
             state.context_menu_alarm,
+            state.context_menu_trade,
             state.context_menu_price,
             state.context_menu_setup,
             &mut out,

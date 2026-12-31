@@ -862,7 +862,7 @@ impl DirectMt5Client {
     #[cfg(windows)]
     pub fn connect_existing(terminal_path: &str, role: &str, timeout_ms: u64) -> Result<Self, String> {
         use windows_sys::Win32::Foundation::{GetLastError, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
         use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 
         let pipe_name = resolve_mt5_pipe_name(terminal_path)?;
@@ -880,7 +880,7 @@ impl DirectMt5Client {
                     0,
                     std::ptr::null(),
                     OPEN_EXISTING,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     std::ptr::null_mut(),
                 );
                 if h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY {
@@ -963,25 +963,85 @@ impl DirectMt5Client {
     }
 
     #[cfg(windows)]
-    fn write_all_pipe(handle: windows_sys::Win32::Foundation::HANDLE, mut data: &[u8]) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::GetLastError;
+    fn write_all_pipe(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        mut data: &[u8],
+        write_timeout: Option<std::time::Duration>,
+    ) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
+        };
         use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        struct EventGuard(HANDLE);
+        impl Drop for EventGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CloseHandle(self.0); }
+                }
+            }
+        }
+
+        let timeout = write_timeout.unwrap_or(std::time::Duration::from_secs(5));
+        let deadline = std::time::Instant::now() + timeout;
+        let ev = EventGuard(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+        if ev.0.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("Pipe CreateEventW failed (Win32 error {})", err));
+        }
 
         while !data.is_empty() {
             let chunk = &data[..data.len().min(0x4000)];
             let mut written: u32 = 0;
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = ev.0;
             let ok = unsafe {
                 WriteFile(
                     handle,
                     chunk.as_ptr(),
                     chunk.len() as u32,
                     &mut written,
-                    std::ptr::null_mut(),
+                    &mut ov,
                 )
             };
-            if ok == 0 || written == 0 {
+            if ok == 0 {
                 let err = unsafe { GetLastError() };
-                return Err(format!("Pipe WriteFile failed (Win32 error {})", err));
+                if err != ERROR_IO_PENDING {
+                    return Err(format!("Pipe WriteFile failed (Win32 error {})", err));
+                }
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    unsafe {
+                        CancelIoEx(handle, &ov);
+                        let _ = GetOverlappedResult(handle, &ov, &mut written, 1);
+                    }
+                    return Err(format!(
+                        "Pipe write timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                let wait_ms = rem.as_millis().clamp(1, u32::MAX as u128) as u32;
+                let w = unsafe { WaitForSingleObject(ev.0, wait_ms) };
+                if w != WAIT_OBJECT_0 {
+                    unsafe {
+                        CancelIoEx(handle, &ov);
+                        let _ = GetOverlappedResult(handle, &ov, &mut written, 1);
+                    }
+                    return Err(format!(
+                        "Pipe write timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                let gor = unsafe { GetOverlappedResult(handle, &ov, &mut written, 0) };
+                if gor == 0 {
+                    let gerr = unsafe { GetLastError() };
+                    return Err(format!("Pipe WriteFile failed (Win32 error {})", gerr));
+                }
+            }
+            if written == 0 {
+                return Err("Pipe WriteFile wrote 0 bytes".to_string());
             }
             data = &data[written as usize..];
         }
@@ -998,61 +1058,94 @@ impl DirectMt5Client {
         dst: &mut [u8],
         read_timeout: Option<std::time::Duration>,
     ) -> Result<(), String> {
-        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
+        };
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
-        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-        let deadline = read_timeout.map(|d| std::time::Instant::now() + d);
-        let mut offset = 0usize;
-        while offset < dst.len() {
-            if let Some(dl) = deadline {
-                loop {
-                    let mut avail: u32 = 0;
-                    let peek_ok = unsafe {
-                        PeekNamedPipe(
-                            handle,
-                            std::ptr::null_mut(),
-                            0,
-                            std::ptr::null_mut(),
-                            &mut avail,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if peek_ok == 0 {
-                        let err = unsafe { GetLastError() };
-                        return Err(format!("Pipe PeekNamedPipe failed (Win32 error {})", err));
-                    }
-                    if avail > 0 {
-                        break;
-                    }
-                    if std::time::Instant::now() >= dl {
-                        return Err(format!(
-                            "Pipe read timed out after {}ms",
-                            read_timeout.unwrap_or_default().as_millis()
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+        struct EventGuard(HANDLE);
+        impl Drop for EventGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CloseHandle(self.0); }
                 }
             }
+        }
+
+        let deadline = read_timeout.map(|d| std::time::Instant::now() + d);
+        let ev = EventGuard(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+        if ev.0.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("Pipe CreateEventW failed (Win32 error {})", err));
+        }
+
+        let mut offset = 0usize;
+        while offset < dst.len() {
             let remain = &mut dst[offset..];
             let chunk_len = remain.len().min(0x1_0000) as u32;
             let mut read: u32 = 0;
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = ev.0;
             let ok = unsafe {
                 ReadFile(
                     handle,
                     remain.as_mut_ptr(),
                     chunk_len,
                     &mut read,
-                    std::ptr::null_mut(),
+                    &mut ov,
                 )
             };
-            if ok == 0 || read == 0 {
+            if ok == 0 {
                 let err = unsafe { GetLastError() };
-                return Err(format!("Pipe ReadFile failed (Win32 error {})", err));
+                if err != ERROR_IO_PENDING {
+                    return Err(format!("Pipe ReadFile failed (Win32 error {})", err));
+                }
+                let wait_ms = match deadline {
+                    Some(dl) => {
+                        let rem = dl.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            unsafe {
+                                CancelIoEx(handle, &ov);
+                                let _ = GetOverlappedResult(handle, &ov, &mut read, 1);
+                            }
+                            return Err(format!(
+                                "Pipe read timed out after {}ms",
+                                read_timeout.unwrap_or_default().as_millis()
+                            ));
+                        }
+                        rem.as_millis().clamp(1, u32::MAX as u128) as u32
+                    }
+                    None => u32::MAX,
+                };
+                let w = unsafe { WaitForSingleObject(ev.0, wait_ms) };
+                if w != WAIT_OBJECT_0 {
+                    unsafe {
+                        CancelIoEx(handle, &ov);
+                        let _ = GetOverlappedResult(handle, &ov, &mut read, 1);
+                    }
+                    return Err(format!(
+                        "Pipe read timed out after {}ms",
+                        read_timeout.unwrap_or_default().as_millis()
+                    ));
+                }
+                let gor = unsafe { GetOverlappedResult(handle, &ov, &mut read, 0) };
+                if gor == 0 {
+                    let gerr = unsafe { GetLastError() };
+                    return Err(format!("Pipe ReadFile failed (Win32 error {})", gerr));
+                }
+            }
+            if read == 0 {
+                return Err("Pipe ReadFile returned 0 bytes (EOF)".to_string());
             }
             offset += read as usize;
         }
         Ok(())
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.pipe.is_some()
     }
 
     #[cfg(windows)]
@@ -1067,7 +1160,7 @@ impl DirectMt5Client {
         frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
         frame.extend_from_slice(body);
 
-        if let Err(e) = Self::write_all_pipe(handle, &frame) {
+        if let Err(e) = Self::write_all_pipe(handle, &frame, self.read_timeout) {
             self.pipe = None;
             return Err(format!("[{}] {}", self.role, e));
         }
@@ -1286,7 +1379,16 @@ impl DirectMt5Client {
     }
 
     pub fn symbol_info(&mut self, symbol: &str) -> Result<PipeSymbolInfo, String> {
-        let _ = self.symbol_select(symbol, true);
+        if let Err(err) = self.symbol_select(symbol, true) {
+            if !self.is_connected() {
+                return Err(err);
+            }
+        }
+        self.symbol_info_no_select(symbol)
+    }
+
+    /// Query `CMD_SYMBOL_INFO` + `CMD_SYMBOL_TICK` without forcing `symbol_select(symbol, true)`.
+    pub fn symbol_info_no_select(&mut self, symbol: &str) -> Result<PipeSymbolInfo, String> {
         let sym_body = encode_string_arg_body(CMD_SYMBOL_INFO, symbol);
         let (rc1, st1, sym_pl) = self.exchange(&sym_body)?;
         if rc1 != CMD_SYMBOL_INFO || st1 < 0 {

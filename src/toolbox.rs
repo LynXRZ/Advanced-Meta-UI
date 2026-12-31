@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{
-    alerts_tab_label, calendar_error_line, deals_tab_label, history_totals, history_totals_masked,
+    alerts_tab_label, deals_tab_label, history_totals, history_totals_masked,
     mail_from_line, mailbox_tab_label, orders_tab_label, rate_col_header,
     trades_tab_label, value_col_header, Language,
 };
@@ -13,7 +13,7 @@ use crate::i18n::{
 use crate::i18n::{trades_account_summary, trades_account_summary_masked};
 use crate::indicators::infer_digits;
 use crate::protocol::{
-    estimate_price_pnl, format_pnl_badge, AccountPayload, CalendarItem, CodebaseItem,
+    estimate_price_pnl, format_pnl_badge, AccountPayload, CodebaseItem,
     ExposureItem, HistoryDealItem, HistoryOrderItem, NewsItem, OrderItem, PositionItem,
 };
 use crate::theme::{AppTheme, LineStyle, ThemePalette};
@@ -42,11 +42,11 @@ fn parse_inline_positive_input(raw: &str) -> Option<f64> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolboxTab {
+    #[serde(alias = "Calendar")]
     Trades,
     Exposure,
     History,
     Mailbox,
-    Calendar,
     Alerts,
     Notifications,
     Articles,
@@ -56,12 +56,11 @@ pub enum ToolboxTab {
 }
 
 impl ToolboxTab {
-    pub const ALL: [ToolboxTab; 11] = [
+    pub const ALL: [ToolboxTab; 10] = [
         ToolboxTab::Trades,
         ToolboxTab::Exposure,
         ToolboxTab::History,
         ToolboxTab::Mailbox,
-        ToolboxTab::Calendar,
         ToolboxTab::Alerts,
         ToolboxTab::Notifications,
         ToolboxTab::Articles,
@@ -77,7 +76,6 @@ impl ToolboxTab {
             ToolboxTab::Exposure => t.tab_exposure,
             ToolboxTab::History => t.tab_history,
             ToolboxTab::Mailbox => t.tab_mailbox,
-            ToolboxTab::Calendar => t.tab_calendar,
             ToolboxTab::Alerts => t.tab_alerts,
             ToolboxTab::Notifications => match lang {
                 Language::English => "Notifications",
@@ -119,10 +117,10 @@ impl AlertCondition {
     pub fn label(self, lang: Language) -> &'static str {
         let tr = lang == Language::Turkish;
         match self {
-            AlertCondition::AskOrBidGte => if tr { "Yükselince" } else { "Rises to" },
-            AlertCondition::AskOrBidLte => if tr { "Düşünce" } else { "Falls to" },
+            AlertCondition::AskOrBidGte | AlertCondition::AskOrBidLte | AlertCondition::Pending => {
+                if tr { "Kesişim" } else { "Crosses" }
+            }
             AlertCondition::SpreadRetired => if tr { "Spread (kaldırıldı)" } else { "Spread (removed)" },
-            AlertCondition::Pending => if tr { "Fiyat bekliyor:" } else { "Awaiting quote:" },
         }
     }
 
@@ -273,13 +271,13 @@ pub struct LogEntry {
 pub enum ToolboxAction {
     SelectSymbol(String),
     ClosePosition(u64),
+    PartialClosePosition { ticket: u64, volume: f64 },
     ModifyPosition { ticket: u64, sl: f64, tp: f64 },
     ModifyOrder { ticket: u64, price: f64, sl: f64, tp: f64 },
     CancelOrder(u64),
     ChangeHistoryDays(u32),
     #[allow(dead_code)]
     RefreshNews,
-    RefreshCalendar,
     RefreshCodebase,
     RefreshLogs,
     AddAlert {
@@ -303,10 +301,10 @@ pub struct ToolboxUiState {
     pub edit_price: String,
     pub edit_sl: String,
     pub edit_tp: String,
+    pub partial_close_ticket: Option<u64>,
+    pub partial_close_vol: String,
     pub history_show_orders: bool,
     pub selected_mail_id: Option<u64>,
-    pub calendar_impact: String,
-    pub calendar_currency: String,
     pub alert_symbol: String,
     pub alert_value: String,
     pub alert_note: String,
@@ -331,10 +329,10 @@ impl Default for ToolboxUiState {
             edit_price: String::new(),
             edit_sl: String::new(),
             edit_tp: String::new(),
+            partial_close_ticket: None,
+            partial_close_vol: String::new(),
             history_show_orders: false,
             selected_mail_id: None,
-            calendar_impact: "ALL".into(),
-            calendar_currency: "ALL".into(),
             alert_symbol: "EURUSD".into(),
             alert_value: String::new(),
             alert_note: String::new(),
@@ -369,9 +367,6 @@ pub struct ToolboxData<'a> {
     #[allow(dead_code)]
     pub news_loading: bool,
     pub mailbox: &'a [MailboxMessage],
-    pub calendar: &'a [CalendarItem],
-    pub calendar_error: &'a str,
-    pub calendar_loading: bool,
     pub alerts: &'a [PriceAlert],
     pub notifications: &'a [crate::app::notifications::AppNotification],
     pub symbols: &'a [String],
@@ -385,11 +380,8 @@ pub struct ToolboxData<'a> {
 }
 
 fn fmt_unix_local(ts: i64, server_offset: i64) -> String {
-    use chrono::TimeZone;
     let utc_ts = ts - server_offset;
-    chrono::Local
-        .timestamp_opt(utc_ts, 0)
-        .earliest()
+    crate::config::ts_in_app_tz(utc_ts)
         .map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
         .or_else(|| {
             DateTime::from_timestamp(utc_ts, 0).map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
@@ -489,6 +481,52 @@ pub enum ToolboxPanelAction {
     Hide,
 }
 
+/// Compact pill toggle switch used for alarm active/passive state.
+pub fn alarm_pill_toggle(
+    ui: &mut egui::Ui,
+    on: bool,
+    ok_fg: Color32,
+    muted_fg: Color32,
+) -> egui::Response {
+    let desired_size = egui::vec2(28.0, 15.0);
+    let (rect, resp) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let anim = ui.ctx().animate_bool_responsive(resp.id, on);
+    let radius = rect.height() * 0.5;
+    let visuals = ui.visuals();
+    let track_bg = if on {
+        ok_fg
+    } else if resp.hovered() {
+        visuals.widgets.hovered.bg_fill
+    } else {
+        visuals.widgets.inactive.bg_fill
+    };
+    let border_col = if on {
+        ok_fg
+    } else if resp.hovered() {
+        visuals.selection.stroke.color
+    } else {
+        muted_fg
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(radius.round() as u8),
+        track_bg,
+        egui::Stroke::new(1.1, border_col),
+        egui::StrokeKind::Inside,
+    );
+    let knob_r = radius - 2.5;
+    let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), anim);
+    ui.painter().circle_filled(
+        egui::pos2(knob_x, rect.center().y),
+        knob_r,
+        Color32::WHITE,
+    );
+    resp
+}
+
 pub fn render_toolbox(
     ui: &mut egui::Ui,
     state: &mut ToolboxUiState,
@@ -506,6 +544,7 @@ pub fn render_toolbox(
     egui::Sides::new().shrink_left().show(
         ui,
         |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
             ui.horizontal_wrapped(|ui| {
                 for tab in ToolboxTab::ALL {
                     let mut label = tab.label(lang).to_string();
@@ -522,7 +561,11 @@ pub fn render_toolbox(
                         }
                     }
                     let selected = !minimized && state.active_tab == tab;
-                    if ui.selectable_label(selected, label).clicked() {
+                    if ui
+                        .selectable_label(selected, label)
+                        .on_hover_cursor(egui::CursorIcon::Default)
+                        .clicked()
+                    {
                         state.active_tab = tab;
                         *on_tab_change = Some(tab);
                     }
@@ -565,7 +608,6 @@ pub fn render_toolbox(
         ToolboxTab::Exposure => render_exposure(ui, state, &data),
         ToolboxTab::History => render_history(ui, state, &data, &mut actions),
         ToolboxTab::Mailbox => render_mailbox(ui, state, &data, &mut actions),
-        ToolboxTab::Calendar => render_calendar(ui, state, &data, &mut actions),
         ToolboxTab::Alerts => render_alerts(ui, state, &data, &mut actions),
         ToolboxTab::Notifications => render_notifications_tab(ui, &data, &mut actions, lang),
         ToolboxTab::Articles => render_articles(ui, state, lang),
@@ -843,13 +885,15 @@ fn render_trades(
         TableCol { title: t.col_tp, default_w: 136.0, min_w: 58.0 },
         TableCol { title: t.col_swap, default_w: 64.0, min_w: 42.0 },
         TableCol { title: t.col_profit, default_w: 80.0, min_w: 48.0 },
-        TableCol { title: t.col_actions, default_w: 124.0, min_w: 76.0 },
+        TableCol { title: t.col_actions, default_w: 170.0, min_w: 76.0 },
     ];
 
     let editing_ticket = &mut state.editing_ticket;
     let edit_price = &mut state.edit_price;
     let edit_sl = &mut state.edit_sl;
     let edit_tp = &mut state.edit_tp;
+    let partial_close_ticket = &mut state.partial_close_ticket;
+    let partial_close_vol = &mut state.partial_close_vol;
 
     render_bordered_table(
         ui,
@@ -974,11 +1018,43 @@ fn render_trades(
                             if ui.small_button(t.btn_cancel).clicked() {
                                 *editing_ticket = None;
                             }
+                        } else if *partial_close_ticket == Some(pos.ticket) {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(partial_close_vol)
+                                    .desired_width(48.0)
+                                    .hint_text("Lot"),
+                            );
+                            let parsed = partial_close_vol
+                                .trim()
+                                .replace(',', ".")
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|&v| v.is_finite() && v > 0.0 && v <= pos.volume + 1e-9);
+                            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || ui.add_enabled(parsed.is_some(), egui::Button::new(t.btn_close).small()).clicked();
+                            if submit {
+                                if let Some(vol) = parsed {
+                                    actions.push(ToolboxAction::PartialClosePosition {
+                                        ticket: pos.ticket,
+                                        volume: vol.min(pos.volume),
+                                    });
+                                    *partial_close_ticket = None;
+                                }
+                            }
+                            if ui.small_button(t.btn_cancel).clicked() {
+                                *partial_close_ticket = None;
+                            }
                         } else {
                             if ui.small_button(t.btn_edit).clicked() {
+                                *partial_close_ticket = None;
                                 *editing_ticket = Some(pos.ticket);
                                 *edit_sl = if pos.sl > 0.0 { format!("{:.d$}", pos.sl) } else { "0".into() };
                                 *edit_tp = if pos.tp > 0.0 { format!("{:.d$}", pos.tp) } else { "0".into() };
+                            }
+                            if ui.small_button(t.btn_partial_close).clicked() {
+                                *editing_ticket = None;
+                                *partial_close_ticket = Some(pos.ticket);
+                                *partial_close_vol = format!("{:.2}", (pos.volume * 0.5).max(0.01).min(pos.volume));
                             }
                             if ui.small_button(t.btn_close).clicked() {
                                 actions.push(ToolboxAction::ClosePosition(pos.ticket));
@@ -1534,96 +1610,6 @@ fn render_mailbox(
     });
 }
 
-fn render_calendar(
-    ui: &mut egui::Ui,
-    state: &mut ToolboxUiState,
-    data: &ToolboxData<'_>,
-    actions: &mut Vec<ToolboxAction>,
-) {
-    let lang = data.lang;
-    let t = &lang.strings().toolbox;
-    ui.horizontal_wrapped(|ui| {
-        for imp in ["ALL", "HIGH", "MEDIUM", "LOW"] {
-            if ui.selectable_label(state.calendar_impact == imp, imp).clicked() {
-                state.calendar_impact = imp.into();
-            }
-        }
-        ui.separator();
-        ui.label(t.currency_label);
-        ui.add(egui::TextEdit::singleline(&mut state.calendar_currency).desired_width(60.0));
-        if ui.button(if data.calendar_loading { t.loading_label } else { t.refresh_calendar_btn }).clicked() {
-            actions.push(ToolboxAction::RefreshCalendar);
-        }
-    });
-    ui.separator();
-    let pal = ThemePalette::for_theme(if ui.visuals().dark_mode {
-        AppTheme::Dark
-    } else {
-        AppTheme::Light
-    });
-    if !data.calendar_error.is_empty() {
-        ui.colored_label(pal.err_fg, calendar_error_line(lang, data.calendar_error));
-        return;
-    }
-    let cur_filter = state.calendar_currency.trim().to_uppercase();
-    let filtered: Vec<&CalendarItem> = data
-        .calendar
-        .iter()
-        .filter(|ev| {
-            (state.calendar_impact == "ALL" || ev.impact.to_uppercase() == state.calendar_impact)
-                && (cur_filter == "ALL"
-                    || cur_filter.is_empty()
-                    || ev.country.to_uppercase() == cur_filter)
-        })
-        .collect();
-    let cols: [TableCol<'_>; 6] = [
-        TableCol { title: t.col_date, default_w: 145.0, min_w: 70.0 },
-        TableCol { title: t.col_currency, default_w: 76.0, min_w: 44.0 },
-        TableCol { title: t.col_impact, default_w: 76.0, min_w: 44.0 },
-        TableCol { title: t.col_event, default_w: 320.0, min_w: 100.0 },
-        TableCol { title: t.col_forecast, default_w: 88.0, min_w: 50.0 },
-        TableCol { title: t.col_previous, default_w: 88.0, min_w: 50.0 },
-    ];
-    render_bordered_table(
-        ui,
-        &mut state.col_widths,
-        "cal_grid",
-        &cols,
-        filtered.len(),
-        Some(t.calendar_empty),
-        0.0,
-        |ui, row_i, col_i| {
-            let ev = filtered[row_i];
-            match col_i {
-                0 => {
-                    ui.monospace(&ev.date);
-                }
-                1 => {
-                    ui.strong(&ev.country);
-                }
-                2 => {
-                    let imp_col = match ev.impact.to_lowercase().as_str() {
-                        "high" => pal.err_fg,
-                        "medium" => pal.warn_fg,
-                        _ => pal.muted_fg,
-                    };
-                    ui.colored_label(imp_col, &ev.impact);
-                }
-                3 => {
-                    ui.label(&ev.title);
-                }
-                4 => {
-                    ui.monospace(if ev.forecast.is_empty() { "—" } else { &ev.forecast });
-                }
-                5 => {
-                    ui.monospace(if ev.previous.is_empty() { "—" } else { &ev.previous });
-                }
-                _ => {}
-            }
-        },
-    );
-}
-
 fn render_alerts(
     ui: &mut egui::Ui,
     state: &mut ToolboxUiState,
@@ -1660,6 +1646,7 @@ fn render_alerts(
     });
     ui.separator();
 
+    let pal = table_palette(ui);
     let cols: [TableCol<'_>; 8] = [
         TableCol { title: t.col_state, default_w: 74.0, min_w: 50.0 },
         TableCol { title: t.col_symbol, default_w: 84.0, min_w: 48.0 },
@@ -1682,7 +1669,11 @@ fn render_alerts(
             let a = &data.alerts[row_i];
             match col_i {
                 0 => {
-                    if ui.small_button(if a.enabled { a_s.armed_label } else { a_s.paused_label }).clicked() {
+                    let tip = if a.enabled { a_s.armed_label } else { a_s.paused_label };
+                    if alarm_pill_toggle(ui, a.enabled, pal.ok_fg, pal.muted_fg)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
                         actions.push(ToolboxAction::ToggleAlert(a.id));
                     }
                 }
@@ -2077,9 +2068,6 @@ mod tests {
                                     news_error: "",
                                     news_loading: false,
                                     mailbox: &[],
-                                    calendar: &[],
-                                    calendar_error: "",
-                                    calendar_loading: false,
                                     alerts: &[],
                                     notifications: &[],
                                     symbols: &[],
