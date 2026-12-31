@@ -287,16 +287,49 @@ impl AdvancedMetaApp {
     }
 
     fn reject_order_without_sl(&mut self, symbol: String) {
-        let (title, reason) = match self.language {
-            crate::i18n::Language::English => (
+        let (title, reason) = self.language.pick([
+            (
                 "Order Blocked — Stop-Loss Required",
-                format!("Order blocked ({symbol}): Guardian requires a stop-loss to check the daily risk limit."),
+                "Order blocked ({}): Guardian requires a stop-loss to check the daily risk limit.",
             ),
-            crate::i18n::Language::Turkish => (
+            (
                 "Emir Engellendi — Stop-Loss Zorunlu",
-                format!("Emir engellendi ({symbol}): Guardian günlük risk limitini kontrol etmek için stop-loss istiyor."),
+                "Emir engellendi ({}): Guardian günlük risk limitini kontrol etmek için stop-loss istiyor.",
             ),
-        };
+            (
+                "Order blockiert — Stop-Loss erforderlich",
+                "Order blockiert ({}): Guardian benötigt einen Stop-Loss, um das Tagesrisikolimit zu prüfen.",
+            ),
+            (
+                "Ordre bloqué — Stop Loss requis",
+                "Ordre bloqué ({}) : Guardian exige un Stop Loss pour vérifier la limite de risque quotidienne.",
+            ),
+            (
+                "Orden bloqueada — Stop Loss obligatorio",
+                "Orden bloqueada ({}): Guardian requiere un Stop Loss para comprobar el límite de riesgo diario.",
+            ),
+            (
+                "Ordine bloccato — Stop Loss obbligatorio",
+                "Ordine bloccato ({}): Guardian richiede uno Stop Loss per verificare il limite di rischio giornaliero.",
+            ),
+            (
+                "Ordem bloqueada — Stop Loss obrigatório",
+                "Ordem bloqueada ({}): o Guardian exige um Stop Loss para verificar o limite de risco diário.",
+            ),
+            (
+                "ऑर्डर अवरुद्ध — स्टॉप लॉस आवश्यक",
+                "ऑर्डर अवरुद्ध ({}): दैनिक जोखिम सीमा जाँचने के लिए Guardian को स्टॉप लॉस चाहिए।",
+            ),
+            (
+                "Ордер заблокирован — нужен стоп-лосс",
+                "Ордер заблокирован ({}): Guardian требует стоп-лосс для проверки дневного лимита риска.",
+            ),
+            (
+                "آرڈر بلاک — اسٹاپ لاس لازمی ہے",
+                "آرڈر بلاک ({}): روزانہ رسک کی حد جانچنے کے لیے Guardian کو اسٹاپ لاس درکار ہے۔",
+            ),
+        ]);
+        let reason = reason.replace("{}", &symbol);
         self.guardian_reject(symbol, title, reason);
     }
 
@@ -332,10 +365,18 @@ impl AdvancedMetaApp {
         else {
             return true;
         };
-        let title = match self.language {
-            crate::i18n::Language::English => "Setup Blocked — Max Risk Exceeded",
-            crate::i18n::Language::Turkish => "Kurulum Engellendi — Maks. Risk Aşıldı",
-        };
+        let title = self.language.pick([
+            "Setup Blocked — Max Risk Exceeded",
+            "Kurulum Engellendi — Maks. Risk Aşıldı",
+            "Setup blockiert — Max. Risiko überschritten",
+            "Setup bloqué — risque max. dépassé",
+            "Setup bloqueado — riesgo máx. superado",
+            "Setup bloccato — rischio massimo superato",
+            "Setup bloqueado — risco máx. excedido",
+            "सेटअप अवरुद्ध — अधिकतम जोखिम पार",
+            "Сетап заблокирован — превышен макс. риск",
+            "سیٹ اپ بلاک — زیادہ سے زیادہ رسک سے تجاوز",
+        ]);
         self.guardian_reject(symbol, title, reason);
         false
     }
@@ -359,10 +400,21 @@ impl AdvancedMetaApp {
         let algo_disabled = self.accounts_with_algo_trading_disabled();
         if !algo_disabled.is_empty() {
             let tag = self.s().tags.trade;
-            let msg = format!(
-                "Order blocked — Algo Trading is disabled on: {}. Enable Algo Trading (Ctrl+E) in MT5.",
-                algo_disabled.join(", ")
-            );
+            let msg = self
+                .language
+                .pick([
+                    "Order blocked — Algo Trading is disabled on: {}. Enable Algo Trading (Ctrl+E) in MT5.",
+                    "Emir engellendi — şu hesaplarda Algo Trading kapalı: {}. MT5'te Algo Trading'i açın (Ctrl+E).",
+                    "Order blockiert — Algo-Trading ist deaktiviert bei: {}. Algo-Trading (Strg+E) in MT5 aktivieren.",
+                    "Ordre bloqué — le trading algorithmique est désactivé sur : {}. Activez-le (Ctrl+E) dans MT5.",
+                    "Orden bloqueada — el trading algorítmico está desactivado en: {}. Actívalo (Ctrl+E) en MT5.",
+                    "Ordine bloccato — il trading algoritmico è disattivato su: {}. Attivalo (Ctrl+E) in MT5.",
+                    "Ordem bloqueada — a negociação algorítmica está desativada em: {}. Ative-a (Ctrl+E) no MT5.",
+                    "ऑर्डर अवरुद्ध — इन पर एल्गो ट्रेडिंग बंद है: {}। MT5 में एल्गो ट्रेडिंग (Ctrl+E) चालू करें।",
+                    "Ордер заблокирован — алготрейдинг отключён на: {}. Включите алготрейдинг (Ctrl+E) в MT5.",
+                    "آرڈر بلاک — ان پر الگو ٹریڈنگ بند ہے: {}۔ MT5 میں الگو ٹریڈنگ (Ctrl+E) فعال کریں۔",
+                ])
+                .replace("{}", &algo_disabled.join(", "));
             self.push_log(tag, msg.clone(), false, true);
             self.notify(
                 super::notifications::NotificationKind::Trade,
@@ -380,10 +432,18 @@ impl AdvancedMetaApp {
 
         if let Some(reason) = self.guardian_block_reason_for_targets(&target_exes) {
             let tag = self.s().tags.guardian;
-            let title = match self.language {
-                crate::i18n::Language::English => "Order Cancelled — Guardian Limit",
-                crate::i18n::Language::Turkish => "Emir İptal Edildi — Guardian Limiti",
-            };
+            let title = self.language.pick([
+                "Order Cancelled — Guardian Limit",
+                "Emir İptal Edildi — Guardian Limiti",
+                "Order storniert — Guardian-Limit",
+                "Ordre annulé — limite Guardian",
+                "Orden cancelada — límite de Guardian",
+                "Ordine annullato — limite Guardian",
+                "Ordem cancelada — limite do Guardian",
+                "ऑर्डर रद्द — Guardian सीमा",
+                "Ордер отменён — лимит Guardian",
+                "آرڈر منسوخ — Guardian کی حد",
+            ]);
             self.push_log(tag, reason.clone(), false, true);
             self.notify(
                 super::notifications::NotificationKind::Guardian,
@@ -418,10 +478,18 @@ impl AdvancedMetaApp {
                 &target_exes,
             ) {
                 let tag = self.s().tags.guardian;
-                let title = match self.language {
-                    crate::i18n::Language::English => "Order Blocked — Max Risk Exceeded",
-                    crate::i18n::Language::Turkish => "Emir Engellendi — Maks. Risk Aşıldı",
-                };
+                let title = self.language.pick([
+                    "Order Blocked — Max Risk Exceeded",
+                    "Emir Engellendi — Maks. Risk Aşıldı",
+                    "Order blockiert — Max. Risiko überschritten",
+                    "Ordre bloqué — risque max. dépassé",
+                    "Orden bloqueada — riesgo máx. superado",
+                    "Ordine bloccato — rischio massimo superato",
+                    "Ordem bloqueada — risco máx. excedido",
+                    "ऑर्डर अवरुद्ध — अधिकतम जोखिम पार",
+                    "Ордер заблокирован — превышен макс. риск",
+                    "آرڈر بلاک — زیادہ سے زیادہ رسک سے تجاوز",
+                ]);
                 self.push_log(tag, reason.clone(), false, true);
                 self.notify(
                     super::notifications::NotificationKind::Guardian,
@@ -441,14 +509,21 @@ impl AdvancedMetaApp {
                 && (tv <= 0.0 || ts <= 0.0 || entry_est <= 0.0)
             {
                 let tag = self.s().tags.guardian;
-                let reason = match self.language {
-                    crate::i18n::Language::English => format!(
-                        "Order held ({order_sym}): symbol risk spec/price still loading — please retry."
-                    ),
-                    crate::i18n::Language::Turkish => format!(
-                        "Emir bekletildi ({order_sym}): sembol risk verisi/fiyatı yükleniyor — lütfen tekrar deneyin."
-                    ),
-                };
+                let reason = self
+                    .language
+                    .pick([
+                        "Order held ({}): symbol risk spec/price still loading — please retry.",
+                        "Emir bekletildi ({}): sembol risk verisi/fiyatı yükleniyor — lütfen tekrar deneyin.",
+                        "Order zurückgehalten ({}): Risikodaten/Preis des Symbols werden noch geladen — bitte erneut versuchen.",
+                        "Ordre en attente ({}) : données de risque/prix du symbole en cours de chargement — veuillez réessayer.",
+                        "Orden retenida ({}): los datos de riesgo/precio del símbolo aún se están cargando — reinténtelo.",
+                        "Ordine trattenuto ({}): dati di rischio/prezzo del simbolo in caricamento — riprovare.",
+                        "Ordem retida ({}): dados de risco/preço do símbolo ainda carregando — tente novamente.",
+                        "ऑर्डर रोका गया ({}): सिंबल का जोखिम डेटा/मूल्य अभी लोड हो रहा है — कृपया फिर कोशिश करें।",
+                        "Ордер задержан ({}): данные о риске/цене символа ещё загружаются — повторите попытку.",
+                        "آرڈر روکا گیا ({}): سمبل کا رسک ڈیٹا/قیمت ابھی لوڈ ہو رہی ہے — براہ کرم دوبارہ کوشش کریں۔",
+                    ])
+                    .replace("{}", &order_sym);
                 self.push_log(tag, reason.clone(), false, true);
                 self.notify(
                     super::notifications::NotificationKind::Guardian,
@@ -777,7 +852,7 @@ mod tests {
 
     #[test]
     fn restricted_mode_blocks_with_warning_and_unrestricted_allows() {
-        for lang in [Language::English, Language::Turkish] {
+        for lang in Language::ALL {
             let msg = restricted_block(true, lang).expect("blocked when restricted");
             assert_eq!(msg, lang.strings().settings.restricted_warning);
             assert!(restricted_block(false, lang).is_none());

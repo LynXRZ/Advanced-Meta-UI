@@ -84,10 +84,18 @@ impl AdvancedMetaApp {
         let Some(reason) = reason else {
             return true;
         };
-        let title = match self.language {
-            crate::i18n::Language::English => "Modify Blocked — Max Risk Exceeded",
-            crate::i18n::Language::Turkish => "Değişiklik Engellendi — Maks. Risk Aşıldı",
-        };
+        let title = self.language.pick([
+            "Modify Blocked — Max Risk Exceeded",
+            "Değişiklik Engellendi — Maks. Risk Aşıldı",
+            "Änderung blockiert — Max. Risiko überschritten",
+            "Modification bloquée — risque max. dépassé",
+            "Modificación bloqueada — riesgo máx. superado",
+            "Modifica bloccata — rischio massimo superato",
+            "Modificação bloqueada — risco máx. excedido",
+            "बदलाव अवरुद्ध — अधिकतम जोखिम पार",
+            "Изменение заблокировано — превышен макс. риск",
+            "تبدیلی بلاک — زیادہ سے زیادہ رسک سے تجاوز",
+        ]);
         self.guardian_reject(symbol, title, reason);
         false
     }

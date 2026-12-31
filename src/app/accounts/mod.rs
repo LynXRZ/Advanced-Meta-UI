@@ -624,22 +624,68 @@ impl AdvancedMetaApp {
         if !self.show_faster_meta_copy_warning {
             return;
         }
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
-        let (title, body, accept_lbl, cancel_lbl) = if tr {
-            (
-                "Hızlı Meta-to-Meta İşlem — CPU Uyarısı",
-                "Meta'dan Meta'ya Hızlı İşlem özelliği, MetaTrader terminallerini 100 ms yerine her 15 ms'de bir tarar.\n\nMetaTrader içinden verilen emirler daha hızlı kopyalanır ancak daha yüksek CPU tüketimine neden olabilir. Etkinleştirmek istiyor musunuz?",
-                "Kabul Et ve Etkinleştir",
-                "İptal",
-            )
-        } else {
+        let (title, body, accept_lbl, cancel_lbl) = self.language.pick([
             (
                 "Faster Meta-to-Meta Execution — CPU Warning",
                 "Faster Meta-to-Meta Execution polls your MetaTrader terminals every 15 ms instead of 100 ms.\n\nOrders placed inside MetaTrader will copy faster, but this can cause higher CPU consumption. Do you want to enable it?",
                 "Accept & Enable",
                 "Cancel",
-            )
-        };
+            ),
+            (
+                "Hızlı Meta-to-Meta İşlem — CPU Uyarısı",
+                "Meta'dan Meta'ya Hızlı İşlem özelliği, MetaTrader terminallerini 100 ms yerine her 15 ms'de bir tarar.\n\nMetaTrader içinden verilen emirler daha hızlı kopyalanır ancak daha yüksek CPU tüketimine neden olabilir. Etkinleştirmek istiyor musunuz?",
+                "Kabul Et ve Etkinleştir",
+                "İptal",
+            ),
+            (
+                "Schnelle Meta-zu-Meta-Ausführung — CPU-Warnung",
+                "Die schnelle Meta-zu-Meta-Ausführung fragt Ihre MetaTrader-Terminals alle 15 ms statt alle 100 ms ab.\n\nIn MetaTrader platzierte Orders werden schneller kopiert, was aber die CPU-Last erhöhen kann. Aktivieren?",
+                "Akzeptieren & aktivieren",
+                "Abbrechen",
+            ),
+            (
+                "Exécution Meta-à-Meta rapide — Alerte CPU",
+                "L'exécution Meta-à-Meta rapide interroge vos terminaux MetaTrader toutes les 15 ms au lieu de 100 ms.\n\nLes ordres passés dans MetaTrader seront copiés plus vite, mais la charge CPU peut augmenter. Voulez-vous l'activer ?",
+                "Accepter et activer",
+                "Annuler",
+            ),
+            (
+                "Ejecución Meta-a-Meta rápida — Aviso de CPU",
+                "La ejecución Meta-a-Meta rápida consulta sus terminales MetaTrader cada 15 ms en lugar de 100 ms.\n\nLas órdenes colocadas en MetaTrader se copiarán más rápido, pero puede aumentar el consumo de CPU. ¿Desea activarla?",
+                "Aceptar y activar",
+                "Cancelar",
+            ),
+            (
+                "Esecuzione Meta-to-Meta rapida — Avviso CPU",
+                "L'esecuzione Meta-to-Meta rapida interroga i terminali MetaTrader ogni 15 ms invece di 100 ms.\n\nGli ordini inseriti in MetaTrader verranno copiati più velocemente, ma il consumo di CPU può aumentare. Attivarla?",
+                "Accetta e attiva",
+                "Annulla",
+            ),
+            (
+                "Execução Meta-a-Meta rápida — Aviso de CPU",
+                "A execução Meta-a-Meta rápida consulta seus terminais MetaTrader a cada 15 ms em vez de 100 ms.\n\nOrdens enviadas no MetaTrader serão copiadas mais rápido, mas isso pode aumentar o uso de CPU. Deseja ativar?",
+                "Aceitar e ativar",
+                "Cancelar",
+            ),
+            (
+                "तेज़ Meta-to-Meta निष्पादन — CPU चेतावनी",
+                "तेज़ Meta-to-Meta निष्पादन आपके MetaTrader टर्मिनलों को 100 ms के बजाय हर 15 ms में जाँचता है।\n\nMetaTrader के अंदर लगाए गए ऑर्डर तेज़ी से कॉपी होंगे, लेकिन इससे CPU की खपत बढ़ सकती है। क्या आप इसे सक्षम करना चाहते हैं?",
+                "स्वीकार करें और सक्षम करें",
+                "रद्द करें",
+            ),
+            (
+                "Быстрое копирование Meta-to-Meta — нагрузка на ЦП",
+                "Быстрое копирование Meta-to-Meta опрашивает терминалы MetaTrader каждые 15 мс вместо 100 мс.\n\nОрдера, размещённые в MetaTrader, будут копироваться быстрее, но нагрузка на ЦП может возрасти. Включить?",
+                "Принять и включить",
+                "Отмена",
+            ),
+            (
+                "تیز Meta-to-Meta عمل درآمد — CPU انتباہ",
+                "تیز Meta-to-Meta عمل درآمد آپ کے MetaTrader ٹرمینلز کو 100 ms کے بجائے ہر 15 ms میں چیک کرتا ہے۔\n\nMetaTrader کے اندر لگائے گئے آرڈرز تیزی سے کاپی ہوں گے، لیکن اس سے CPU کا استعمال بڑھ سکتا ہے۔ کیا آپ اسے فعال کرنا چاہتے ہیں؟",
+                "قبول کریں اور فعال کریں",
+                "منسوخ کریں",
+            ),
+        ]);
         let mut open = true;
         let mut accepted = false;
         let mut cancelled = false;
@@ -1023,17 +1069,30 @@ impl AdvancedMetaApp {
         if self.auto_copy_enabled {
             ui.indent("ma_auto_copy_rules_indent", |ui| {
                 self.copy_trader_panel.render_auto_copy_rules(ui, lang);
-                let tr = matches!(lang, crate::i18n::Language::Turkish);
-                let faster_lbl = if tr {
-                    "Meta'dan Meta'ya Hızlı İşlem (15 ms)"
-                } else {
-                    "Faster Meta-to-Meta Execution (15 ms)"
-                };
-                let faster_tip = if tr {
-                    "MetaTrader üzerinden açılan emirleri daha hızlı kopyalamak için tarama süresini 100 ms yerine 15 ms yapar (daha yüksek CPU tüketimi)."
-                } else {
-                    "Polls MetaTrader every 15 ms instead of 100 ms for faster copy execution when placing orders inside MetaTrader (higher CPU usage)."
-                };
+                let faster_lbl = lang.pick([
+                    "Faster Meta-to-Meta Execution (15 ms)",
+                    "Meta'dan Meta'ya Hızlı İşlem (15 ms)",
+                    "Schnelle Meta-zu-Meta-Ausführung (15 ms)",
+                    "Exécution Meta-à-Meta rapide (15 ms)",
+                    "Ejecución Meta-a-Meta rápida (15 ms)",
+                    "Esecuzione Meta-to-Meta rapida (15 ms)",
+                    "Execução Meta-a-Meta rápida (15 ms)",
+                    "तेज़ Meta-to-Meta निष्पादन (15 ms)",
+                    "Быстрое копирование Meta-to-Meta (15 мс)",
+                    "تیز Meta-to-Meta عمل درآمد (15 ms)",
+                ]);
+                let faster_tip = lang.pick([
+                    "Polls MetaTrader every 15 ms instead of 100 ms for faster copy execution when placing orders inside MetaTrader (higher CPU usage).",
+                    "MetaTrader üzerinden açılan emirleri daha hızlı kopyalamak için tarama süresini 100 ms yerine 15 ms yapar (daha yüksek CPU tüketimi).",
+                    "Fragt MetaTrader alle 15 ms statt 100 ms ab, damit in MetaTrader platzierte Orders schneller kopiert werden (höhere CPU-Last).",
+                    "Interroge MetaTrader toutes les 15 ms au lieu de 100 ms pour copier plus vite les ordres passés dans MetaTrader (charge CPU plus élevée).",
+                    "Consulta MetaTrader cada 15 ms en lugar de 100 ms para copiar más rápido las órdenes colocadas en MetaTrader (mayor uso de CPU).",
+                    "Interroga MetaTrader ogni 15 ms invece di 100 ms per copiare più velocemente gli ordini inseriti in MetaTrader (maggior uso di CPU).",
+                    "Consulta o MetaTrader a cada 15 ms em vez de 100 ms para copiar mais rápido as ordens enviadas no MetaTrader (maior uso de CPU).",
+                    "MetaTrader के अंदर ऑर्डर लगाने पर तेज़ कॉपी के लिए MetaTrader को 100 ms के बजाय हर 15 ms में जाँचता है (अधिक CPU उपयोग)।",
+                    "Опрашивает MetaTrader каждые 15 мс вместо 100 мс, чтобы быстрее копировать ордера, размещённые в MetaTrader (выше нагрузка на ЦП).",
+                    "MetaTrader کے اندر آرڈر لگانے پر تیز کاپی کے لیے MetaTrader کو 100 ms کے بجائے ہر 15 ms میں چیک کرتا ہے (CPU کا زیادہ استعمال)۔",
+                ]);
                 let mut faster_checked = self.faster_meta_copy;
                 if ui
                     .checkbox(&mut faster_checked, faster_lbl)
@@ -1063,11 +1122,18 @@ impl AdvancedMetaApp {
                 }
             }
         });
-        let pm_lbl = match lang {
-            crate::i18n::Language::English => "Symbol Matching System",
-            crate::i18n::Language::Turkish => "Sembol Eşleştirme Sistemi",
-        };
-        let tr = matches!(lang, crate::i18n::Language::Turkish);
+        let pm_lbl = lang.pick([
+            "Symbol Matching System",
+            "Sembol Eşleştirme Sistemi",
+            "Symbolzuordnung",
+            "Correspondance des symboles",
+            "Emparejamiento de símbolos",
+            "Abbinamento simboli",
+            "Correspondência de símbolos",
+            "सिंबल मिलान प्रणाली",
+            "Система сопоставления символов",
+            "سمبل میچنگ سسٹم",
+        ]);
         ui.horizontal(|ui| {
             if ui.button(pm_lbl).clicked() {
                 self.pair_match_ui.open = true;
@@ -1078,11 +1144,18 @@ impl AdvancedMetaApp {
                     .pair_match_ui
                     .auto_scan_progress
                     .as_deref()
-                    .unwrap_or(if tr {
-                        "Otomatik taranıyor..."
-                    } else {
-                        "Auto-scanning..."
-                    });
+                    .unwrap_or(lang.pick([
+                        "Auto-scanning...",
+                        "Otomatik taranıyor...",
+                        "Automatische Suche...",
+                        "Analyse automatique...",
+                        "Escaneo automático...",
+                        "Scansione automatica...",
+                        "Análise automática...",
+                        "स्वतः स्कैन हो रहा है...",
+                        "Автосканирование...",
+                        "خودکار اسکین جاری ہے...",
+                    ]));
                 ui.small(RichText::new(msg).color(pal.warn_fg));
             } else {
                 let p_exe = self.primary_terminal_exe();
@@ -1119,11 +1192,21 @@ impl AdvancedMetaApp {
                         };
                         let all_ok = verified_slaves == total_slaves;
                         let col = if all_ok { pal.ok_fg } else { pal.warn_fg };
-                        let txt = if tr {
-                            format!("{verified_accts}/{total_accts} hesap doğrulandı")
-                        } else {
-                            format!("{verified_accts}/{total_accts} accounts verified")
-                        };
+                        let txt = format!(
+                            "{verified_accts}/{total_accts} {}",
+                            lang.pick([
+                                "accounts verified",
+                                "hesap doğrulandı",
+                                "Konten verifiziert",
+                                "comptes vérifiés",
+                                "cuentas verificadas",
+                                "conti verificati",
+                                "contas verificadas",
+                                "खाते सत्यापित",
+                                "счетов проверено",
+                                "اکاؤنٹس تصدیق شدہ",
+                            ])
+                        );
                         ui.small(RichText::new(txt).color(col));
                     }
                 }
@@ -1131,11 +1214,32 @@ impl AdvancedMetaApp {
         });
         ui.horizontal(|ui| {
             ui.small(s.accounts.bridge_label);
-            let tr = matches!(lang, crate::i18n::Language::Turkish);
             let (col, txt) = if self.mt5_connected {
-                (pal.ok_fg, if tr { "Çevrimiçi" } else { "Online" })
+                (pal.ok_fg, lang.pick([
+                    "Online",
+                    "Çevrimiçi",
+                    "Online",
+                    "En ligne",
+                    "En línea",
+                    "Online",
+                    "Online",
+                    "ऑनलाइन",
+                    "В сети",
+                    "آن لائن",
+                ]))
             } else {
-                (pal.err_fg, if tr { "Çevrimdışı" } else { "Offline" })
+                (pal.err_fg, lang.pick([
+                    "Offline",
+                    "Çevrimdışı",
+                    "Offline",
+                    "Hors ligne",
+                    "Sin conexión",
+                    "Offline",
+                    "Offline",
+                    "ऑफ़लाइन",
+                    "Не в сети",
+                    "آف لائن",
+                ]))
             };
             ui.colored_label(col, RichText::new(txt).strong());
         });
@@ -1335,9 +1439,31 @@ impl AdvancedMetaApp {
                                     let key = slot.exe_path.to_ascii_lowercase();
                                     let shown = self.shown_mt5_overrides.contains(&key);
                                     let btn_lbl = if shown {
-                                        if matches!(lang, crate::i18n::Language::Turkish) { "MT5 Gizle" } else { "Hide MT5" }
+                                        lang.pick([
+                                            "Hide MT5",
+                                            "MT5 Gizle",
+                                            "MT5 ausblenden",
+                                            "Masquer MT5",
+                                            "Ocultar MT5",
+                                            "Nascondi MT5",
+                                            "Ocultar MT5",
+                                            "MT5 छिपाएँ",
+                                            "Скрыть MT5",
+                                            "MT5 چھپائیں",
+                                        ])
                                     } else {
-                                        if matches!(lang, crate::i18n::Language::Turkish) { "MT5 Göster" } else { "Show MT5" }
+                                        lang.pick([
+                                            "Show MT5",
+                                            "MT5 Göster",
+                                            "MT5 anzeigen",
+                                            "Afficher MT5",
+                                            "Mostrar MT5",
+                                            "Mostra MT5",
+                                            "Mostrar MT5",
+                                            "MT5 दिखाएँ",
+                                            "Показать MT5",
+                                            "MT5 دکھائیں",
+                                        ])
                                     };
                                     if ui.small_button(btn_lbl).clicked() {
                                         toggle_mt5_vis = Some((key, !shown));

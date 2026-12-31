@@ -33,18 +33,59 @@ impl NotificationKind {
         }
     }
 
-    pub(crate) fn tag_label(&self, tr: bool) -> &'static str {
-        match (self, tr) {
-            (Self::PriceAlarm { .. }, false) => "Alarm",
-            (Self::PriceAlarm { .. }, true) => "Alarm",
-            (Self::Guardian, false) => "Guardian",
-            (Self::Guardian, true) => "Guardian",
-            (Self::Trade, false) => "Trade",
-            (Self::Trade, true) => "İşlem",
-            (Self::News, false) => "News",
-            (Self::News, true) => "Haber",
-            (Self::System, false) => "System",
-            (Self::System, true) => "Sistem",
+    pub(crate) fn tag_label(&self, lang: Language) -> &'static str {
+        match self {
+            Self::PriceAlarm { .. } => {
+                lang.pick([
+                    "Alarm",
+                    "Alarm",
+                    "Alarm",
+                    "Alarme",
+                    "Alarma",
+                    "Allarme",
+                    "Alarme",
+                    "अलार्म",
+                    "Аларм",
+                    "الارم",
+                ])
+            }
+            Self::Guardian => "Guardian",
+            Self::Trade => lang.pick([
+                "Trade",
+                "İşlem",
+                "Trade",
+                "Trade",
+                "Operación",
+                "Operazione",
+                "Operação",
+                "ट्रेड",
+                "Сделка",
+                "ٹریڈ",
+            ]),
+            Self::News => lang.pick([
+                "News",
+                "Haber",
+                "News",
+                "Actualités",
+                "Noticias",
+                "Notizie",
+                "Notícias",
+                "समाचार",
+                "Новости",
+                "خبریں",
+            ]),
+            Self::System => lang.pick([
+                "System",
+                "Sistem",
+                "System",
+                "Système",
+                "Sistema",
+                "Sistema",
+                "Sistema",
+                "सिस्टम",
+                "Система",
+                "سسٹم",
+            ]),
         }
     }
 }
@@ -215,7 +256,7 @@ impl AdvancedMetaApp {
             return;
         }
 
-        let tr = matches!(self.language, Language::Turkish);
+        let lang = self.language;
         let mut dismiss_id: Option<u64> = None;
         let mut open_sym: Option<String> = None;
 
@@ -246,21 +287,48 @@ impl AdvancedMetaApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let dismiss_lbl = match (&n.kind, tr) {
-                                            (NotificationKind::PriceAlarm { .. }, true) => {
-                                                "Durdur / Kapat"
-                                            }
-                                            (NotificationKind::PriceAlarm { .. }, false) => {
-                                                "Dismiss"
-                                            }
-                                            (_, true) => "Kapat",
-                                            (_, false) => "Dismiss",
-                                        };
+                                        let dismiss_lbl = lang.pick(match n.kind {
+                                            NotificationKind::PriceAlarm { .. } => [
+                                                "Dismiss",
+                                                "Durdur / Kapat",
+                                                "Verwerfen",
+                                                "Ignorer",
+                                                "Descartar",
+                                                "Ignora",
+                                                "Dispensar",
+                                                "खारिज करें",
+                                                "Отключить",
+                                                "برخاست کریں",
+                                            ],
+                                            _ => [
+                                                "Dismiss",
+                                                "Kapat",
+                                                "Verwerfen",
+                                                "Ignorer",
+                                                "Descartar",
+                                                "Ignora",
+                                                "Dispensar",
+                                                "खारिज करें",
+                                                "Скрыть",
+                                                "برخاست کریں",
+                                            ],
+                                        });
                                         if ui.small_button(dismiss_lbl).clicked() {
                                             dismiss_id = Some(n.id);
                                         }
                                         if let Some(sym) = &n.symbol {
-                                            let chart_lbl = if tr { "Grafik" } else { "Chart" };
+                                            let chart_lbl = lang.pick([
+                                                "Chart",
+                                                "Grafik",
+                                                "Chart",
+                                                "Graphique",
+                                                "Gráfico",
+                                                "Grafico",
+                                                "Gráfico",
+                                                "चार्ट",
+                                                "График",
+                                                "چارٹ",
+                                            ]);
                                             if ui.small_button(chart_lbl).clicked() {
                                                 open_sym = Some(sym.clone());
                                             }
@@ -293,12 +361,19 @@ impl AdvancedMetaApp {
         if !self.notifications.panel_open {
             return;
         }
-        let tr = matches!(self.language, Language::Turkish);
-        let title = if tr {
-            "Bildirim Merkezi"
-        } else {
-            "Notification Center"
-        };
+        let lang = self.language;
+        let title = lang.pick([
+            "Notification Center",
+            "Bildirim Merkezi",
+            "Benachrichtigungszentrale",
+            "Centre de notifications",
+            "Centro de notificaciones",
+            "Centro notifiche",
+            "Central de notificações",
+            "सूचना केंद्र",
+            "Центр уведомлений",
+            "اطلاعاتی مرکز",
+        ]);
         let mut open = self.notifications.panel_open;
         let mut open_sym: Option<String> = None;
         let mut stop_alarm_id: Option<u64> = None;
@@ -318,17 +393,47 @@ impl AdvancedMetaApp {
                 }
                 ui.horizontal(|ui| {
                     let unread = self.notifications.unread_count();
-                    ui.weak(if tr {
-                        format!("{} bildirim ({unread} okunmamış)", self.notifications.items.len())
-                    } else {
-                        format!("{} notifications ({unread} unread)", self.notifications.items.len())
-                    });
+                    let (total_w, unread_w) = lang.pick([
+                        ("notifications", "unread"),
+                        ("bildirim", "okunmamış"),
+                        ("Benachrichtigungen", "ungelesen"),
+                        ("notifications", "non lues"),
+                        ("notificaciones", "sin leer"),
+                        ("notifiche", "non lette"),
+                        ("notificações", "não lidas"),
+                        ("सूचनाएँ", "अपठित"),
+                        ("уведомлений", "непрочитанных"),
+                        ("اطلاعات", "غیر پڑھی"),
+                    ]);
+                    ui.weak(format!("{} {total_w} ({unread} {unread_w})", self.notifications.items.len()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let clear_lbl = if tr { "Temizle" } else { "Clear all" };
+                        let clear_lbl = lang.pick([
+                            "Clear all",
+                            "Temizle",
+                            "Alle löschen",
+                            "Tout effacer",
+                            "Borrar todo",
+                            "Cancella tutto",
+                            "Limpar tudo",
+                            "सभी साफ़ करें",
+                            "Очистить всё",
+                            "سب صاف کریں",
+                        ]);
                         if ui.small_button(clear_lbl).clicked() {
                             self.notifications.clear();
                         }
-                        let read_lbl = if tr { "Okundu" } else { "Mark all read" };
+                        let read_lbl = lang.pick([
+                            "Mark all read",
+                            "Okundu",
+                            "Alle gelesen",
+                            "Tout marquer lu",
+                            "Marcar leídas",
+                            "Segna lette",
+                            "Marcar lidas",
+                            "सभी को पढ़ा हुआ चिह्नित करें",
+                            "Прочитать все",
+                            "سب کو پڑھا ہوا نشان زد کریں",
+                        ]);
                         if ui.small_button(read_lbl).clicked() {
                             self.notifications.mark_all_read();
                         }
@@ -339,11 +444,18 @@ impl AdvancedMetaApp {
                 if self.notifications.items.is_empty() {
                     ui.add_space(24.0);
                     ui.centered_and_justified(|ui| {
-                        ui.weak(if tr {
-                            "Henüz bildirim yok."
-                        } else {
-                            "No notifications yet."
-                        });
+                        ui.weak(lang.pick([
+                            "No notifications yet.",
+                            "Henüz bildirim yok.",
+                            "Noch keine Benachrichtigungen.",
+                            "Aucune notification.",
+                            "Aún no hay notificaciones.",
+                            "Nessuna notifica.",
+                            "Nenhuma notificação ainda.",
+                            "अभी कोई सूचना नहीं।",
+                            "Уведомлений пока нет.",
+                            "ابھی کوئی اطلاع نہیں۔",
+                        ]));
                     });
                 } else {
                     egui::ScrollArea::vertical()
@@ -371,7 +483,7 @@ impl AdvancedMetaApp {
                                                 accent,
                                                 RichText::new(format!(
                                                     "[{}] {}",
-                                                    n.kind.tag_label(tr),
+                                                    n.kind.tag_label(lang),
                                                     n.title
                                                 ))
                                                 .strong()
@@ -384,8 +496,18 @@ impl AdvancedMetaApp {
                                                         RichText::new(&n.timestamp).size(11.0),
                                                     );
                                                     if let Some(sym) = &n.symbol {
-                                                        let chart_lbl =
-                                                            if tr { "Grafik" } else { "Chart" };
+                                                        let chart_lbl = lang.pick([
+                                                            "Chart",
+                                                            "Grafik",
+                                                            "Chart",
+                                                            "Graphique",
+                                                            "Gráfico",
+                                                            "Grafico",
+                                                            "Gráfico",
+                                                            "चार्ट",
+                                                            "График",
+                                                            "چارٹ",
+                                                        ]);
                                                         if ui.small_button(chart_lbl).clicked() {
                                                             open_sym = Some(sym.clone());
                                                         }
@@ -397,11 +519,18 @@ impl AdvancedMetaApp {
                                                     {
                                                         if self.worker.has_ringing_alarms()
                                                             && ui
-                                                                .small_button(if tr {
-                                                                    "Durdur"
-                                                                } else {
-                                                                    "Stop"
-                                                                })
+                                                                .small_button(lang.pick([
+                                                                    "Stop",
+                                                                    "Durdur",
+                                                                    "Stopp",
+                                                                    "Arrêter",
+                                                                    "Detener",
+                                                                    "Ferma",
+                                                                    "Parar",
+                                                                    "रोकें",
+                                                                    "Стоп",
+                                                                    "روکیں",
+                                                                ]))
                                                                 .clicked()
                                                         {
                                                             stop_alarm_id = Some(alert_id);

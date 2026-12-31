@@ -377,6 +377,14 @@ impl CopyTraderPanel {
         let lang = match app_lang {
             crate::i18n::Language::English => Language::English,
             crate::i18n::Language::Turkish => Language::Turkish,
+            crate::i18n::Language::German => Language::German,
+            crate::i18n::Language::French => Language::French,
+            crate::i18n::Language::Spanish => Language::Spanish,
+            crate::i18n::Language::Italian => Language::Italian,
+            crate::i18n::Language::Portuguese => Language::Portuguese,
+            crate::i18n::Language::Hindi => Language::Hindi,
+            crate::i18n::Language::Russian => Language::Russian,
+            crate::i18n::Language::Urdu => Language::Urdu,
         };
         if self.cfg.language != lang {
             self.cfg.language = lang;
@@ -991,7 +999,7 @@ impl CopyTraderPanel {
                         egui::ComboBox::from_id_salt("ui_lang")
                             .selected_text(self.cfg.language.label())
                             .show_ui(ui, |ui| {
-                                for l in [Language::English, Language::Turkish] {
+                                for l in Language::ALL {
                                     ui.selectable_value(&mut self.cfg.language, l, l.label());
                                 }
                             });

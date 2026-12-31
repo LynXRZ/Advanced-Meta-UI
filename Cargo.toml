@@ -1,10 +1,10 @@
 [package]
 name = "advanced-meta-ui"
-version = "0.2.0-Beta"
+version = "0.2.1-Beta"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "links"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "clipboard", "glow", "wgpu", "links"] }
 egui_extras = { version = "0.38", features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,6 +17,7 @@ qrcode = { version = "0.14", default-features = false }
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",

@@ -11,32 +11,49 @@ pub(crate) fn fmt_price(v: f64, digits: usize) -> String {
     format!("{v:.digits$}")
 }
 
-fn tr_weekday(w: Weekday) -> &'static str {
-    match w {
-        Weekday::Mon => "Pazartesi",
-        Weekday::Tue => "Salı",
-        Weekday::Wed => "Çarşamba",
-        Weekday::Thu => "Perşembe",
-        Weekday::Fri => "Cuma",
-        Weekday::Sat => "Cumartesi",
-        Weekday::Sun => "Pazar",
-    }
+/// Used for every language but English, which chrono formats itself.
+fn weekday_name(lang: Language, w: Weekday) -> &'static str {
+    let names = lang.strings().agenda.weekdays;
+    lang.pick([
+        names,
+        ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"],
+        ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"],
+        ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"],
+        ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"],
+        ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"],
+        ["segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo"],
+        ["सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार"],
+        ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"],
+        ["پیر", "منگل", "بدھ", "جمعرات", "جمعہ", "ہفتہ", "اتوار"],
+    ])[w.num_days_from_monday() as usize]
 }
 
-fn tr_month_full(m: u32) -> &'static str {
-    const MONTHS: [&str; 12] = [
-        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
-        "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
-    ];
-    MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
+fn month_full(lang: Language, m: u32) -> &'static str {
+    let months = match lang {
+        // Dates take the genitive; the agenda title keeps the nominative.
+        Language::Russian => [
+            "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+            "октября", "ноября", "декабря",
+        ],
+        _ => lang.strings().agenda.months,
+    };
+    months.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
 }
 
-fn tr_month_short(m: u32) -> &'static str {
-    const MONTHS: [&str; 12] = [
-        "Oca", "Şub", "Mar", "Nis", "May", "Haz",
-        "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
-    ];
-    MONTHS.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
+fn month_short(lang: Language, m: u32) -> &'static str {
+    let months = lang.pick([
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+        ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"],
+        ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"],
+        ["janv", "févr", "mars", "avr", "mai", "juin", "juil", "août", "sept", "oct", "nov", "déc"],
+        ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"],
+        ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"],
+        ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"],
+        ["जन", "फ़र", "मार्च", "अप्रै", "मई", "जून", "जुल", "अग", "सित", "अक्टू", "नव", "दिस"],
+        ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"],
+        ["جنوری", "فروری", "مارچ", "اپریل", "مئی", "جون", "جولائی", "اگست", "ستمبر", "اکتوبر", "نومبر", "دسمبر"],
+    ]);
+    months.get(m.saturating_sub(1) as usize).copied().unwrap_or("")
 }
 
 fn fmt_time_dt<Tz: TimeZone>(dt: &DateTime<Tz>, lang: Language) -> String
@@ -45,11 +62,11 @@ where
 {
     match lang {
         Language::English => dt.format("%A %d %B %Y %H:%M").to_string(),
-        Language::Turkish => format!(
+        lang => format!(
             "{} {:02} {} {} {}",
-            tr_weekday(dt.weekday()),
+            weekday_name(lang, dt.weekday()),
             dt.day(),
-            tr_month_full(dt.month()),
+            month_full(lang, dt.month()),
             dt.year(),
             dt.format("%H:%M")
         ),
@@ -69,19 +86,20 @@ where
     };
     match (tf, lang) {
         (Timeframe::D1, Language::English) => dt.format("%d %b").to_string(),
-        (Timeframe::D1, Language::Turkish) => {
-            format!("{:02} {}", dt.day(), tr_month_short(dt.month()))
+        (Timeframe::D1, lang) => {
+            format!("{:02} {}", dt.day(), month_short(lang, dt.month()))
         }
         (Timeframe::W1, Language::English) => dt.format("W%V %d %b").to_string(),
-        (Timeframe::W1, Language::Turkish) => format!(
-            "H{:02} {:02} {}",
+        (Timeframe::W1, lang) => format!(
+            "{}{:02} {:02} {}",
+            lang.pick(["W", "H", "KW", "S", "S", "S", "S", "स", "Н", "ہ"]),
             dt.iso_week().week(),
             dt.day(),
-            tr_month_short(dt.month())
+            month_short(lang, dt.month())
         ),
         (Timeframe::MN1, Language::English) => dt.format("%b %Y").to_string(),
-        (Timeframe::MN1, Language::Turkish) => {
-            format!("{} {}", tr_month_short(dt.month()), dt.year())
+        (Timeframe::MN1, lang) => {
+            format!("{} {}", month_short(lang, dt.month()), dt.year())
         }
         _ => dt.format("%H:%M").to_string(),
     }

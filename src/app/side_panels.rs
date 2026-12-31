@@ -81,13 +81,20 @@ fn repeat_nx_chip(
     ui: &mut egui::Ui,
     selected: bool,
     val: &mut u32,
-    tr: bool,
+    lang: Language,
 ) -> (bool, bool) {
-    let tip = if tr {
-        "Tekrar sayısı (tıkla, sürükle veya tekerlek ile 1x..100x ayarla)"
-    } else {
-        "Repeat count (click, slide, or scroll mouse wheel to adjust 1x..100x)"
-    };
+    let tip = lang.pick([
+        "Repeat count (click, slide, or scroll mouse wheel to adjust 1x..100x)",
+        "Tekrar sayısı (tıkla, sürükle veya tekerlek ile 1x..100x ayarla)",
+        "Wiederholungen (klicken, ziehen oder Mausrad, 1x..100x)",
+        "Nombre de répétitions (clic, glisser ou molette, de 1x à 100x)",
+        "Número de repeticiones (clic, deslizar o rueda del ratón, 1x..100x)",
+        "Numero di ripetizioni (clic, trascina o rotellina, 1x..100x)",
+        "Número de repetições (clique, arraste ou role o mouse, 1x..100x)",
+        "दोहराव संख्या (1x..100x के बीच बदलने के लिए क्लिक करें, स्लाइड करें या माउस व्हील घुमाएँ)",
+        "Число повторов (щелчок, перетаскивание или колесо мыши: 1x..100x)",
+        "تکرار کی تعداد (1x..100x کے درمیان بدلنے کے لیے کلک کریں، سلائیڈ کریں یا ماؤس وہیل گھمائیں)",
+    ]);
     adjustable_chip(ui, selected, val, 1, 100, "x", tip)
 }
 
@@ -95,13 +102,20 @@ fn repeat_mins_chip(
     ui: &mut egui::Ui,
     selected: bool,
     val: &mut u32,
-    tr: bool,
+    lang: Language,
 ) -> (bool, bool) {
-    let tip = if tr {
-        "Tekrar dakikası (sürükle veya tekerlek ile 1m..120m ayarla)"
-    } else {
-        "Repeat interval (slide or scroll mouse wheel to adjust 1m..120m)"
-    };
+    let tip = lang.pick([
+        "Repeat interval (slide or scroll mouse wheel to adjust 1m..120m)",
+        "Tekrar dakikası (sürükle veya tekerlek ile 1m..120m ayarla)",
+        "Wiederholintervall (ziehen oder Mausrad, 1m..120m)",
+        "Intervalle de répétition (glisser ou molette, de 1m à 120m)",
+        "Intervalo de repetición (deslizar o rueda del ratón, 1m..120m)",
+        "Intervallo di ripetizione (trascina o rotellina, 1m..120m)",
+        "Intervalo de repetição (arraste ou role o mouse, 1m..120m)",
+        "दोहराव अंतराल (1m..120m के बीच बदलने के लिए स्लाइड करें या माउस व्हील घुमाएँ)",
+        "Интервал повтора (перетаскивание или колесо мыши: 1m..120m)",
+        "تکرار کا وقفہ (1m..120m کے درمیان بدلنے کے لیے سلائیڈ کریں یا ماؤس وہیل گھمائیں)",
+    ]);
     adjustable_chip(ui, selected, val, 1, 120, "m", tip)
 }
 
@@ -346,7 +360,6 @@ impl AdvancedMetaApp {
 
     pub(super) fn render_right_watchlist(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
-        let tr = lang == Language::Turkish;
         let s = self.s();
         let pal = ThemePalette::for_theme(self.theme);
         // Floating scrollbar keeps the rows aligned with the column header above them.
@@ -365,7 +378,18 @@ impl AdvancedMetaApp {
                     ui.painter()
                         .line_segment([lens + Vec2::splat(3.2), lens + Vec2::splat(7.0)], stroke);
                     ui.label(
-                        RichText::new(if tr { "Sembol ara / ekle..." } else { "Search / add symbol..." })
+                        RichText::new(lang.pick([
+                            "Search / add symbol...",
+                            "Sembol ara / ekle...",
+                            "Symbol suchen / hinzufügen...",
+                            "Rechercher / ajouter un symbole...",
+                            "Buscar / añadir símbolo...",
+                            "Cerca / aggiungi simbolo...",
+                            "Buscar / adicionar símbolo...",
+                            "सिंबल खोजें / जोड़ें...",
+                            "Найти / добавить символ...",
+                            "سمبل تلاش / شامل کریں...",
+                        ]))
                             .color(pal.muted_fg),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -388,7 +412,18 @@ impl AdvancedMetaApp {
                 let w = (ui.available_width() - 30.0).max(20.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.new_watchlist_group)
-                        .hint_text(if tr { "Yeni grup adı..." } else { "New group name..." })
+                        .hint_text(lang.pick([
+                            "New group name...",
+                            "Yeni grup adı...",
+                            "Neuer Gruppenname...",
+                            "Nom du nouveau groupe...",
+                            "Nombre del nuevo grupo...",
+                            "Nome del nuovo gruppo...",
+                            "Nome do novo grupo...",
+                            "नए समूह का नाम...",
+                            "Имя новой группы...",
+                            "نئے گروپ کا نام...",
+                        ]))
                         .frame(egui::Frame::NONE)
                         .desired_width(w),
                 );
@@ -686,10 +721,32 @@ impl AdvancedMetaApp {
 
                     row_resp.context_menu(|ui| {
                         if !group_names.is_empty() {
-                            let move_lbl = if tr { "Gruba Taşı" } else { "Move to Group" };
+                            let move_lbl = lang.pick([
+                                "Move to Group",
+                                "Gruba Taşı",
+                                "In Gruppe verschieben",
+                                "Déplacer vers le groupe",
+                                "Mover al grupo",
+                                "Sposta nel gruppo",
+                                "Mover para o grupo",
+                                "समूह में ले जाएँ",
+                                "Переместить в группу",
+                                "گروپ میں منتقل کریں",
+                            ]);
                             ui.menu_button(move_lbl, |ui| {
                                 if cur_group.is_some() {
-                                    let ungrp = if tr { "Gruplanmamış" } else { "Ungrouped" };
+                                    let ungrp = lang.pick([
+                                        "Ungrouped",
+                                        "Gruplanmamış",
+                                        "Ohne Gruppe",
+                                        "Sans groupe",
+                                        "Sin grupo",
+                                        "Senza gruppo",
+                                        "Sem grupo",
+                                        "बिना समूह",
+                                        "Без группы",
+                                        "بغیر گروپ",
+                                    ]);
                                     if ui.button(ungrp).clicked() {
                                         *move_to_group = Some((sym.to_string(), None));
                                         ui.close();
@@ -795,7 +852,18 @@ impl AdvancedMetaApp {
                             ui.painter().line_segment([xr.left_top(), xr.right_bottom()], Stroke::new(1.4, x_col));
                             ui.painter().line_segment([xr.right_top(), xr.left_bottom()], Stroke::new(1.4, x_col));
                             if del_g_resp
-                                .on_hover_text(if tr { "Grubu sil" } else { "Delete group" })
+                                .on_hover_text(lang.pick([
+                                    "Delete group",
+                                    "Grubu sil",
+                                    "Gruppe löschen",
+                                    "Supprimer le groupe",
+                                    "Eliminar grupo",
+                                    "Elimina gruppo",
+                                    "Excluir grupo",
+                                    "समूह हटाएँ",
+                                    "Удалить группу",
+                                    "گروپ حذف کریں",
+                                ]))
                                 .clicked()
                             {
                                 delete_group = Some(g_idx);
@@ -804,11 +872,18 @@ impl AdvancedMetaApp {
                         if !group.collapsed {
                             ui.add_space(2.0);
                             if group.symbols.is_empty() {
-                                ui.weak(if tr {
-                                    "Sembolü buraya sürükleyin"
-                                } else {
-                                    "Drag a symbol card here"
-                                });
+                                ui.weak(lang.pick([
+                                    "Drag a symbol card here",
+                                    "Sembolü buraya sürükleyin",
+                                    "Symbolkarte hierher ziehen",
+                                    "Glissez un symbole ici",
+                                    "Arrastre un símbolo aquí",
+                                    "Trascina qui un simbolo",
+                                    "Arraste um símbolo aqui",
+                                    "सिंबल कार्ड यहाँ खींचें",
+                                    "Перетащите сюда карточку символа",
+                                    "سمبل کارڈ یہاں گھسیٹیں",
+                                ]));
                             } else {
                                 for sym in &group.symbols {
                                     render_symbol_card(ui, sym, Some(g_idx), &mut move_to_group);
@@ -841,7 +916,18 @@ impl AdvancedMetaApp {
                     ui.painter().text(
                         egui::Pos2::new(ungrp_rect.left() + 6.0, ungrp_rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        if tr { "Gruplanmamış" } else { "Ungrouped" },
+                        lang.pick([
+                            "Ungrouped",
+                            "Gruplanmamış",
+                            "Ohne Gruppe",
+                            "Sans groupe",
+                            "Sin grupo",
+                            "Senza gruppo",
+                            "Sem grupo",
+                            "बिना समूह",
+                            "Без группы",
+                            "بغیر گروپ",
+                        ]),
                         egui::FontId::proportional(11.5),
                         pal.muted_fg,
                     );
@@ -980,7 +1066,6 @@ impl AdvancedMetaApp {
                     .desired_width(f32::INFINITY),
             );
 
-            let tr = lang == crate::i18n::Language::Turkish;
             let priority_roman = |p: u8| match p {
                 1 => "I",
                 2 => "II",
@@ -993,7 +1078,18 @@ impl AdvancedMetaApp {
                 _ => Color32::from_rgb(230, 200, 60),
             };
             ui.horizontal(|ui| {
-                ui.small(if tr { "Öncelik:" } else { "Priority:" });
+                ui.small(lang.pick([
+                    "Priority:",
+                    "Öncelik:",
+                    "Priorität:",
+                    "Priorité :",
+                    "Prioridad:",
+                    "Priorità:",
+                    "Prioridade:",
+                    "प्राथमिकता:",
+                    "Приоритет:",
+                    "ترجیح:",
+                ]));
                 for p in [1u8, 2, 3] {
                     let selected = self.toolbox_state.alert_priority == p;
                     let lbl = RichText::new(priority_roman(p)).strong().color(priority_color(p));
@@ -1005,16 +1101,27 @@ impl AdvancedMetaApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.small(if tr { "Ses:" } else { "Sound:" });
+                ui.small(lang.pick([
+                    "Sound:",
+                    "Ses:",
+                    "Ton:",
+                    "Son :",
+                    "Sonido:",
+                    "Suono:",
+                    "Som:",
+                    "ध्वनि:",
+                    "Звук:",
+                    "آواز:",
+                ]));
                 egui::ComboBox::from_id_salt("right_alert_new_sound")
-                    .selected_text(self.toolbox_state.alert_sound.label(tr))
+                    .selected_text(self.toolbox_state.alert_sound.label(lang))
                     .width(90.0)
                     .show_ui(ui, |ui| {
                         for kind in crate::sound::AlarmSoundKind::ALL {
                             ui.selectable_value(
                                 &mut self.toolbox_state.alert_sound,
                                 kind,
-                                kind.label(tr),
+                                kind.label(lang),
                             );
                         }
                     });
@@ -1032,10 +1139,21 @@ impl AdvancedMetaApp {
             });
             ui.horizontal(|ui| {
                 use crate::toolbox::AlarmRepeatMode;
-                ui.small(if tr { "Tekrar:" } else { "Repeat:" });
+                ui.small(lang.pick([
+                    "Repeat:",
+                    "Tekrar:",
+                    "Wiederholen:",
+                    "Répéter :",
+                    "Repetir:",
+                    "Ripeti:",
+                    "Repetir:",
+                    "दोहराएँ:",
+                    "Повтор:",
+                    "دہرائیں:",
+                ]));
                 let is_once = matches!(self.toolbox_state.alert_repeat_mode, AlarmRepeatMode::Once);
                 let mut times = self.toolbox_state.alert_repeat_times.max(1);
-                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, tr);
+                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, lang);
                 if nx_clicked || nx_changed {
                     self.toolbox_state.alert_repeat_times = times;
                     self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::Once;
@@ -1045,7 +1163,7 @@ impl AdvancedMetaApp {
                     AlarmRepeatMode::EveryMinutes(_)
                 );
                 let mut mins = self.toolbox_state.alert_repeat_minutes.max(1);
-                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_mins, &mut mins, tr);
+                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_mins, &mut mins, lang);
                 if m_clicked || m_changed {
                     self.toolbox_state.alert_repeat_minutes = mins;
                     self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
@@ -1053,7 +1171,18 @@ impl AdvancedMetaApp {
                 if ui
                     .selectable_label(
                         matches!(self.toolbox_state.alert_repeat_mode, AlarmRepeatMode::Constant),
-                        if tr { "Sürekli" } else { "Const" },
+                        lang.pick([
+                            "Const",
+                            "Sürekli",
+                            "Dauernd",
+                            "Continu",
+                            "Continuo",
+                            "Continuo",
+                            "Contínuo",
+                            "लगातार",
+                            "Постоянно",
+                            "مسلسل",
+                        ]),
                     )
                     .clicked()
                 {
@@ -1062,7 +1191,18 @@ impl AdvancedMetaApp {
             });
             ui.checkbox(
                 &mut self.toolbox_state.alert_focus_chart,
-                if tr { "Öne Getir" } else { "Bring to front" },
+                lang.pick([
+                    "Bring to front",
+                    "Öne Getir",
+                    "In den Vordergrund",
+                    "Mettre au premier plan",
+                    "Traer al frente",
+                    "Porta in primo piano",
+                    "Trazer para frente",
+                    "सामने लाएँ",
+                    "На передний план",
+                    "سامنے لائیں",
+                ]),
             );
 
             if ui
@@ -1118,13 +1258,12 @@ impl AdvancedMetaApp {
         ui.add_space(4.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             let d = &mut self.alarm_display;
-            let tr = lang == crate::i18n::Language::Turkish;
             ui.checkbox(&mut d.hide_triggered, s.alarms.hide_triggered);
             ui.checkbox(&mut d.show_line, s.alarms.show_line);
             ui.horizontal(|ui| {
                 ui.label(s.alarms.line_style);
                 let style_name = |st: Option<crate::theme::LineStyle>| {
-                    st.map_or(s.alarms.theme_default, |st| super::shell::line_style_label(st, tr))
+                    st.map_or(s.alarms.theme_default, |st| super::shell::line_style_label(st, lang))
                 };
                 egui::ComboBox::from_id_salt("alarm_line_style")
                     .selected_text(style_name(d.line_style))
@@ -1157,7 +1296,6 @@ impl AdvancedMetaApp {
         }
 
         let mut alerts_modified = false;
-        let tr = lang == crate::i18n::Language::Turkish;
         let priority_roman = |p: u8| match p {
             1 => "I",
             2 => "II",
@@ -1223,11 +1361,11 @@ impl AdvancedMetaApp {
                                     }
                                 }
                                 egui::ComboBox::from_id_salt(("alarm_snd", a.id))
-                                    .selected_text(a.sound.label(tr))
+                                    .selected_text(a.sound.label(lang))
                                     .width(72.0)
                                     .show_ui(ui, |ui| {
                                         for kind in crate::sound::AlarmSoundKind::ALL {
-                                            if ui.selectable_value(&mut a.sound, kind, kind.label(tr)).changed() {
+                                            if ui.selectable_value(&mut a.sound, kind, kind.label(lang)).changed() {
                                                 alerts_modified = true;
                                             }
                                         }
@@ -1247,7 +1385,7 @@ impl AdvancedMetaApp {
                                 use crate::toolbox::AlarmRepeatMode;
                                 let is_once = matches!(a.repeat_mode, AlarmRepeatMode::Once);
                                 let mut times = a.repeat_times.max(1);
-                                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, tr);
+                                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, lang);
                                 if nx_clicked || nx_changed {
                                     a.repeat_times = times;
                                     a.repeat_mode = AlarmRepeatMode::Once;
@@ -1258,7 +1396,7 @@ impl AdvancedMetaApp {
                                     AlarmRepeatMode::EveryMinutes(m) => m.max(1),
                                     _ => 5,
                                 };
-                                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_m, &mut mins, tr);
+                                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_m, &mut mins, lang);
                                 if m_clicked || m_changed {
                                     a.repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
                                     alerts_modified = true;
@@ -1266,7 +1404,18 @@ impl AdvancedMetaApp {
                                 if ui
                                     .selectable_label(
                                         matches!(a.repeat_mode, AlarmRepeatMode::Constant),
-                                        if tr { "Sürekli" } else { "Const" },
+                                        lang.pick([
+                                            "Const",
+                                            "Sürekli",
+                                            "Dauernd",
+                                            "Continu",
+                                            "Continuo",
+                                            "Continuo",
+                                            "Contínuo",
+                                            "लगातार",
+                                            "Постоянно",
+                                            "مسلسل",
+                                        ]),
                                     )
                                     .clicked()
                                 {
@@ -1276,7 +1425,18 @@ impl AdvancedMetaApp {
                                 if ui
                                     .checkbox(
                                         &mut a.focus_chart,
-                                        if tr { "Öne Getir" } else { "Bring to front" },
+                                        lang.pick([
+                                            "Bring to front",
+                                            "Öne Getir",
+                                            "In den Vordergrund",
+                                            "Mettre au premier plan",
+                                            "Traer al frente",
+                                            "Porta in primo piano",
+                                            "Trazer para frente",
+                                            "सामने लाएँ",
+                                            "На передний план",
+                                            "سامنے لائیں",
+                                        ]),
                                     )
                                     .changed()
                                 {
@@ -1314,17 +1474,24 @@ impl AdvancedMetaApp {
 
     pub(super) fn render_right_indicators(&mut self, ui: &mut egui::Ui) {
         let pal = ThemePalette::for_theme(self.theme);
-        let tr = matches!(self.language, Language::Turkish);
+        let lang = self.language;
         let query = self.indicator_search.trim().to_lowercase();
 
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.indicator_search)
-                    .hint_text(if tr {
-                        "Gösterge ara (EMA, SMA)..."
-                    } else {
-                        "Search indicators (EMA, SMA)..."
-                    })
+                    .hint_text(lang.pick([
+                        "Search indicators (EMA, SMA)...",
+                        "Gösterge ara (EMA, SMA)...",
+                        "Indikatoren suchen (EMA, SMA)...",
+                        "Rechercher (EMA, SMA)...",
+                        "Buscar indicadores (EMA, SMA)...",
+                        "Cerca indicatori (EMA, SMA)...",
+                        "Buscar indicadores (EMA, SMA)...",
+                        "इंडिकेटर खोजें (EMA, SMA)...",
+                        "Поиск индикаторов (EMA, SMA)...",
+                        "انڈیکیٹرز تلاش کریں (EMA, SMA)...",
+                    ]))
                     .desired_width(ui.available_width() - 28.0),
             );
             if !self.indicator_search.is_empty()
@@ -1348,8 +1515,8 @@ impl AdvancedMetaApp {
                 .filter(|k| {
                     query.is_empty()
                         || k.short_name().to_lowercase().contains(&query)
-                        || k.full_name(tr).to_lowercase().contains(&query)
-                        || k.full_name(false).to_lowercase().contains(&query)
+                        || k.full_name(lang).to_lowercase().contains(&query)
+                        || k.full_name(Language::English).to_lowercase().contains(&query)
                 })
                 .collect();
 
@@ -1359,23 +1526,61 @@ impl AdvancedMetaApp {
             || "hacim".contains(&query);
 
         if catalog_matches.is_empty() && !vol_matches {
-            ui.weak(if tr {
-                "Eşleşen gösterge bulunamadı."
-            } else {
-                "No matching indicators."
-            });
+            ui.weak(lang.pick([
+                "No matching indicators.",
+                "Eşleşen gösterge bulunamadı.",
+                "Keine passenden Indikatoren.",
+                "Aucun indicateur correspondant.",
+                "No hay indicadores coincidentes.",
+                "Nessun indicatore corrispondente.",
+                "Nenhum indicador encontrado.",
+                "कोई मेल खाता इंडिकेटर नहीं।",
+                "Подходящих индикаторов нет.",
+                "کوئی مماثل انڈیکیٹر نہیں۔",
+            ]));
         } else {
             if vol_matches {
                 ui.horizontal(|ui| {
                     ui.strong("VOL");
-                    ui.weak(if tr { "Hacim" } else { "Volume" });
+                    ui.weak(lang.pick([
+                        "Volume",
+                        "Hacim",
+                        "Volumen",
+                        "Volume",
+                        "Volumen",
+                        "Volume",
+                        "Volume",
+                        "वॉल्यूम",
+                        "Объём",
+                        "والیوم",
+                    ]));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let lbl = if self.show_volume {
-                            if tr { "Açık" } else { "On" }
-                        } else if tr {
-                            "Kapalı"
+                            lang.pick([
+                                "On",
+                                "Açık",
+                                "Ein",
+                                "Activé",
+                                "Sí",
+                                "Attivo",
+                                "Ligado",
+                                "चालू",
+                                "Вкл.",
+                                "آن",
+                            ])
                         } else {
-                            "Off"
+                            lang.pick([
+                                "Off",
+                                "Kapalı",
+                                "Aus",
+                                "Désactivé",
+                                "No",
+                                "Disattivo",
+                                "Desligado",
+                                "बंद",
+                                "Выкл.",
+                                "آف",
+                            ])
                         };
                         ui.toggle_value(&mut self.show_volume, lbl);
                     });
@@ -1384,9 +1589,20 @@ impl AdvancedMetaApp {
             for kind in catalog_matches {
                 ui.horizontal(|ui| {
                     ui.strong(kind.short_name());
-                    ui.weak(kind.full_name(tr));
+                    ui.weak(kind.full_name(lang));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let add_lbl = if tr { "+ Ekle" } else { "+ Add" };
+                        let add_lbl = lang.pick([
+                            "+ Add",
+                            "+ Ekle",
+                            "+ Neu",
+                            "+ Ajouter",
+                            "+ Añadir",
+                            "+ Aggiungi",
+                            "+ Adicionar",
+                            "+ जोड़ें",
+                            "+ Добавить",
+                            "+ شامل کریں",
+                        ]);
                         if ui.small_button(add_lbl).clicked() {
                             let id = self.next_indicator_id;
                             self.next_indicator_id += 1;
@@ -1402,11 +1618,19 @@ impl AdvancedMetaApp {
                                 (crate::indicators::IndicatorKind::Sma, 0) => 20,
                                 (crate::indicators::IndicatorKind::Sma, _) => 50,
                                 (crate::indicators::IndicatorKind::BollingerBands, _) => 20,
+                                (crate::indicators::IndicatorKind::Rsi, _) => 14,
+                                (crate::indicators::IndicatorKind::Macd, _) => 12,
                             };
-                            let c = match count_same % 3 {
-                                0 => pal.ema20,
-                                1 => pal.ema50,
-                                _ => pal.accent,
+                            let c = match kind {
+                                crate::indicators::IndicatorKind::Rsi => {
+                                    egui::Color32::from_rgb(168, 85, 247)
+                                }
+                                crate::indicators::IndicatorKind::Macd => pal.ema20,
+                                _ => match count_same % 3 {
+                                    0 => pal.ema20,
+                                    1 => pal.ema50,
+                                    _ => pal.accent,
+                                },
                             };
                             self.indicators.push(crate::indicators::ChartIndicator {
                                 id,
@@ -1416,6 +1640,8 @@ impl AdvancedMetaApp {
                                 color: c.to_array(),
                                 line_width: 1.5,
                                 deviations: 2.0,
+                                slow_period: 26,
+                                signal_period: 9,
                             });
                             self.editing_indicator_id = Some(id);
                         }
@@ -1431,17 +1657,29 @@ impl AdvancedMetaApp {
         if self.indicators.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(12.0);
-                ui.weak(if tr {
-                    "Eklenmiş gösterge yok."
-                } else {
-                    "No indicators on chart."
-                });
+                ui.weak(lang.pick([
+                    "No indicators on chart.",
+                    "Eklenmiş gösterge yok.",
+                    "Keine Indikatoren im Chart.",
+                    "Aucun indicateur sur le graphique.",
+                    "No hay indicadores en el gráfico.",
+                    "Nessun indicatore sul grafico.",
+                    "Nenhum indicador no gráfico.",
+                    "चार्ट पर कोई इंडिकेटर नहीं।",
+                    "На графике нет индикаторов.",
+                    "چارٹ پر کوئی انڈیکیٹر نہیں۔",
+                ]));
             });
             return;
         }
 
         let mut remove_id: Option<u64> = None;
         let editing_id = &mut self.editing_indicator_id;
+        let dynamic_calc = self.dynamic_indicator_calculation;
+        let draft_slot = &mut self.indicator_draft;
+        if dynamic_calc || editing_id.is_none() {
+            *draft_slot = None;
+        }
         egui::ScrollArea::vertical()
             .id_salt("indicators_active_list")
             .show(ui, |ui| {
@@ -1487,52 +1725,151 @@ impl AdvancedMetaApp {
 
                         if *editing_id == Some(ind.id) {
                             ui.add_space(4.0);
-                            egui::Grid::new(("ind_cfg", ind.id))
+                            let ind_id = ind.id;
+                            let target: &mut crate::indicators::ChartIndicator = if dynamic_calc {
+                                ind
+                            } else {
+                                let d = draft_slot.get_or_insert_with(|| ind.clone());
+                                if d.id != ind_id {
+                                    *d = ind.clone();
+                                }
+                                d
+                            };
+                            let mut any_editing = false;
+                            egui::Grid::new(("ind_cfg", ind_id))
                                 .num_columns(2)
                                 .spacing([8.0, 4.0])
                                 .show(ui, |ui| {
-                                    ui.label(if tr { "Periyot" } else { "Period" });
-                                    let mut p = ind.period as u32;
-                                    if ui
-                                        .add(egui::DragValue::new(&mut p).range(1..=1000).speed(1.0))
-                                        .changed()
-                                    {
-                                        ind.period = p as usize;
-                                    }
-                                    ui.end_row();
-
-                                    ui.label(if tr { "Renk" } else { "Color" });
-                                    let mut c32 = egui::Color32::from_rgba_unmultiplied(
-                                        ind.color[0],
-                                        ind.color[1],
-                                        ind.color[2],
-                                        ind.color[3],
+                                    ui.label(if target.kind == crate::indicators::IndicatorKind::Macd {
+                                        "Fast"
+                                    } else {
+                                        lang.pick([
+                                            "Period",
+                                            "Periyot",
+                                            "Periode",
+                                            "Période",
+                                            "Periodo",
+                                            "Periodo",
+                                            "Período",
+                                            "अवधि",
+                                            "Период",
+                                            "پیریڈ",
+                                        ])
+                                    });
+                                    let mut p = target.period as u32;
+                                    let p_resp = ui.add(
+                                        egui::DragValue::new(&mut p).range(1..=1000).speed(1.0),
                                     );
-                                    if ui.color_edit_button_srgba(&mut c32).changed() {
-                                        ind.color = c32.to_array();
+                                    if p_resp.changed() {
+                                        target.period = p as usize;
                                     }
+                                    any_editing |= p_resp.dragged() || p_resp.has_focus();
                                     ui.end_row();
 
-                                    ui.label(if tr { "Kalınlık" } else { "Width" });
-                                    ui.add(
-                                        egui::DragValue::new(&mut ind.line_width)
+                                    if target.kind == crate::indicators::IndicatorKind::Macd {
+                                        ui.label("Slow");
+                                        let mut sp = target.slow_period as u32;
+                                        let sp_resp = ui.add(
+                                            egui::DragValue::new(&mut sp).range(2..=1000).speed(1.0),
+                                        );
+                                        if sp_resp.changed() {
+                                            target.slow_period = sp as usize;
+                                        }
+                                        any_editing |= sp_resp.dragged() || sp_resp.has_focus();
+                                        ui.end_row();
+
+                                        ui.label("Signal");
+                                        let mut sg = target.signal_period as u32;
+                                        let sg_resp = ui.add(
+                                            egui::DragValue::new(&mut sg).range(1..=200).speed(1.0),
+                                        );
+                                        if sg_resp.changed() {
+                                            target.signal_period = sg as usize;
+                                        }
+                                        any_editing |= sg_resp.dragged() || sg_resp.has_focus();
+                                        ui.end_row();
+                                    }
+
+                                    ui.label(lang.pick([
+                                        "Color",
+                                        "Renk",
+                                        "Farbe",
+                                        "Couleur",
+                                        "Color",
+                                        "Colore",
+                                        "Cor",
+                                        "रंग",
+                                        "Цвет",
+                                        "رنگ",
+                                    ]));
+                                    let mut c32 = egui::Color32::from_rgba_unmultiplied(
+                                        target.color[0],
+                                        target.color[1],
+                                        target.color[2],
+                                        target.color[3],
+                                    );
+                                    let c_resp = ui.color_edit_button_srgba(&mut c32);
+                                    if c_resp.changed() {
+                                        target.color = c32.to_array();
+                                    }
+                                    any_editing |= c_resp.dragged() || c_resp.has_focus();
+                                    ui.end_row();
+
+                                    ui.label(lang.pick([
+                                        "Width",
+                                        "Kalınlık",
+                                        "Breite",
+                                        "Épaisseur",
+                                        "Grosor",
+                                        "Spessore",
+                                        "Espessura",
+                                        "मोटाई",
+                                        "Толщина",
+                                        "موٹائی",
+                                    ]));
+                                    let w_resp = ui.add(
+                                        egui::DragValue::new(&mut target.line_width)
                                             .range(0.5..=8.0)
                                             .speed(0.1)
                                             .fixed_decimals(1),
                                     );
+                                    any_editing |= w_resp.dragged() || w_resp.has_focus();
                                     ui.end_row();
 
-                                    if ind.kind == crate::indicators::IndicatorKind::BollingerBands {
-                                        ui.label(if tr { "Sapma" } else { "Deviations" });
-                                        ui.add(
-                                            egui::DragValue::new(&mut ind.deviations)
+                                    if target.kind == crate::indicators::IndicatorKind::BollingerBands
+                                    {
+                                        ui.label(lang.pick([
+                                            "Deviations",
+                                            "Sapma",
+                                            "Abweichungen",
+                                            "Écarts-types",
+                                            "Desviaciones",
+                                            "Deviazioni",
+                                            "Desvios",
+                                            "विचलन",
+                                            "Отклонения",
+                                            "انحراف",
+                                        ]));
+                                        let d_resp = ui.add(
+                                            egui::DragValue::new(&mut target.deviations)
                                                 .range(0.1..=10.0)
                                                 .speed(0.1)
                                                 .fixed_decimals(1),
                                         );
+                                        any_editing |= d_resp.dragged() || d_resp.has_focus();
                                         ui.end_row();
                                     }
                                 });
+                            if !dynamic_calc {
+                                let pointer_down = ui.ctx().input(|i| i.pointer.any_down());
+                                if !any_editing && !pointer_down {
+                                    if let Some(d) = draft_slot.as_ref() {
+                                        if d != ind {
+                                            *ind = d.clone();
+                                        }
+                                    }
+                                }
+                            }
                         }
                     });
                 }
@@ -1581,26 +1918,50 @@ impl AdvancedMetaApp {
             ui.strong(format!("{active_sym} ({})", drawings.len()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !drawings.is_empty() {
-                    let clear_lbl = match lang {
-                        Language::English => "Clear",
-                        Language::Turkish => "Temizle",
-                    };
+                    let clear_lbl = lang.pick([
+                        "Clear",
+                        "Temizle",
+                        "Leeren",
+                        "Effacer",
+                        "Borrar",
+                        "Cancella",
+                        "Limpar",
+                        "साफ़ करें",
+                        "Очистить",
+                        "صاف کریں",
+                    ]);
                     if ui.small_button(clear_lbl).clicked() {
                         clear_active = true;
                     }
                 }
-                let grp_lbl = match lang {
-                    Language::English => "+ Group",
-                    Language::Turkish => "+ Grup",
-                };
+                let grp_lbl = lang.pick([
+                    "+ Group",
+                    "+ Grup",
+                    "+ Gruppe",
+                    "+ Groupe",
+                    "+ Grupo",
+                    "+ Gruppo",
+                    "+ Grupo",
+                    "+ समूह",
+                    "+ Группа",
+                    "+ گروپ",
+                ]);
                 if ui.small_button(grp_lbl).clicked() {
                     create_group = true;
                 }
                 let mut visible = show_drawings;
-                let show_lbl = match lang {
-                    Language::English => "Show",
-                    Language::Turkish => "Göster",
-                };
+                let show_lbl = lang.pick([
+                    "Show",
+                    "Göster",
+                    "Anzeigen",
+                    "Afficher",
+                    "Mostrar",
+                    "Mostra",
+                    "Mostrar",
+                    "दिखाएँ",
+                    "Показать",
+                    "دکھائیں",
+                ]);
                 if ui.checkbox(&mut visible, show_lbl).changed() {
                     toggle_show = Some(visible);
                 }
@@ -1620,10 +1981,20 @@ impl AdvancedMetaApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if drawings.is_empty() && groups.is_empty() {
-                    let empty_msg = match lang {
-                        Language::English => format!("No drawings on {active_sym}."),
-                        Language::Turkish => format!("{active_sym} üzerinde çizim yok."),
-                    };
+                    let empty_msg = lang
+                        .pick([
+                            "No drawings on {}.",
+                            "{} üzerinde çizim yok.",
+                            "Keine Zeichnungen auf {}.",
+                            "Aucun dessin sur {}.",
+                            "No hay dibujos en {}.",
+                            "Nessun disegno su {}.",
+                            "Nenhum desenho em {}.",
+                            "{} पर कोई ड्रॉइंग नहीं।",
+                            "На {} нет рисунков.",
+                            "{} پر کوئی ڈرائنگ نہیں۔",
+                        ])
+                        .replace("{}", &active_sym);
                     ui.colored_label(pal.muted_fg, empty_msg);
                     return;
                 }
@@ -1724,10 +2095,18 @@ impl AdvancedMetaApp {
                     }
 
                     hdr_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ungroup_tip = match lang {
-                            Language::English => "Remove group (keeps drawings)",
-                            Language::Turkish => "Grubu kaldır (çizimler korunur)",
-                        };
+                        let ungroup_tip = lang.pick([
+                            "Remove group (keeps drawings)",
+                            "Grubu kaldır (çizimler korunur)",
+                            "Gruppe entfernen (Zeichnungen bleiben)",
+                            "Supprimer le groupe (dessins conservés)",
+                            "Quitar grupo (conserva los dibujos)",
+                            "Rimuovi gruppo (mantiene i disegni)",
+                            "Remover grupo (mantém os desenhos)",
+                            "समूह हटाएँ (ड्रॉइंग बनी रहेंगी)",
+                            "Удалить группу (рисунки останутся)",
+                            "گروپ ہٹائیں (ڈرائنگز برقرار رہیں گی)",
+                        ]);
                         if crate::ui_icons::small_icon_button(
                             ui,
                             crate::ui_icons::UiIcon::Close,
@@ -1810,10 +2189,22 @@ impl AdvancedMetaApp {
                             }
                         }
                     }
-                    let ung_lbl = match lang {
-                        Language::English => format!("Ungrouped ({})", ungrouped.len()),
-                        Language::Turkish => format!("Grupsuz ({})", ungrouped.len()),
-                    };
+                    let ung_lbl = format!(
+                        "{} ({})",
+                        lang.pick([
+                            "Ungrouped",
+                            "Grupsuz",
+                            "Ohne Gruppe",
+                            "Sans groupe",
+                            "Sin grupo",
+                            "Senza gruppo",
+                            "Sem grupo",
+                            "बिना समूह",
+                            "Без группы",
+                            "بغیر گروپ",
+                        ]),
+                        ungrouped.len()
+                    );
                     ui.painter().text(
                         egui::Pos2::new(ung_rect.left() + 4.0, ung_rect.center().y),
                         egui::Align2::LEFT_CENTER,

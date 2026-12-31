@@ -72,15 +72,17 @@ pub(super) enum SettingsTab {
     Theme,
     Chart,
     Workspace,
+    Performance,
     Connection,
 }
 
 impl SettingsTab {
-    pub(super) const ALL: [SettingsTab; 5] = [
+    pub(super) const ALL: [SettingsTab; 6] = [
         SettingsTab::General,
         SettingsTab::Theme,
         SettingsTab::Chart,
         SettingsTab::Workspace,
+        SettingsTab::Performance,
         SettingsTab::Connection,
     ];
 }
@@ -244,6 +246,11 @@ pub struct AdvancedMetaApp {
     welcome_step: WelcomeStep,
     timezone_auto: bool,
     timezone_offset_minutes: i32,
+    renderer_preference: crate::config::RendererPreference,
+    cached_best_renderer: Option<crate::config::RendererPreference>,
+    active_renderer: crate::config::RendererPreference,
+    dynamic_indicator_calculation: bool,
+    indicator_draft: Option<crate::indicators::ChartIndicator>,
     donation_qr_idx: Option<usize>,
     donation_copied_until: Option<(usize, Instant)>,
     author_avatar_tex: Option<egui::TextureHandle>,
@@ -252,6 +259,8 @@ pub struct AdvancedMetaApp {
     update_check_rx: Option<std::sync::mpsc::Receiver<Option<UpdateAvailable>>>,
     update_available: Option<UpdateAvailable>,
     show_update_modal: bool,
+    manual_update_check: bool,
+    up_to_date_notice: bool,
     settings_tab: SettingsTab,
     symbol_search: Option<symbol_search::SymbolSearch>,
     timeframe_search: Option<timeframe_search::TimeframeSearch>,
@@ -298,6 +307,8 @@ pub struct AdvancedMetaApp {
     native_theme_sync_frames: u8,
     last_saved_split: crate::config::SplitWorkspaceJsons,
     last_config_save_at: Instant,
+    last_drawings_save_at: Instant,
+    drawings_possibly_dirty: bool,
     last_sent_sync_sig: String,
     server_clock_ref: Option<(i64, Instant)>,
     was_window_minimized: bool,
@@ -392,8 +403,13 @@ impl AdvancedMetaApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         let cfg = WorkspaceConfig::load();
         let theme = cfg.theme;
+        let active_font_preset = if cfg.font_preset.supports_language(cfg.language) {
+            cfg.font_preset
+        } else {
+            crate::config::FontPreset::preferred_for_language(cfg.language)
+        };
         apply_theme(&cc.egui_ctx, theme);
-        crate::theme::apply_fonts(&cc.egui_ctx, cfg.font_preset, cfg.font_size);
+        crate::theme::apply_fonts(&cc.egui_ctx, active_font_preset, cfg.font_size);
         #[cfg(target_os = "windows")]
         {
             use raw_window_handle::HasWindowHandle as _;
@@ -484,6 +500,11 @@ impl AdvancedMetaApp {
         let news = news::NewsState::new(&cfg);
         let update_check_rx = Some(shell::spawn_update_check(cc.egui_ctx.clone()));
 
+        let active_font_preset = if cfg.font_preset.supports_language(cfg.language) {
+            cfg.font_preset
+        } else {
+            crate::config::FontPreset::preferred_for_language(cfg.language)
+        };
         let mut app = Self {
             worker,
             multi_bridge,
@@ -620,6 +641,15 @@ impl AdvancedMetaApp {
             welcome_step: WelcomeStep::Changelog,
             timezone_auto: cfg.timezone_auto,
             timezone_offset_minutes: cfg.timezone_offset_minutes,
+            renderer_preference: cfg.renderer_preference,
+            cached_best_renderer: cfg.cached_best_renderer,
+            active_renderer: if cc.wgpu_render_state.is_some() {
+                crate::config::RendererPreference::Wgpu
+            } else {
+                crate::config::RendererPreference::Glow
+            },
+            dynamic_indicator_calculation: cfg.dynamic_indicator_calculation,
+            indicator_draft: None,
             donation_qr_idx: None,
             donation_copied_until: None,
             author_avatar_tex: None,
@@ -628,6 +658,8 @@ impl AdvancedMetaApp {
             update_check_rx,
             update_available: None,
             show_update_modal: false,
+            manual_update_check: false,
+            up_to_date_notice: false,
             symbol_search: None,
             timeframe_search: None,
             top_bar_timeframes: cfg.top_bar_timeframes,
@@ -659,14 +691,16 @@ impl AdvancedMetaApp {
             click_through: false,
             overlay_focus: crate::config::OverlayFocus::default(),
             last_applied_overlay: None,
-            font_preset: cfg.font_preset,
-            last_applied_font_preset: cfg.font_preset,
+            font_preset: active_font_preset,
+            last_applied_font_preset: active_font_preset,
             font_size: cfg.font_size,
             last_applied_font_size: cfg.font_size,
             prev_click_through_hotkey: false,
             native_theme_sync_frames: 4,
             last_saved_split: initial_split,
             last_config_save_at: Instant::now(),
+            last_drawings_save_at: Instant::now(),
+            drawings_possibly_dirty: false,
             last_sent_sync_sig: String::new(),
             server_clock_ref: None,
             was_window_minimized: false,
@@ -907,6 +941,19 @@ impl eframe::App for AdvancedMetaApp {
         self.render_notifications(&ctx, &pal);
 
         // A drag or a text edit in progress becomes one undo step when it ends.
+        let had_input = ctx.input(|i| {
+            i.pointer.any_down()
+                || i.pointer.any_released()
+                || i.events.iter().any(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::PointerMoved(_) | egui::Event::MouseMoved(_)
+                    )
+                })
+        });
+        if had_input {
+            self.drawings_possibly_dirty = true;
+        }
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
             for pane in &mut self.panes {
                 pane.chart_state.drawings.record_history(&pane.symbol);

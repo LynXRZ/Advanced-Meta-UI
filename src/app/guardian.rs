@@ -1111,7 +1111,26 @@ impl AdvancedMetaApp {
         targets: &[String],
     ) -> Option<String> {
         let risk = estimate_trade_sl_risk_usd(side, entry_price, sl, volume, tick_value, tick_size)?;
-        let tr = matches!(self.language, Language::Turkish);
+        let blocked = |prefix: String, risk: f64, committed: f64, budget: f64| {
+            let text = self.language.pick([
+                "Order blocked ({sym}): daily limit not hit yet, but SL risk (${risk} + open/pending ${com}) exceeds remaining daily limit (${bud}).",
+                "Emir engellendi ({sym}): günlük limit henüz dolmadı, ama SL riski (${risk} + açık/bekleyen ${com}) kalan günlük limiti (${bud}) aşıyor.",
+                "Order blockiert ({sym}): Tageslimit noch nicht erreicht, aber das SL-Risiko (${risk} + offen/ausstehend ${com}) übersteigt das verbleibende Tageslimit (${bud}).",
+                "Ordre bloqué ({sym}) : limite quotidienne non atteinte, mais le risque SL (${risk} + ouvert/en attente ${com}) dépasse la limite restante (${bud}).",
+                "Orden bloqueada ({sym}): aún no se alcanzó el límite diario, pero el riesgo de SL (${risk} + abierto/pendiente ${com}) supera el límite restante (${bud}).",
+                "Ordine bloccato ({sym}): limite giornaliero non raggiunto, ma il rischio SL (${risk} + aperto/pendente ${com}) supera il limite residuo (${bud}).",
+                "Ordem bloqueada ({sym}): limite diário ainda não atingido, mas o risco de SL (${risk} + aberto/pendente ${com}) excede o limite restante (${bud}).",
+                "ऑर्डर अवरुद्ध ({sym}): दैनिक सीमा अभी पूरी नहीं हुई, लेकिन SL जोखिम (${risk} + खुला/पेंडिंग ${com}) शेष दैनिक सीमा (${bud}) से अधिक है।",
+                "Ордер заблокирован ({sym}): дневной лимит ещё не достигнут, но риск по SL (${risk} + открытые/отложенные ${com}) превышает остаток дневного лимита (${bud}).",
+                "آرڈر بلاک ({sym}): روزانہ حد ابھی پوری نہیں ہوئی، لیکن SL رسک (${risk} + کھلے/زیر التوا ${com}) باقی روزانہ حد (${bud}) سے زیادہ ہے۔",
+            ]);
+            prefix
+                + &text
+                    .replace("{sym}", symbol)
+                    .replace("{risk}", &format!("{risk:.2}"))
+                    .replace("{com}", &format!("{committed:.2}"))
+                    .replace("{bud}", &format!("{budget:.2}"))
+        };
 
         let primary_eq = self.account.as_ref().map(|a| a.equity);
         let primary_ref = self
@@ -1130,15 +1149,7 @@ impl AdvancedMetaApp {
         ) {
             let committed = open_and_pending_sl_risk(&self.positions, &self.orders, spec_for);
             if risk + committed > budget + 0.01 {
-                return Some(if tr {
-                    format!(
-                        "Emir engellendi ({symbol}): günlük limit henüz dolmadı, ama SL riski (${risk:.2} + açık/bekleyen ${committed:.2}) kalan günlük limiti (${budget:.2}) aşıyor."
-                    )
-                } else {
-                    format!(
-                        "Order blocked ({symbol}): daily limit not hit yet, but SL risk (${risk:.2} + open/pending ${committed:.2}) exceeds remaining daily limit (${budget:.2})."
-                    )
-                });
+                return Some(blocked(String::new(), risk, committed, budget));
             }
         }
 
@@ -1218,17 +1229,7 @@ impl AdvancedMetaApp {
                     let orders: Vec<OrderItem> = slot.orders.iter().map(slot_order_item).collect();
                     let committed = open_and_pending_sl_risk(&positions, &orders, spec_for);
                     if risk + committed > budget + 0.01 {
-                        return Some(if tr {
-                            format!(
-                                "[{}] Emir engellendi ({symbol}): günlük limit henüz dolmadı, ama SL riski (${risk:.2} + açık/bekleyen ${committed:.2}) kalan günlük limiti (${budget:.2}) aşıyor.",
-                                slot_st.label
-                            )
-                        } else {
-                            format!(
-                                "[{}] Order blocked ({symbol}): daily limit not hit yet, but SL risk (${risk:.2} + open/pending ${committed:.2}) exceeds remaining daily limit (${budget:.2}).",
-                                slot_st.label
-                            )
-                        });
+                        return Some(blocked(format!("[{}] ", slot_st.label), risk, committed, budget));
                     }
                 }
             }
@@ -1420,45 +1421,87 @@ impl AdvancedMetaApp {
         if self.guardian_config.protect_sl_enabled && self.guardian_config.mode != GuardianMode::Block {
             ui.colored_label(
                 pal.warn_fg,
-                if matches!(lang, Language::Turkish) {
-                    "Uyarı modunda pasif — yukarıdan Modu Engelle olarak değiştirin."
-                } else {
-                    "Inactive in Warning mode — switch Mode to Block above."
-                },
+                lang.pick([
+                    "Inactive in Warning mode — switch Mode to Block above.",
+                    "Uyarı modunda pasif — yukarıdan Modu Engelle olarak değiştirin.",
+                    "Im Warnmodus inaktiv — oben den Modus auf Blockieren stellen.",
+                    "Inactif en mode Avertissement — passez le mode sur Blocage ci-dessus.",
+                    "Inactivo en modo Aviso — cambie el modo a Bloqueo arriba.",
+                    "Inattivo in modalità Avviso — impostare sopra la modalità Blocco.",
+                    "Inativo no modo Aviso — altere o modo para Bloqueio acima.",
+                    "चेतावनी मोड में निष्क्रिय — ऊपर मोड को ब्लॉक पर बदलें।",
+                    "Неактивно в режиме предупреждения — выберите выше режим «Блокировка».",
+                    "انتباہ موڈ میں غیر فعال — اوپر موڈ کو بلاک پر تبدیل کریں۔",
+                ]),
             );
         }
         ui.add_space(4.0);
         ui.separator();
 
         // --- Max Risk Per Trade ---
-        let tr = matches!(lang, Language::Turkish);
         ui.label(
-            RichText::new(if tr {
-                "İşlem Başı Maks. Risk (<= Günlük Limit)"
-            } else {
-                "Max Risk Per Trade (<= Daily Limit)"
-            })
+            RichText::new(lang.pick([
+                "Max Risk Per Trade (<= Daily Limit)",
+                "İşlem Başı Maks. Risk (<= Günlük Limit)",
+                "Max. Risiko pro Trade (<= Tageslimit)",
+                "Risque max. par trade (<= limite quotidienne)",
+                "Riesgo máx. por operación (<= límite diario)",
+                "Rischio max per operazione (<= limite giornaliero)",
+                "Risco máx. por operação (<= limite diário)",
+                "प्रति ट्रेड अधिकतम जोखिम (<= दैनिक सीमा)",
+                "Макс. риск на сделку (<= дневного лимита)",
+                "فی ٹریڈ زیادہ سے زیادہ رسک (<= روزانہ حد)",
+            ]))
             .strong(),
         );
         ui.checkbox(
             &mut self.guardian_config.max_risk_per_trade_enabled,
             s.guardian.enabled_checkbox,
         );
-        ui.weak(if tr {
-            "Sadece Engelle modunda: SL riski kalan günlük düşüş/kayıp limitini aşan uygulama emirlerini engeller; MT5'ten açılan piyasa/limit emirlerini kapatır veya iptal eder."
-        } else {
-            "Block mode only: blocks app orders and closes/cancels MT5 market/limit orders whose SL risk exceeds your remaining daily drawdown/loss budget."
-        });
+        ui.weak(lang.pick([
+            "Block mode only: blocks app orders and closes/cancels MT5 market/limit orders whose SL risk exceeds your remaining daily drawdown/loss budget.",
+            "Sadece Engelle modunda: SL riski kalan günlük düşüş/kayıp limitini aşan uygulama emirlerini engeller; MT5'ten açılan piyasa/limit emirlerini kapatır veya iptal eder.",
+            "Nur im Blockiermodus: blockiert App-Orders und schließt/storniert MT5-Markt-/Limit-Orders, deren SL-Risiko das verbleibende Tagesbudget für Drawdown/Verlust übersteigt.",
+            "Mode Blocage uniquement : bloque les ordres de l'application et ferme/annule les ordres marché/limite MT5 dont le risque SL dépasse le budget quotidien restant de drawdown/perte.",
+            "Solo en modo Bloqueo: bloquea órdenes de la app y cierra/cancela órdenes de mercado/límite de MT5 cuyo riesgo de SL supera el margen diario restante de drawdown/pérdida.",
+            "Solo in modalità Blocco: blocca gli ordini dell'app e chiude/annulla gli ordini a mercato/limite di MT5 il cui rischio SL supera il budget giornaliero residuo di drawdown/perdita.",
+            "Somente no modo Bloqueio: bloqueia ordens do app e fecha/cancela ordens a mercado/limite do MT5 cujo risco de SL excede o saldo diário restante de drawdown/perda.",
+            "केवल ब्लॉक मोड में: ऐप के वे ऑर्डर रोकता है और MT5 के वे मार्केट/लिमिट ऑर्डर बंद/रद्द करता है जिनका SL जोखिम शेष दैनिक ड्रॉडाउन/हानि सीमा से अधिक हो।",
+            "Только в режиме блокировки: блокирует ордера приложения и закрывает/отменяет рыночные/лимитные ордера MT5, риск SL которых превышает остаток дневного лимита просадки/убытка.",
+            "صرف بلاک موڈ میں: ایپ کے وہ آرڈرز روکتا ہے اور MT5 کے وہ مارکیٹ/لمٹ آرڈرز بند/منسوخ کرتا ہے جن کا SL رسک باقی روزانہ ڈرا ڈاؤن/نقصان کی حد سے زیادہ ہو۔",
+        ]));
         ui.add_space(4.0);
         ui.separator();
 
         // --- Guarded Accounts (Multi-Slot) ---
-        ui.label(RichText::new("Guarded Accounts").strong());
+        ui.label(RichText::new(lang.pick([
+            "Guarded Accounts",
+            "Korunan Hesaplar",
+            "Geschützte Konten",
+            "Comptes protégés",
+            "Cuentas protegidas",
+            "Conti protetti",
+            "Contas protegidas",
+            "सुरक्षित खाते",
+            "Защищаемые счета",
+            "محفوظ اکاؤنٹس",
+        ])).strong());
         let guardian_on = self.guardian_config.enabled;
         ui.add_enabled_ui(guardian_on, |ui| {
         ui.checkbox(
             &mut self.guardian_config.monitor_multi_accounts,
-            "Monitor multi-account slots",
+            lang.pick([
+                "Monitor multi-account slots",
+                "Çoklu hesap yuvalarını izle",
+                "Multi-Konto-Slots überwachen",
+                "Surveiller les emplacements multi-comptes",
+                "Supervisar ranuras multicuenta",
+                "Monitora gli slot multi-conto",
+                "Monitorar slots multicontas",
+                "मल्टी-अकाउंट स्लॉट की निगरानी करें",
+                "Отслеживать слоты мультисчетов",
+                "ملٹی اکاؤنٹ سلاٹس کی نگرانی کریں",
+            ]),
         );
         if self.guardian_config.monitor_multi_accounts && !self.multi_slots.is_empty() {
             let primary_exe = self.active_terminal_exe();
@@ -1468,7 +1511,18 @@ impl AdvancedMetaApp {
                 if is_primary {
                     ui.horizontal(|ui| {
                         crate::ui_icons::icon(ui, crate::ui_icons::UiIcon::Check, 13.0, ui.visuals().weak_text_color());
-                        ui.weak(format!("{display_lbl} (Primary)"));
+                        ui.weak(format!("{display_lbl} ({})", lang.pick([
+                            "Primary",
+                            "Birincil",
+                            "Primär",
+                            "Principal",
+                            "Principal",
+                            "Principale",
+                            "Principal",
+                            "प्राथमिक",
+                            "Основной",
+                            "بنیادی",
+                        ])));
                     });
                 } else {
                     let key = self
@@ -1484,7 +1538,18 @@ impl AdvancedMetaApp {
         }
         })
         .response
-        .on_disabled_hover_text("Enable Guardian to use Guarded Accounts");
+        .on_disabled_hover_text(lang.pick([
+            "Enable Guardian to use Guarded Accounts",
+            "Korunan Hesapları kullanmak için Guardian'ı etkinleştirin",
+            "Guardian aktivieren, um geschützte Konten zu nutzen",
+            "Activez Guardian pour utiliser les comptes protégés",
+            "Activa Guardian para usar las cuentas protegidas",
+            "Attiva Guardian per usare i conti protetti",
+            "Ative o Guardian para usar as contas protegidas",
+            "सुरक्षित खातों का उपयोग करने के लिए Guardian सक्षम करें",
+            "Включите Guardian, чтобы использовать защищаемые счета",
+            "محفوظ اکاؤنٹس استعمال کرنے کے لیے Guardian فعال کریں",
+        ]));
     }
 }
 

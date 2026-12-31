@@ -18,6 +18,14 @@ pub const MARGIN_MODE_HEDGING: i32 = 2;
 pub enum Language {
     English,
     Turkish,
+    German,
+    French,
+    Spanish,
+    Italian,
+    Portuguese,
+    Hindi,
+    Russian,
+    Urdu,
 }
 
 impl Default for Language {
@@ -27,11 +35,38 @@ impl Default for Language {
 }
 
 impl Language {
+    /// Dropdown order: alphabetical by native name (Latin scripts first), unlike the variants.
+    pub const ALL: [Language; 10] = [
+        Self::German,
+        Self::English,
+        Self::Spanish,
+        Self::French,
+        Self::Italian,
+        Self::Portuguese,
+        Self::Turkish,
+        Self::Hindi,
+        Self::Russian,
+        Self::Urdu,
+    ];
+
+    /// Values are ordered as the variants: en, tr, de, fr, es, it, pt, hi, ru, ur.
+    pub fn pick<T: Copy>(self, all: [T; 10]) -> T {
+        all[self as usize]
+    }
+
     pub fn label(self) -> &'static str {
-        match self {
-            Self::English => "English",
-            Self::Turkish => "Türkçe",
-        }
+        self.pick([
+            "English",
+            "Türkçe",
+            "Deutsch",
+            "Français",
+            "Español",
+            "Italiano",
+            "Português",
+            "हिन्दी",
+            "Русский",
+            "اردو",
+        ])
     }
 }
 
@@ -52,13 +87,21 @@ impl Default for BridgeMode {
 
 impl BridgeMode {
     pub fn label_lang(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::Auto, Language::English) => "Auto (NativeBridge -> Python)",
-            (Self::NativeBridge, Language::English) => "NativeBridge",
-            (Self::PythonOnly, Language::English) => "Python",
-            (Self::Auto, Language::Turkish) => "Otomatik (NativeBridge -> Python)",
-            (Self::NativeBridge, Language::Turkish) => "NativeBridge",
-            (Self::PythonOnly, Language::Turkish) => "Python",
+        match self {
+            Self::Auto => lang.pick([
+                "Auto (NativeBridge -> Python)",
+                "Otomatik (NativeBridge -> Python)",
+                "Automatisch (NativeBridge -> Python)",
+                "Auto (NativeBridge -> Python)",
+                "Automático (NativeBridge -> Python)",
+                "Automatico (NativeBridge -> Python)",
+                "Automático (NativeBridge -> Python)",
+                "स्वचालित (NativeBridge -> Python)",
+                "Авто (NativeBridge -> Python)",
+                "خودکار (NativeBridge -> Python)",
+            ]),
+            Self::NativeBridge => "NativeBridge",
+            Self::PythonOnly => "Python",
         }
     }
 }
@@ -79,15 +122,33 @@ impl Default for ActiveBridge {
 
 impl ActiveBridge {
     pub fn label_lang(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::None, Language::English) => "-",
-            (Self::Rust, Language::English) => "Rust (Native)",
-            (Self::Python, Language::English) => "Python",
-            (Self::PythonFallback, Language::English) => "Python (Fallback)",
-            (Self::None, Language::Turkish) => "-",
-            (Self::Rust, Language::Turkish) => "Rust (Yerel)",
-            (Self::Python, Language::Turkish) => "Python",
-            (Self::PythonFallback, Language::Turkish) => "Python (Yedek)",
+        match self {
+            Self::None => "-",
+            Self::Rust => lang.pick([
+                "Rust (Native)",
+                "Rust (Yerel)",
+                "Rust (nativ)",
+                "Rust (natif)",
+                "Rust (nativo)",
+                "Rust (nativo)",
+                "Rust (nativo)",
+                "Rust (नेटिव)",
+                "Rust (нативный)",
+                "Rust (نیٹو)",
+            ]),
+            Self::Python => "Python",
+            Self::PythonFallback => lang.pick([
+                "Python (Fallback)",
+                "Python (Yedek)",
+                "Python (Ersatz)",
+                "Python (secours)",
+                "Python (respaldo)",
+                "Python (riserva)",
+                "Python (reserva)",
+                "Python (फ़ॉलबैक)",
+                "Python (резервный)",
+                "Python (متبادل)",
+            ]),
         }
     }
 }
@@ -109,16 +170,56 @@ impl Default for LotMode {
 
 impl LotMode {
     pub fn label_lang(self, lang: Language) -> &'static str {
-        match (self, lang) {
-            (Self::ProportionalEquity, Language::English) => "Proportional to Equity",
-            (Self::ProportionalBalance, Language::English) => "Proportional to Balance",
-            (Self::Multiplier, Language::English) => "Fixed Multiplier",
-            (Self::Fixed, Language::English) => "Fixed Lot Size",
-            (Self::ProportionalEquity, Language::Turkish) => "Varlığa (Equity) Orantılı",
-            (Self::ProportionalBalance, Language::Turkish) => "Bakiyeye Orantılı",
-            (Self::Multiplier, Language::Turkish) => "Sabit Çarpan",
-            (Self::Fixed, Language::Turkish) => "Sabit Lot Boyutu",
-        }
+        lang.pick(match self {
+            Self::ProportionalEquity => [
+                "Proportional to Equity",
+                "Varlığa (Equity) Orantılı",
+                "Proportional zum Kapital",
+                "Proportionnel aux capitaux",
+                "Proporcional a la equidad",
+                "Proporzionale all'equità",
+                "Proporcional ao capital líquido",
+                "इक्विटी के अनुपात में",
+                "Пропорционально средствам",
+                "ایکویٹی کے تناسب سے",
+            ],
+            Self::ProportionalBalance => [
+                "Proportional to Balance",
+                "Bakiyeye Orantılı",
+                "Proportional zum Kontostand",
+                "Proportionnel au solde",
+                "Proporcional al balance",
+                "Proporzionale al saldo",
+                "Proporcional ao saldo",
+                "बैलेंस के अनुपात में",
+                "Пропорционально балансу",
+                "بیلنس کے تناسب سے",
+            ],
+            Self::Multiplier => [
+                "Fixed Multiplier",
+                "Sabit Çarpan",
+                "Fester Multiplikator",
+                "Multiplicateur fixe",
+                "Multiplicador fijo",
+                "Moltiplicatore fisso",
+                "Multiplicador fixo",
+                "निश्चित गुणक",
+                "Фиксированный множитель",
+                "مقررہ ضارب",
+            ],
+            Self::Fixed => [
+                "Fixed Lot Size",
+                "Sabit Lot Boyutu",
+                "Feste Lotgröße",
+                "Taille de lot fixe",
+                "Tamaño de lote fijo",
+                "Dimensione lotto fissa",
+                "Tamanho de lote fixo",
+                "निश्चित लॉट आकार",
+                "Фиксированный лот",
+                "مقررہ لاٹ سائز",
+            ],
+        })
     }
 }
 

@@ -77,10 +77,18 @@ impl ToolboxTab {
             ToolboxTab::History => t.tab_history,
             ToolboxTab::Mailbox => t.tab_mailbox,
             ToolboxTab::Alerts => t.tab_alerts,
-            ToolboxTab::Notifications => match lang {
-                Language::English => "Notifications",
-                Language::Turkish => "Bildirimler",
-            },
+            ToolboxTab::Notifications => lang.pick([
+                "Notifications",
+                "Bildirimler",
+                "Benachrichtigungen",
+                "Notifications",
+                "Notificaciones",
+                "Notifiche",
+                "Notificações",
+                "सूचनाएँ",
+                "Уведомления",
+                "اطلاعات",
+            ]),
             ToolboxTab::Articles => t.tab_articles,
             ToolboxTab::Codebase => t.tab_codebase,
             ToolboxTab::Experts => t.tab_experts,
@@ -115,13 +123,34 @@ impl AlertCondition {
     }
 
     pub fn label(self, lang: Language) -> &'static str {
-        let tr = lang == Language::Turkish;
-        match self {
+        lang.pick(match self {
             AlertCondition::AskOrBidGte | AlertCondition::AskOrBidLte | AlertCondition::Pending => {
-                if tr { "Kesişim" } else { "Crosses" }
+                [
+                    "Crosses",
+                    "Kesişim",
+                    "Kreuzt",
+                    "Croise",
+                    "Cruza",
+                    "Incrocia",
+                    "Cruza",
+                    "पार करे",
+                    "Пересечение",
+                    "عبور کرے",
+                ]
             }
-            AlertCondition::SpreadRetired => if tr { "Spread (kaldırıldı)" } else { "Spread (removed)" },
-        }
+            AlertCondition::SpreadRetired => [
+                "Spread (removed)",
+                "Spread (kaldırıldı)",
+                "Spread (entfernt)",
+                "Spread (supprimé)",
+                "Spread (eliminado)",
+                "Spread (rimosso)",
+                "Spread (removido)",
+                "स्प्रेड (हटाया गया)",
+                "Спред (удалено)",
+                "اسپریڈ (ہٹا دیا گیا)",
+            ],
+        })
     }
 
     pub fn is_hit(self, bid: f64, ask: f64, value: f64) -> bool {
@@ -467,10 +496,103 @@ const ARTICLES_TR: [(&str, &str, &str, &str); 6] = [
     ),
 ];
 
+/// Same articles and links as `ARTICLES_EN`, with (category, title, summary) replaced.
+const fn localized_articles(
+    text: [(&'static str, &'static str, &'static str); 6],
+) -> [(&'static str, &'static str, &'static str, &'static str); 6] {
+    let mut out = ARTICLES_EN;
+    let mut i = 0;
+    while i < 6 {
+        (out[i].0, out[i].1, out[i].2) = text[i];
+        i += 1;
+    }
+    out
+}
+
+const ARTICLES_DE: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "Referenz zur Python-Integration von MetaTrader 5", "Offizielle MetaQuotes-Dokumentation zur Python-IPC (initialize, copy_rates, order_send, history_deals_get)."),
+    ("Ausführung", "MQL5-Handelsfunktionen & CTrade-Standardbibliothek", "Ausführungsarten (FOK, IOC, RETURN), Prüfung von Stops und Regeln zur Positionsänderung."),
+    ("Architektur", "Entwicklung von Multiwährungs-Handelssystemen", "Symbolsynchronisierung, CopyRates-Indizierung und Spread-/Marginberechnung über mehrere Instrumente."),
+    ("Risiko", "Risikomanagement & Modelle zur Positionsgröße", "Berechnung von Pip-Wert, tick_value, Kontraktgröße und Lotgröße mit festem Risikoanteil."),
+    ("CodeBase", "MQL5 Code Base — Kostenlose Indikatoren & Hilfsmittel", "Indikatoren, Expert Advisors und Skripte für MT5 aus der Community."),
+    ("Test", "Strategietester & Walk-Forward-Optimierung", "Modellierung auf Tick-Ebene, Forward-Tests und eigene Optimierungskriterien in MT5."),
+]);
+
+const ARTICLES_FR: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "Référence d'intégration Python de MetaTrader 5", "Documentation officielle MetaQuotes sur l'IPC Python (initialize, copy_rates, order_send, history_deals_get)."),
+    ("Exécution", "Fonctions de trading MQL5 et bibliothèque standard CTrade", "Modes d'exécution (FOK, IOC, RETURN), validation des stops et règles de modification des positions."),
+    ("Architecture", "Développer des systèmes de trading multidevises", "Synchronisation des symboles, indexation CopyRates et calcul du spread et de la marge entre actifs."),
+    ("Risque", "Gestion du risque et modèles de taille de position", "Calcul de la valeur du pip, de tick_value, de la taille du contrat et du lot à fraction fixe."),
+    ("CodeBase", "MQL5 Code Base — Indicateurs et utilitaires gratuits", "Indicateurs, Expert Advisors et scripts pour MT5 proposés par la communauté."),
+    ("Tests", "Testeur de stratégie et optimisation walk-forward", "Modes de modélisation au tick, tests forward et critères d'optimisation personnalisés dans MT5."),
+]);
+
+const ARTICLES_ES: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "Referencia de integración de MetaTrader 5 con Python", "Documentación oficial de MetaQuotes sobre Python IPC (initialize, copy_rates, order_send, history_deals_get)."),
+    ("Ejecución", "Funciones de trading MQL5 y biblioteca estándar CTrade", "Modos de ejecución (FOK, IOC, RETURN), validación de stops y reglas de modificación de posiciones."),
+    ("Arquitectura", "Desarrollo de sistemas de trading multidivisa", "Sincronización de símbolos, indexación de CopyRates y cálculo de spread y margen entre activos."),
+    ("Riesgo", "Gestión del riesgo y modelos de tamaño de posición", "Cálculo del valor del pip, tick_value, tamaño del contrato y lote de fracción fija."),
+    ("CodeBase", "MQL5 Code Base — Indicadores y utilidades gratuitos", "Indicadores, asesores expertos y scripts para MT5 aportados por la comunidad."),
+    ("Pruebas", "Probador de estrategias y optimización walk-forward", "Modos de modelado por ticks, pruebas forward y criterios de optimización propios en MT5."),
+]);
+
+const ARTICLES_IT: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "Riferimento per l'integrazione Python di MetaTrader 5", "Documentazione ufficiale MetaQuotes su Python IPC (initialize, copy_rates, order_send, history_deals_get)."),
+    ("Esecuzione", "Funzioni di trading MQL5 e libreria standard CTrade", "Modalità di esecuzione (FOK, IOC, RETURN), validazione degli stop e regole di modifica delle posizioni."),
+    ("Architettura", "Sviluppo di sistemi di trading multivaluta", "Sincronizzazione dei simboli, indicizzazione CopyRates e calcolo di spread e margine tra asset."),
+    ("Rischio", "Gestione del rischio e modelli di dimensionamento", "Calcolo del valore del pip, tick_value, dimensione del contratto e lotto a frazione fissa."),
+    ("CodeBase", "MQL5 Code Base — Indicatori e utilità gratuiti", "Indicatori, Expert Advisor e script per MT5 creati dalla community."),
+    ("Test", "Tester di strategia e ottimizzazione walk-forward", "Modalità di modellazione a livello di tick, test forward e criteri di ottimizzazione personalizzati in MT5."),
+]);
+
+const ARTICLES_PT: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "Referência de integração do MetaTrader 5 com Python", "Documentação oficial da MetaQuotes sobre Python IPC (initialize, copy_rates, order_send, history_deals_get)."),
+    ("Execução", "Funções de negociação MQL5 e biblioteca padrão CTrade", "Modos de execução (FOK, IOC, RETURN), validação de stops e regras de modificação de posições."),
+    ("Arquitetura", "Desenvolvimento de sistemas de negociação multimoeda", "Sincronização de símbolos, indexação com CopyRates e cálculo de spread e margem entre ativos."),
+    ("Risco", "Gestão de risco e modelos de tamanho de posição", "Cálculo do valor do pip, tick_value, tamanho do contrato e lote de fração fixa."),
+    ("CodeBase", "MQL5 Code Base — Indicadores e utilitários gratuitos", "Indicadores, Expert Advisors e scripts para MT5 criados pela comunidade."),
+    ("Testes", "Testador de estratégia e otimização walk-forward", "Modos de modelagem por tick, testes forward e critérios de otimização personalizados no MT5."),
+]);
+
+const ARTICLES_HI: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "MetaTrader 5 Python इंटीग्रेशन संदर्भ", "MetaQuotes का आधिकारिक Python IPC दस्तावेज़ (initialize, copy_rates, order_send, history_deals_get)।"),
+    ("निष्पादन", "MQL5 ट्रेड फ़ंक्शन और CTrade मानक लाइब्रेरी", "ऑर्डर फ़िलिंग मोड (FOK, IOC, RETURN), स्टॉप सत्यापन और पोज़िशन बदलने के नियम।"),
+    ("आर्किटेक्चर", "मल्टी-करेंसी ट्रेडिंग सिस्टम का विकास", "सिंबल सिंक्रनाइज़ेशन, CopyRates इंडेक्सिंग और विभिन्न एसेट में स्प्रेड/मार्जिन की गणना।"),
+    ("जोखिम", "जोखिम प्रबंधन और पोज़िशन साइज़िंग मॉडल", "पिप मूल्य, tick_value, कॉन्ट्रैक्ट आकार और निश्चित-अनुपात लॉट की गणना।"),
+    ("CodeBase", "MQL5 Code Base — मुफ़्त इंडिकेटर और यूटिलिटी", "MT5 के लिए समुदाय द्वारा साझा किए गए इंडिकेटर, Expert Advisor और यूटिलिटी स्क्रिप्ट।"),
+    ("परीक्षण", "स्ट्रैटेजी टेस्टर और वॉक-फ़ॉरवर्ड ऑप्टिमाइज़ेशन", "MT5 में टिक-स्तरीय मॉडलिंग मोड, फ़ॉरवर्ड टेस्टिंग और कस्टम ऑप्टिमाइज़ेशन मानदंड।"),
+]);
+
+const ARTICLES_RU: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "Справочник по интеграции MetaTrader 5 с Python", "Официальная документация MetaQuotes по Python IPC (initialize, copy_rates, order_send, history_deals_get)."),
+    ("Исполнение", "Торговые функции MQL5 и стандартная библиотека CTrade", "Режимы заполнения ордеров (FOK, IOC, RETURN), проверка стопов и правила изменения позиций."),
+    ("Архитектура", "Разработка мультивалютных торговых систем", "Синхронизация символов, индексация CopyRates и расчёт спреда и маржи по разным активам."),
+    ("Риск", "Управление риском и модели расчёта размера позиции", "Расчёт стоимости пункта, tick_value, размера контракта и лота с фиксированной долей риска."),
+    ("CodeBase", "MQL5 Code Base — бесплатные индикаторы и утилиты", "Индикаторы, советники и вспомогательные скрипты для MT5 от сообщества."),
+    ("Тестирование", "Тестер стратегий и форвардная оптимизация", "Режимы моделирования по тикам, форвард-тестирование и пользовательские критерии оптимизации в MT5."),
+]);
+
+const ARTICLES_UR: [(&str, &str, &str, &str); 6] = localized_articles([
+    ("Python IPC", "MetaTrader 5 Python انٹیگریشن کا حوالہ", "MetaQuotes کی باضابطہ Python IPC دستاویزات (initialize, copy_rates, order_send, history_deals_get)۔"),
+    ("عمل درآمد", "MQL5 ٹریڈ فنکشنز اور CTrade معیاری لائبریری", "آرڈر فلنگ موڈز (FOK, IOC, RETURN)، اسٹاپس کی توثیق اور پوزیشن تبدیل کرنے کے اصول۔"),
+    ("آرکیٹیکچر", "ملٹی کرنسی ٹریڈنگ سسٹمز کی تیاری", "سمبلز کی ہم آہنگی، CopyRates انڈیکسنگ اور مختلف اثاثوں میں اسپریڈ/مارجن کا حساب۔"),
+    ("رسک", "رسک مینجمنٹ اور پوزیشن سائزنگ ماڈلز", "پِپ ویلیو، tick_value، کنٹریکٹ سائز اور مقررہ تناسب والے لاٹ کا حساب۔"),
+    ("CodeBase", "MQL5 Code Base — مفت انڈیکیٹرز اور یوٹیلیٹیز", "کمیونٹی کے فراہم کردہ انڈیکیٹرز، Expert Advisors اور MT5 کے لیے یوٹیلیٹی اسکرپٹس۔"),
+    ("ٹیسٹنگ", "اسٹریٹجی ٹیسٹر اور واک فارورڈ آپٹیمائزیشن", "MT5 میں ٹک سطح کے ماڈلنگ موڈز، فارورڈ ٹیسٹنگ اور آپٹیمائزیشن کے حسب ضرورت معیارات۔"),
+]);
+
 fn articles_for(lang: Language) -> [(&'static str, &'static str, &'static str, &'static str); 6] {
     match lang {
         Language::English => ARTICLES_EN,
         Language::Turkish => ARTICLES_TR,
+        Language::German => ARTICLES_DE,
+        Language::French => ARTICLES_FR,
+        Language::Spanish => ARTICLES_ES,
+        Language::Italian => ARTICLES_IT,
+        Language::Portuguese => ARTICLES_PT,
+        Language::Hindi => ARTICLES_HI,
+        Language::Russian => ARTICLES_RU,
+        Language::Urdu => ARTICLES_UR,
     }
 }
 
@@ -1947,20 +2069,49 @@ fn render_notifications_tab(
     } else {
         ThemePalette::light()
     };
-    let tr = matches!(lang, Language::Turkish);
     let unread = data.notifications.iter().filter(|n| !n.read).count();
     ui.horizontal(|ui| {
-        ui.weak(if tr {
-            format!("{} bildirim ({unread} okunmamış)", data.notifications.len())
-        } else {
-            format!("{} notifications ({unread} unread)", data.notifications.len())
-        });
+        let (total_w, unread_w) = lang.pick([
+            ("notifications", "unread"),
+            ("bildirim", "okunmamış"),
+            ("Benachrichtigungen", "ungelesen"),
+            ("notifications", "non lues"),
+            ("notificaciones", "sin leer"),
+            ("notifiche", "non lette"),
+            ("notificações", "não lidas"),
+            ("सूचनाएँ", "अपठित"),
+            ("уведомлений", "непрочитанных"),
+            ("اطلاعات", "غیر پڑھی"),
+        ]);
+        ui.weak(format!("{} {total_w} ({unread} {unread_w})", data.notifications.len()));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clear_lbl = if tr { "Temizle" } else { "Clear all" };
+            let clear_lbl = lang.pick([
+                "Clear all",
+                "Temizle",
+                "Alle löschen",
+                "Tout effacer",
+                "Borrar todo",
+                "Cancella tutto",
+                "Limpar tudo",
+                "सभी साफ़ करें",
+                "Очистить всё",
+                "سب صاف کریں",
+            ]);
             if ui.small_button(clear_lbl).clicked() {
                 actions.push(ToolboxAction::ClearNotifications);
             }
-            let read_lbl = if tr { "Okundu İşaretle" } else { "Mark all read" };
+            let read_lbl = lang.pick([
+                "Mark all read",
+                "Okundu İşaretle",
+                "Alle gelesen",
+                "Tout marquer lu",
+                "Marcar leídas",
+                "Segna lette",
+                "Marcar lidas",
+                "सभी को पढ़ा हुआ चिह्नित करें",
+                "Прочитать все",
+                "سب کو پڑھا ہوا نشان زد کریں",
+            ]);
             if ui.small_button(read_lbl).clicked() {
                 actions.push(ToolboxAction::MarkAllNotificationsRead);
             }
@@ -1970,11 +2121,18 @@ fn render_notifications_tab(
 
     if data.notifications.is_empty() {
         ui.add_space(16.0);
-        ui.weak(if tr {
-            "Henüz bildirim geçmişi yok."
-        } else {
-            "No notification history yet."
-        });
+        ui.weak(lang.pick([
+            "No notification history yet.",
+            "Henüz bildirim geçmişi yok.",
+            "Noch kein Benachrichtigungsverlauf.",
+            "Aucun historique de notifications.",
+            "Aún no hay historial de notificaciones.",
+            "Nessuna cronologia notifiche.",
+            "Ainda não há histórico de notificações.",
+            "अभी कोई सूचना इतिहास नहीं।",
+            "История уведомлений пока пуста.",
+            "ابھی اطلاعات کی کوئی ہسٹری نہیں۔",
+        ]));
         return;
     }
 
@@ -1989,7 +2147,7 @@ fn render_notifications_tab(
                     crate::ui_icons::icon(ui, n.kind.icon(), 12.0, accent);
                     ui.colored_label(
                         accent,
-                        RichText::new(format!("[{}] {}", n.kind.tag_label(tr), n.title)).strong(),
+                        RichText::new(format!("[{}] {}", n.kind.tag_label(lang), n.title)).strong(),
                     );
                     if !n.message.is_empty() {
                         ui.label(&n.message);
@@ -1998,7 +2156,18 @@ fn render_notifications_tab(
                         ui.weak(&n.detail);
                     }
                     if let Some(sym) = &n.symbol {
-                        let chart_lbl = if tr { "Grafik" } else { "Chart" };
+                        let chart_lbl = lang.pick([
+                            "Chart",
+                            "Grafik",
+                            "Chart",
+                            "Graphique",
+                            "Gráfico",
+                            "Grafico",
+                            "Gráfico",
+                            "चार्ट",
+                            "График",
+                            "چارٹ",
+                        ]);
                         if ui.small_button(chart_lbl).clicked() {
                             actions.push(ToolboxAction::OpenSymbolChart(sym.clone()));
                         }

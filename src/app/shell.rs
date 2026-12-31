@@ -158,11 +158,32 @@ impl AdvancedMetaApp {
         let mut chosen_layout = None;
         let row_h = ui.available_height().max(22.0);
         let left_w = (ui.available_width() - super::menu_commands::TITLEBAR_CONTROLS_WIDTH - 4.0).max(0.0);
+        let is_maximized =
+            ctx.input(|i| i.viewport().maximized == Some(true)) || self.window_maximized;
+        let drag_zone = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(left_w, row_h));
+        if !is_maximized && !egui::Popup::is_any_open(ctx) {
+            let should_drag = ctx.input(|i| {
+                i.pointer.primary_down()
+                    && i.pointer
+                        .press_origin()
+                        .is_some_and(|o| drag_zone.contains(o))
+                    && i.pointer
+                        .latest_pos()
+                        .zip(i.pointer.press_origin())
+                        .is_some_and(|(p, o)| p.distance(o) >= 5.0)
+            });
+            if should_drag {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(left_w, row_h),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    ui.set_max_width(left_w);
+                    let clip = ui.clip_rect().intersect(ui.max_rect());
+                    ui.set_clip_rect(clip);
                     // Tabs leave room for the full toolbar; on narrow windows they
                     // keep up to 30% while the timeframes collapse into a combo.
                     const FULL_BODY_W: f32 = 720.0;
@@ -204,18 +225,16 @@ impl AdvancedMetaApp {
         chosen_layout: &mut Option<ChartLayout>,
     ) {
         let s = self.s();
-        ui.horizontal_wrapped(|ui| {
-            // Collapse the timeframe row into its single
-            // drop-down button once there isn't room left for
-            // it *and* everything that still has to follow in this row
-            // (Vol/Orders toggles, the chart-layout combo, the account
-            // combo) -- otherwise that full row either wrapped onto a
-            // second line or ran out past the row's edge, landing right
-            // under/through the other labels and the window buttons.
+        let is_maximized =
+            ui.ctx().input(|i| i.viewport().maximized == Some(true)) || self.window_maximized;
+        ui.horizontal(|ui| {
+            // Collapse the timeframe row into its single drop-down button when the
+            // window is not maximized or when there isn't room for the full row +
+            // following controls, keeping the top bar strictly single-line.
             const TF_BUTTON_W: f32 = 36.0;
-            const REST_OF_ROW_MIN_W: f32 = 320.0;
+            const REST_OF_ROW_MIN_W: f32 = 360.0;
             let tf_row_w = self.top_bar_timeframes.len() as f32 * TF_BUTTON_W;
-            let narrow = ui.available_width() < tf_row_w + REST_OF_ROW_MIN_W;
+            let narrow = !is_maximized || ui.available_width() < tf_row_w + REST_OF_ROW_MIN_W;
             self.render_timeframe_bar(ui, narrow, chosen_tf);
 
             ui.separator();
@@ -420,6 +439,9 @@ impl AdvancedMetaApp {
                 .max_size(self.right_drawer_width)
                 .show_separator_line(true)
                 .show(ui, |ui| {
+                    let clip = ui.clip_rect().intersect(ui.max_rect());
+                    ui.set_clip_rect(clip);
+                    ui.set_max_width(ui.available_width());
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     ui.horizontal(|ui| {
                         let title = match active_tab {
@@ -431,13 +453,18 @@ impl AdvancedMetaApp {
                             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
                             RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
                             RightDrawerTab::News => s.shell.drawer_news_title,
-                            RightDrawerTab::Info => {
-                                if matches!(self.language, Language::Turkish) {
-                                    "BİLGİ"
-                                } else {
-                                    "INFORMATION"
-                                }
-                            }
+                            RightDrawerTab::Info => self.language.pick([
+                                "INFORMATION",
+                                "BİLGİ",
+                                "INFORMATION",
+                                "INFORMATIONS",
+                                "INFORMACIÓN",
+                                "INFORMAZIONI",
+                                "INFORMAÇÕES",
+                                "जानकारी",
+                                "ИНФОРМАЦИЯ",
+                                "معلومات",
+                            ]),
                             RightDrawerTab::Settings => s.settings.window_title,
                             RightDrawerTab::None => "",
                         };
@@ -606,44 +633,6 @@ impl AdvancedMetaApp {
 
             ui.add_space(4.0);
 
-            let acc_active =
-                self.right_drawer == RightDrawerTab::Accounts || self.right_overlay_tab == Some(RightDrawerTab::Accounts);
-            let acc_resp = draw_right_rail_button(
-                ui,
-                acc_active,
-                pal,
-                egui::include_image!("../../assets/icons/accounts.svg"),
-                self.multi_copy_enabled.then_some(pal.ok_fg),
-            )
-                .on_hover_text(s.shell.rail_accounts_hover);
-            if acc_resp.hovered() {
-                hovered_tab = Some(RightDrawerTab::Accounts);
-            }
-            if acc_resp.clicked() {
-                self.handle_right_rail_click(RightDrawerTab::Accounts, docked);
-            }
-
-            ui.add_space(4.0);
-
-            let guardian_active =
-                self.right_drawer == RightDrawerTab::Guardian || self.right_overlay_tab == Some(RightDrawerTab::Guardian);
-            let guardian_resp = draw_right_rail_button(
-                ui,
-                guardian_active,
-                pal,
-                egui::include_image!("../../assets/icons/guardian.svg"),
-                self.guardian_config.enabled.then_some(pal.ok_fg),
-            )
-                    .on_hover_text(s.shell.rail_guardian_hover);
-            if guardian_resp.hovered() {
-                hovered_tab = Some(RightDrawerTab::Guardian);
-            }
-            if guardian_resp.clicked() {
-                self.handle_right_rail_click(RightDrawerTab::Guardian, docked);
-            }
-
-            ui.add_space(4.0);
-
             let agenda_active =
                 self.right_drawer == RightDrawerTab::Agenda || self.right_overlay_tab == Some(RightDrawerTab::Agenda);
             let agenda_tint = self.current_month_live_net().and_then(|net| {
@@ -696,7 +685,8 @@ impl AdvancedMetaApp {
                     let phase = (t_sec % cycle) / cycle;
                     let wave = 0.5 + 0.5 * (phase * std::f32::consts::TAU).cos();
                     let alpha = 0.15 + 0.85 * wave;
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                    let step_ms = if half_s <= 3.0 { 120 } else { 250 };
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(step_ms));
                     Some(base_col.linear_multiply(alpha))
                 } else {
                     Some(base_col)
@@ -739,13 +729,60 @@ impl AdvancedMetaApp {
                 self.handle_right_rail_click(RightDrawerTab::Settings, docked);
             }
 
+            ui.add_space(4.0);
+
+            let guardian_active = self.right_drawer == RightDrawerTab::Guardian
+                || self.right_overlay_tab == Some(RightDrawerTab::Guardian);
+            let guardian_resp = draw_right_rail_button(
+                ui,
+                guardian_active,
+                pal,
+                egui::include_image!("../../assets/icons/guardian.svg"),
+                self.guardian_config.enabled.then_some(pal.ok_fg),
+            )
+            .on_hover_text(s.shell.rail_guardian_hover);
+            if guardian_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Guardian);
+            }
+            if guardian_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::Guardian, docked);
+            }
+
+            ui.add_space(4.0);
+
+            let acc_active = self.right_drawer == RightDrawerTab::Accounts
+                || self.right_overlay_tab == Some(RightDrawerTab::Accounts);
+            let acc_resp = draw_right_rail_button(
+                ui,
+                acc_active,
+                pal,
+                egui::include_image!("../../assets/icons/accounts.svg"),
+                self.multi_copy_enabled.then_some(pal.ok_fg),
+            )
+            .on_hover_text(s.shell.rail_accounts_hover);
+            if acc_resp.hovered() {
+                hovered_tab = Some(RightDrawerTab::Accounts);
+            }
+            if acc_resp.clicked() {
+                self.handle_right_rail_click(RightDrawerTab::Accounts, docked);
+            }
+
+            ui.add_space(4.0);
+
             let info_active = self.right_drawer == RightDrawerTab::Info
                 || self.right_overlay_tab == Some(RightDrawerTab::Info);
-            let info_tip = if matches!(self.language, Language::Turkish) {
-                "Bilgi"
-            } else {
-                "Information"
-            };
+            let info_tip = self.language.pick([
+                "Information",
+                "Bilgi",
+                "Information",
+                "Informations",
+                "Información",
+                "Informazioni",
+                "Informações",
+                "जानकारी",
+                "Информация",
+                "معلومات",
+            ]);
             let info_resp = draw_right_rail_button(
                 ui,
                 info_active,
@@ -938,13 +975,18 @@ impl AdvancedMetaApp {
             RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
             RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
             RightDrawerTab::News => s.shell.drawer_news_title,
-            RightDrawerTab::Info => {
-                if matches!(self.language, Language::Turkish) {
-                    "BİLGİ"
-                } else {
-                    "INFORMATION"
-                }
-            }
+            RightDrawerTab::Info => self.language.pick([
+                "INFORMATION",
+                "BİLGİ",
+                "INFORMATION",
+                "INFORMATIONS",
+                "INFORMACIÓN",
+                "INFORMAZIONI",
+                "INFORMAÇÕES",
+                "जानकारी",
+                "ИНФОРМАЦИЯ",
+                "معلومات",
+            ]),
             RightDrawerTab::Settings => s.settings.window_title,
             RightDrawerTab::None => "",
         };
@@ -1100,10 +1142,18 @@ impl AdvancedMetaApp {
                     } else {
                         ui.visuals().text_color()
                     };
-                    let nc_tip = match lang {
-                        crate::i18n::Language::English => "Notification Center",
-                        crate::i18n::Language::Turkish => "Bildirim Merkezi",
-                    };
+                    let nc_tip = lang.pick([
+                        "Notification Center",
+                        "Bildirim Merkezi",
+                        "Benachrichtigungszentrale",
+                        "Centre de notifications",
+                        "Centro de notificaciones",
+                        "Centro notifiche",
+                        "Central de notificações",
+                        "सूचना केंद्र",
+                        "Центр уведомлений",
+                        "اطلاعاتی مرکز",
+                    ]);
                     let nc_resp = if unread > 0 {
                         crate::ui_icons::icon_text_button(
                             ui,
@@ -1188,36 +1238,47 @@ impl AdvancedMetaApp {
         if self.mt5_connected || self.mt5_wait_dismissed || self.show_welcome_changelog {
             return;
         }
-        let tr = matches!(self.language, Language::Turkish);
-        let target_exe = crate::worker::resolve_rust_target_exe(&self.selected_terminal, &self.terminals);
+        let lang = self.language;
+        let target_exe =crate::worker::resolve_rust_target_exe(&self.selected_terminal, &self.terminals);
         let pipe_open = !target_exe.is_empty() && crate::mt5_pipe::pipe_exists_in_namespace(&target_exe);
-        let title = if tr {
-            "MetaTrader 5 Bağlantısı"
-        } else {
-            "MetaTrader 5 Status"
-        };
+        let title = lang.pick([
+            "MetaTrader 5 Status",
+            "MetaTrader 5 Bağlantısı",
+            "MetaTrader-5-Status",
+            "État de MetaTrader 5",
+            "Estado de MetaTrader 5",
+            "Stato di MetaTrader 5",
+            "Status do MetaTrader 5",
+            "MetaTrader 5 स्थिति",
+            "Состояние MetaTrader 5",
+            "MetaTrader 5 کی حالت",
+        ]);
         let (headline, detail) = if pipe_open || self.terminal_switching {
-            if tr {
-                (
-                    "MetaTrader 5 hazırlanıyor...",
-                    "Terminal başlatılıyor ve piyasa verileri hazırlanıyor.",
-                )
-            } else {
-                (
-                    "Getting ready MetaTrader 5...",
-                    "Initializing terminal and preparing market data.",
-                )
-            }
-        } else if tr {
-            (
-                "MetaTrader 5 çalışmıyor — hazırlanıyor...",
-                "MetaTrader 5 henüz çalışmıyor veya başlatılıyor.",
-            )
+            lang.pick([
+                ("Getting ready MetaTrader 5...", "Initializing terminal and preparing market data."),
+                ("MetaTrader 5 hazırlanıyor...", "Terminal başlatılıyor ve piyasa verileri hazırlanıyor."),
+                ("MetaTrader 5 wird vorbereitet...", "Terminal wird initialisiert und Marktdaten werden vorbereitet."),
+                ("Préparation de MetaTrader 5...", "Initialisation du terminal et préparation des données de marché."),
+                ("Preparando MetaTrader 5...", "Inicializando el terminal y preparando los datos de mercado."),
+                ("Preparazione di MetaTrader 5...", "Inizializzazione del terminale e preparazione dei dati di mercato."),
+                ("Preparando o MetaTrader 5...", "Inicializando o terminal e preparando os dados de mercado."),
+                ("MetaTrader 5 तैयार हो रहा है...", "टर्मिनल शुरू हो रहा है और बाज़ार डेटा तैयार किया जा रहा है।"),
+                ("Подготовка MetaTrader 5...", "Запуск терминала и подготовка рыночных данных."),
+                ("MetaTrader 5 تیار ہو رہا ہے...", "ٹرمینل شروع ہو رہا ہے اور مارکیٹ ڈیٹا تیار کیا جا رہا ہے۔"),
+            ])
         } else {
-            (
-                "MetaTrader 5 is not running — getting ready...",
-                "MetaTrader 5 is not running yet or is still starting up.",
-            )
+            lang.pick([
+                ("MetaTrader 5 is not running — getting ready...", "MetaTrader 5 is not running yet or is still starting up."),
+                ("MetaTrader 5 çalışmıyor — hazırlanıyor...", "MetaTrader 5 henüz çalışmıyor veya başlatılıyor."),
+                ("MetaTrader 5 läuft nicht — wird vorbereitet...", "MetaTrader 5 läuft noch nicht oder wird gerade gestartet."),
+                ("MetaTrader 5 n'est pas lancé — préparation...", "MetaTrader 5 n'est pas encore lancé ou est en cours de démarrage."),
+                ("MetaTrader 5 no se está ejecutando — preparando...", "MetaTrader 5 aún no se está ejecutando o se está iniciando."),
+                ("MetaTrader 5 non è in esecuzione — preparazione...", "MetaTrader 5 non è ancora in esecuzione o si sta avviando."),
+                ("O MetaTrader 5 não está em execução — preparando...", "O MetaTrader 5 ainda não está em execução ou está iniciando."),
+                ("MetaTrader 5 नहीं चल रहा — तैयार हो रहा है...", "MetaTrader 5 अभी नहीं चल रहा है या शुरू हो रहा है।"),
+                ("MetaTrader 5 не запущен — подготовка...", "MetaTrader 5 ещё не запущен или запускается."),
+                ("MetaTrader 5 نہیں چل رہا — تیار ہو رہا ہے...", "MetaTrader 5 ابھی نہیں چل رہا یا شروع ہو رہا ہے۔"),
+            ])
         };
 
         let mut open = true;
@@ -1267,11 +1328,18 @@ impl AdvancedMetaApp {
                 if !pipe_open && !target_exe.is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        let btn_lbl = if tr {
-                            "MetaTrader 5'i Başlat"
-                        } else {
-                            "Launch MetaTrader 5"
-                        };
+                        let btn_lbl = lang.pick([
+                            "Launch MetaTrader 5",
+                            "MetaTrader 5'i Başlat",
+                            "MetaTrader 5 starten",
+                            "Lancer MetaTrader 5",
+                            "Iniciar MetaTrader 5",
+                            "Avvia MetaTrader 5",
+                            "Iniciar MetaTrader 5",
+                            "MetaTrader 5 शुरू करें",
+                            "Запустить MetaTrader 5",
+                            "MetaTrader 5 شروع کریں",
+                        ]);
                         if ui.button(btn_lbl).clicked() {
                             crate::worker::relaunch_mt5(&target_exe);
                         }
@@ -1525,7 +1593,7 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
     }
 
     pub(super) fn render_right_info(&mut self, ui: &mut egui::Ui) {
-        let tr = matches!(self.language, Language::Turkish);
+        let lang = self.language;
         let pal = self.palette();
         const GITHUB_URL: &str = "https://github.com/LynXRZ/Advanced-Meta-UI";
         const DISCORD_URL: &str = "https://discord.gg/DVaUtwcwG";
@@ -1673,24 +1741,92 @@ fn draw_qr_code(ui: &mut egui::Ui, data: &str, size_px: f32) {
                 });
 
                 ui.add_space(10.0);
-                let changelog_lbl = if tr {
-                    "Değişiklik Geçmişi"
-                } else {
-                    "Changelog"
-                };
+                let changelog_lbl = lang.pick([
+                    "Changelog",
+                    "Değişiklik Geçmişi",
+                    "Änderungsprotokoll",
+                    "Journal des modifications",
+                    "Registro de cambios",
+                    "Registro modifiche",
+                    "Registro de alterações",
+                    "बदलाव सूची",
+                    "История изменений",
+                    "تبدیلیوں کی فہرست",
+                ]);
                 if ui.button(changelog_lbl).clicked() {
                     self.welcome_step = super::WelcomeStep::Changelog;
                     self.show_welcome_changelog = true;
                 }
 
+                ui.add_space(6.0);
+                let check_lbl = if self.update_check_rx.is_some() && self.manual_update_check {
+                    lang.pick([
+                        "Checking for Updates...",
+                        "Güncellemeler Kontrol Ediliyor...",
+                        "Suche nach Updates...",
+                        "Recherche de mises à jour...",
+                        "Buscando actualizaciones...",
+                        "Verifica aggiornamenti...",
+                        "Verificando atualizações...",
+                        "अपडेट की जाँच हो रही है...",
+                        "Проверка обновлений...",
+                        "اپ ڈیٹس چیک ہو رہی ہیں...",
+                    ])
+                } else {
+                    lang.pick([
+                        "Check for Updates",
+                        "Güncellemeleri Kontrol Et",
+                        "Nach Updates suchen",
+                        "Vérifier les mises à jour",
+                        "Buscar actualizaciones",
+                        "Controlla aggiornamenti",
+                        "Verificar atualizações",
+                        "अपडेट जांचें",
+                        "Проверить обновления",
+                        "اپ ڈیٹس چیک کریں",
+                    ])
+                };
+                let checking = self.update_check_rx.is_some();
+                if ui
+                    .add_enabled(!checking, egui::Button::new(check_lbl))
+                    .clicked()
+                {
+                    self.up_to_date_notice = false;
+                    self.manual_update_check = true;
+                    self.update_check_rx = Some(spawn_update_check(ui.ctx().clone()));
+                }
+                if self.up_to_date_notice && self.update_available.is_none() {
+                    ui.add_space(4.0);
+                    let up_lbl = lang.pick([
+                        "You are up to date.",
+                        "Sürümünüz güncel.",
+                        "Sie sind auf dem neuesten Stand.",
+                        "Vous êtes à jour.",
+                        "Estás actualizado.",
+                        "Sei aggiornato.",
+                        "Você está atualizado.",
+                        "आपका संस्करण अद्यतित है।",
+                        "У вас последняя версия.",
+                        "آپ کا ورژن اپ ٹو ڈیٹ ہے۔",
+                    ]);
+                    ui.small(egui::RichText::new(up_lbl).color(pal.ok_fg));
+                }
+
                 ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
-                let donate_lbl = if tr {
-                    "Kripto Bağış Adresleri"
-                } else {
-                    "Crypto Donation Addresses"
-                };
+                let donate_lbl = lang.pick([
+                    "Crypto Donation Addresses",
+                    "Kripto Bağış Adresleri",
+                    "Krypto-Spendenadressen",
+                    "Adresses de don en crypto",
+                    "Direcciones para donaciones en cripto",
+                    "Indirizzi per donazioni in cripto",
+                    "Endereços para doações em cripto",
+                    "क्रिप्टो दान पते",
+                    "Криптоадреса для пожертвований",
+                    "کرپٹو عطیات کے پتے",
+                ]);
                 ui.label(egui::RichText::new(donate_lbl).strong());
                 ui.add_space(6.0);
             });
@@ -1819,9 +1955,15 @@ impl AdvancedMetaApp {
                 Ok(Some(info)) => {
                     self.update_available = Some(info);
                     self.show_update_modal = true;
+                    self.manual_update_check = false;
+                    self.up_to_date_notice = false;
                     self.update_check_rx = None;
                 }
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.manual_update_check {
+                        self.up_to_date_notice = true;
+                        self.manual_update_check = false;
+                    }
                     self.update_check_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1833,12 +1975,19 @@ impl AdvancedMetaApp {
         let Some(info) = self.update_available.clone() else {
             return;
         };
-        let tr = matches!(self.language, Language::Turkish);
-        let title = if tr {
-            "Güncelleme Mevcut"
-        } else {
-            "Update Available"
-        };
+        let lang = self.language;
+        let title = lang.pick([
+            "Update Available",
+            "Güncelleme Mevcut",
+            "Update verfügbar",
+            "Mise à jour disponible",
+            "Actualización disponible",
+            "Aggiornamento disponibile",
+            "Atualização disponível",
+            "अपडेट उपलब्ध",
+            "Доступно обновление",
+            "اپ ڈیٹ دستیاب ہے",
+        ]);
         let mut open = true;
         let mut close_now = false;
         let mut open_releases = false;
@@ -1854,21 +2003,37 @@ impl AdvancedMetaApp {
                 ui.set_min_width(340.0);
                 super::modal_title_bar(ui, title, &mut open);
                 ui.add_space(4.0);
-                ui.label(if tr {
-                    format!(
-                        "Advanced Meta UI için yeni bir sürüm yayınlandı: {}",
-                        info.latest_tag
-                    )
-                } else {
-                    format!(
-                        "A new version of Advanced Meta UI is available: {}",
-                        info.latest_tag
-                    )
-                });
+                ui.label(format!(
+                    "{}: {}",
+                    lang.pick([
+                        "A new version of Advanced Meta UI is available",
+                        "Advanced Meta UI için yeni bir sürüm yayınlandı",
+                        "Eine neue Version von Advanced Meta UI ist verfügbar",
+                        "Une nouvelle version d'Advanced Meta UI est disponible",
+                        "Hay una nueva versión de Advanced Meta UI disponible",
+                        "È disponibile una nuova versione di Advanced Meta UI",
+                        "Uma nova versão do Advanced Meta UI está disponível",
+                        "Advanced Meta UI का नया संस्करण उपलब्ध है",
+                        "Доступна новая версия Advanced Meta UI",
+                        "Advanced Meta UI کا نیا ورژن دستیاب ہے",
+                    ]),
+                    info.latest_tag
+                ));
                 ui.small(
                     egui::RichText::new(format!(
                         "{}: {}  →  {}",
-                        if tr { "Mevcut" } else { "Current" },
+                        lang.pick([
+                            "Current",
+                            "Mevcut",
+                            "Aktuell",
+                            "Actuelle",
+                            "Actual",
+                            "Attuale",
+                            "Atual",
+                            "वर्तमान",
+                            "Текущая",
+                            "موجودہ",
+                        ]),
                         crate::config::APP_VERSION,
                         info.latest_tag
                     ))
@@ -1876,18 +2041,36 @@ impl AdvancedMetaApp {
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let btn_lbl = if tr {
-                        "Sürümler Sayfasını Aç"
-                    } else {
-                        "Open Releases Page"
-                    };
+                    let btn_lbl = lang.pick([
+                        "Open Releases Page",
+                        "Sürümler Sayfasını Aç",
+                        "Release-Seite öffnen",
+                        "Ouvrir la page des versions",
+                        "Abrir página de versiones",
+                        "Apri la pagina delle release",
+                        "Abrir página de versões",
+                        "रिलीज़ पेज खोलें",
+                        "Открыть страницу релизов",
+                        "ریلیز کا صفحہ کھولیں",
+                    ]);
                     if ui.button(egui::RichText::new(btn_lbl).strong()).clicked() {
                         open_releases = true;
                         close_now = true;
                     }
                     ui.hyperlink_to(RELEASES_PAGE_URL, &info.release_url);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(if tr { "Daha Sonra" } else { "Later" }).clicked() {
+                        if ui.button(lang.pick([
+                            "Later",
+                            "Daha Sonra",
+                            "Später",
+                            "Plus tard",
+                            "Más tarde",
+                            "Più tardi",
+                            "Mais tarde",
+                            "बाद में",
+                            "Позже",
+                            "بعد میں",
+                        ])).clicked() {
                             close_now = true;
                         }
                     });
@@ -1913,6 +2096,18 @@ impl AdvancedMetaApp {
                     SettingsTab::Theme => s.settings.tab_theme,
                     SettingsTab::Chart => s.settings.tab_chart,
                     SettingsTab::Workspace => s.settings.tab_workspace,
+                    SettingsTab::Performance => self.language.pick([
+                        "Performance",
+                        "Performans",
+                        "Leistung",
+                        "Performances",
+                        "Rendimiento",
+                        "Prestazioni",
+                        "Desempenho",
+                        "प्रदर्शन",
+                        "Производительность",
+                        "کارکردگی",
+                    ]),
                     SettingsTab::Connection => s.settings.tab_connection,
                 };
                 if ui.selectable_label(self.settings_tab == tab, lbl).clicked() {
@@ -1927,6 +2122,8 @@ impl AdvancedMetaApp {
             .id_salt("right_settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 match self.settings_tab {
                     SettingsTab::General => {
                         ui.strong(s.settings.theme_heading);
@@ -1953,14 +2150,16 @@ impl AdvancedMetaApp {
                                 FontPreset::Consolas => "Consolas",
                                 FontPreset::LucidaConsole => "Lucida Console",
                                 FontPreset::Roboto => "Roboto",
+                                FontPreset::NirmalaUi => "Nirmala UI",
                                 FontPreset::EguiDefault => s.settings.font_default,
                             };
                             ui.label(s.settings.font_label);
+                            let supported_fonts = FontPreset::supported_for_language(self.language);
                             egui::ComboBox::from_id_salt("font_preset")
                                 .width(200.0)
                                 .selected_text(name(self.font_preset))
                                 .show_ui(ui, |ui| {
-                                    for preset in FontPreset::ALL {
+                                    for &preset in supported_fonts {
                                         ui.selectable_value(&mut self.font_preset, preset, name(preset));
                                     }
                                 });
@@ -1980,14 +2179,23 @@ impl AdvancedMetaApp {
                         ui.separator();
                         ui.strong(s.settings.language_heading);
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            for lang_opt in Language::ALL {
-                                let selected = self.language == lang_opt;
-                                if ui.radio(selected, lang_opt.display_name()).clicked() && !selected {
-                                    chosen_language = Some(lang_opt);
+                        egui::ComboBox::from_id_salt("settings_language_combo")
+                            .width(200.0)
+                            .selected_text(self.language.display_name())
+                            .show_ui(ui, |ui| {
+                                for lang_opt in Language::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            self.language == lang_opt,
+                                            lang_opt.display_name(),
+                                        )
+                                        .clicked()
+                                        && self.language != lang_opt
+                                    {
+                                        chosen_language = Some(lang_opt);
+                                    }
                                 }
-                            }
-                        });
+                            });
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -2054,14 +2262,37 @@ impl AdvancedMetaApp {
                         }
                     }
                     SettingsTab::Theme => {
-                        let tr = self.language == Language::Turkish;
+                        let lang = self.language;
+                        let t = |all: [&'static str; 10]| lang.pick(all);
                         ui.horizontal(|ui| {
                             ui.checkbox(
                                 &mut self.custom_theme.enabled,
-                                if tr { "Özel Temayı Etkinleştir" } else { "Enable Custom Theme" },
+                                t([
+                                    "Enable Custom Theme",
+                                    "Özel Temayı Etkinleştir",
+                                    "Eigenes Design aktivieren",
+                                    "Activer le thème personnalisé",
+                                    "Activar tema personalizado",
+                                    "Attiva tema personalizzato",
+                                    "Ativar tema personalizado",
+                                    "कस्टम थीम सक्षम करें",
+                                    "Включить свою тему",
+                                    "کسٹم تھیم فعال کریں",
+                                ]),
                             );
                             if ui
-                                .small_button(if tr { "Koyu Varsayılan" } else { "Dark Preset" })
+                                .small_button(t([
+                                    "Dark Preset",
+                                    "Koyu Varsayılan",
+                                    "Dunkle Vorlage",
+                                    "Préréglage sombre",
+                                    "Ajuste oscuro",
+                                    "Predefinito scuro",
+                                    "Predefinição escura",
+                                    "गहरा प्रीसेट",
+                                    "Тёмный пресет",
+                                    "گہرا پری سیٹ",
+                                ]))
                                 .clicked()
                             {
                                 let was_enabled = self.custom_theme.enabled;
@@ -2069,7 +2300,18 @@ impl AdvancedMetaApp {
                                 self.custom_theme.enabled = was_enabled;
                             }
                             if ui
-                                .small_button(if tr { "Açık Varsayılan" } else { "Light Preset" })
+                                .small_button(t([
+                                    "Light Preset",
+                                    "Açık Varsayılan",
+                                    "Helle Vorlage",
+                                    "Préréglage clair",
+                                    "Ajuste claro",
+                                    "Predefinito chiaro",
+                                    "Predefinição clara",
+                                    "हल्का प्रीसेट",
+                                    "Светлый пресет",
+                                    "ہلکا پری سیٹ",
+                                ]))
                                 .clicked()
                             {
                                 let was_enabled = self.custom_theme.enabled;
@@ -2084,76 +2326,274 @@ impl AdvancedMetaApp {
                             .max_height(360.0)
                             .show(ui, |ui| {
                                 ui.add_enabled_ui(self.custom_theme.enabled, |ui| {
-                                    ui.strong(if tr { "Mumlar" } else { "Candles" });
+                                    ui.strong(t([
+                                        "Candles",
+                                        "Mumlar",
+                                        "Kerzen",
+                                        "Bougies",
+                                        "Velas",
+                                        "Candele",
+                                        "Velas",
+                                        "कैंडल",
+                                        "Свечи",
+                                        "کینڈلز",
+                                    ]));
                                     edit_rgba_pair(
                                         ui,
-                                        if tr { "Yükseliş / Düşüş Gövde" } else { "Bullish / Bearish Body" },
+                                        t([
+                                            "Bullish / Bearish Body",
+                                            "Yükseliş / Düşüş Gövde",
+                                            "Körper steigend / fallend",
+                                            "Corps haussier / baissier",
+                                            "Cuerpo alcista / bajista",
+                                            "Corpo rialzista / ribassista",
+                                            "Corpo de alta / baixa",
+                                            "तेज़ी / मंदी बॉडी",
+                                            "Тело: рост / падение",
+                                            "تیزی / مندی باڈی",
+                                        ]),
                                         &mut self.custom_theme.up_body,
                                         &mut self.custom_theme.down_body,
                                     );
                                     edit_rgba_pair(
                                         ui,
-                                        if tr { "Yükseliş / Düşüş Fitil" } else { "Bullish / Bearish Wick" },
+                                        t([
+                                            "Bullish / Bearish Wick",
+                                            "Yükseliş / Düşüş Fitil",
+                                            "Docht steigend / fallend",
+                                            "Mèche haussière / baissière",
+                                            "Mecha alcista / bajista",
+                                            "Ombra rialzista / ribassista",
+                                            "Pavio de alta / baixa",
+                                            "तेज़ी / मंदी विक",
+                                            "Тень: рост / падение",
+                                            "تیزی / مندی وِک",
+                                        ]),
                                         &mut self.custom_theme.up_wick,
                                         &mut self.custom_theme.down_wick,
                                     );
                                     edit_rgba_pair(
                                         ui,
-                                        if tr { "Yükseliş / Düşüş Kenarlık" } else { "Bullish / Bearish Border" },
+                                        t([
+                                            "Bullish / Bearish Border",
+                                            "Yükseliş / Düşüş Kenarlık",
+                                            "Rand steigend / fallend",
+                                            "Bordure haussière / baissière",
+                                            "Borde alcista / bajista",
+                                            "Bordo rialzista / ribassista",
+                                            "Borda de alta / baixa",
+                                            "तेज़ी / मंदी बॉर्डर",
+                                            "Контур: рост / падение",
+                                            "تیزی / مندی بارڈر",
+                                        ]),
                                         &mut self.custom_theme.up_border,
                                         &mut self.custom_theme.down_border,
                                     );
 
                                     ui.add_space(6.0);
                                     ui.separator();
-                                    ui.strong(if tr { "Grafik & Göstergeler" } else { "Chart & Indicators" });
-                                    edit_rgba_single(ui, if tr { "Grafik Arka Planı" } else { "Chart Background" }, &mut self.custom_theme.chart_bg);
-                                    edit_rgba_single(ui, if tr { "Izgara" } else { "Grid Lines" }, &mut self.custom_theme.chart_grid);
-                                    edit_rgba_single(ui, if tr { "Eksen Yazısı" } else { "Axis Text" }, &mut self.custom_theme.axis_text);
-                                    edit_rgba_single(ui, if tr { "Artı İmleç" } else { "Crosshair" }, &mut self.custom_theme.crosshair_stroke);
-                                    edit_rgba_single(ui, if tr { "Alış (Bid) Çizgisi" } else { "Bid Line" }, &mut self.custom_theme.bid_line);
-                                    edit_rgba_single(ui, if tr { "Çizgi Grafik" } else { "Line Series" }, &mut self.custom_theme.line_series);
+                                    ui.strong(t([
+                                        "Chart & Indicators",
+                                        "Grafik & Göstergeler",
+                                        "Chart & Indikatoren",
+                                        "Graphique et indicateurs",
+                                        "Gráfico e indicadores",
+                                        "Grafico e indicatori",
+                                        "Gráfico e indicadores",
+                                        "चार्ट और इंडिकेटर",
+                                        "График и индикаторы",
+                                        "چارٹ اور انڈیکیٹرز",
+                                    ]));
+                                    edit_rgba_single(ui, t([
+                                        "Chart Background",
+                                        "Grafik Arka Planı",
+                                        "Chart-Hintergrund",
+                                        "Fond du graphique",
+                                        "Fondo del gráfico",
+                                        "Sfondo del grafico",
+                                        "Fundo do gráfico",
+                                        "चार्ट पृष्ठभूमि",
+                                        "Фон графика",
+                                        "چارٹ کا پس منظر",
+                                    ]), &mut self.custom_theme.chart_bg);
+                                    edit_rgba_single(ui, t([
+                                        "Grid Lines",
+                                        "Izgara",
+                                        "Gitterlinien",
+                                        "Lignes de grille",
+                                        "Líneas de cuadrícula",
+                                        "Linee della griglia",
+                                        "Linhas de grade",
+                                        "ग्रिड लाइनें",
+                                        "Линии сетки",
+                                        "گرڈ لائنیں",
+                                    ]), &mut self.custom_theme.chart_grid);
+                                    edit_rgba_single(ui, t([
+                                        "Axis Text",
+                                        "Eksen Yazısı",
+                                        "Achsenbeschriftung",
+                                        "Texte des axes",
+                                        "Texto de los ejes",
+                                        "Testo degli assi",
+                                        "Texto dos eixos",
+                                        "अक्ष टेक्स्ट",
+                                        "Текст осей",
+                                        "محور کا متن",
+                                    ]), &mut self.custom_theme.axis_text);
+                                    edit_rgba_single(ui, t([
+                                        "Crosshair",
+                                        "Artı İmleç",
+                                        "Fadenkreuz",
+                                        "Réticule",
+                                        "Cruz del cursor",
+                                        "Mirino",
+                                        "Cruz do cursor",
+                                        "क्रॉसहेयर",
+                                        "Перекрестие",
+                                        "کراس ہیئر",
+                                    ]), &mut self.custom_theme.crosshair_stroke);
+                                    edit_rgba_single(ui, t([
+                                        "Bid Line",
+                                        "Alış (Bid) Çizgisi",
+                                        "Bid-Linie",
+                                        "Ligne Bid",
+                                        "Línea Bid",
+                                        "Linea Bid",
+                                        "Linha Bid",
+                                        "Bid लाइन",
+                                        "Линия Bid",
+                                        "Bid لائن",
+                                    ]), &mut self.custom_theme.bid_line);
+                                    edit_rgba_single(ui, t([
+                                        "Line Series",
+                                        "Çizgi Grafik",
+                                        "Liniendiagramm",
+                                        "Courbe",
+                                        "Gráfico de líneas",
+                                        "Grafico a linee",
+                                        "Gráfico de linha",
+                                        "लाइन सीरीज़",
+                                        "Линейный график",
+                                        "لائن سیریز",
+                                    ]), &mut self.custom_theme.line_series);
                                     edit_rgba_pair(ui, "EMA 20 / EMA 50", &mut self.custom_theme.ema20, &mut self.custom_theme.ema50);
 
                                     ui.add_space(6.0);
                                     ui.separator();
-                                    ui.strong(if tr { "Grafik Sekmeleri" } else { "Chart Tabs" });
+                                    ui.strong(t([
+                                        "Chart Tabs",
+                                        "Grafik Sekmeleri",
+                                        "Chart-Tabs",
+                                        "Onglets de graphique",
+                                        "Pestañas de gráficos",
+                                        "Schede dei grafici",
+                                        "Abas de gráficos",
+                                        "चार्ट टैब",
+                                        "Вкладки графиков",
+                                        "چارٹ ٹیبز",
+                                    ]));
                                     edit_rgba_pair(
                                         ui,
-                                        if tr { "Etkin / Pasif Arka Plan" } else { "Active / Inactive BG" },
+                                        t([
+                                            "Active / Inactive BG",
+                                            "Etkin / Pasif Arka Plan",
+                                            "Hintergrund aktiv / inaktiv",
+                                            "Fond actif / inactif",
+                                            "Fondo activo / inactivo",
+                                            "Sfondo attivo / inattivo",
+                                            "Fundo ativo / inativo",
+                                            "सक्रिय / निष्क्रिय पृष्ठभूमि",
+                                            "Фон: активная / неактивная",
+                                            "فعال / غیر فعال پس منظر",
+                                        ]),
                                         &mut self.custom_theme.tab_active_bg,
                                         &mut self.custom_theme.tab_inactive_bg,
                                     );
                                     edit_rgba_pair(
                                         ui,
-                                        if tr { "Etkin Yazı / Vurgu" } else { "Active Text / Accent" },
+                                        t([
+                                            "Active Text / Accent",
+                                            "Etkin Yazı / Vurgu",
+                                            "Aktiver Text / Akzent",
+                                            "Texte actif / accent",
+                                            "Texto activo / acento",
+                                            "Testo attivo / accento",
+                                            "Texto ativo / destaque",
+                                            "सक्रिय टेक्स्ट / एक्सेंट",
+                                            "Активный текст / акцент",
+                                            "فعال متن / ایکسنٹ",
+                                        ]),
                                         &mut self.custom_theme.tab_active_fg,
                                         &mut self.custom_theme.tab_accent,
                                     );
 
                                     ui.add_space(6.0);
                                     ui.separator();
-                                    ui.strong(if tr { "Alarmlar & İşlem Çizgileri" } else { "Alarms & Trade Lines" });
+                                    ui.strong(t([
+                                        "Alarms & Trade Lines",
+                                        "Alarmlar & İşlem Çizgileri",
+                                        "Alarme & Handelslinien",
+                                        "Alarmes et lignes de trading",
+                                        "Alarmas y líneas de trading",
+                                        "Allarmi e linee di trading",
+                                        "Alarmes e linhas de negociação",
+                                        "अलार्म और ट्रेड लाइनें",
+                                        "Алармы и торговые линии",
+                                        "الارمز اور ٹریڈ لائنیں",
+                                    ]));
                                     edit_color_and_style(
                                         ui,
                                         "alarm_style",
-                                        if tr { "Alarm" } else { "Alarm" },
+                                        t([
+                                            "Alarm",
+                                            "Alarm",
+                                            "Alarm",
+                                            "Alarme",
+                                            "Alarma",
+                                            "Allarme",
+                                            "Alarme",
+                                            "अलार्म",
+                                            "Аларм",
+                                            "الارم",
+                                        ]),
                                         &mut self.custom_theme.alarm_color,
                                         &mut self.custom_theme.alarm_line_style,
-                                        tr,
+                                        lang,
                                     );
                                     edit_rgba_pair(
                                         ui,
-                                        if tr { "Giriş Alış / Satış" } else { "Entry Buy / Sell" },
+                                        t([
+                                            "Entry Buy / Sell",
+                                            "Giriş Alış / Satış",
+                                            "Einstieg Buy / Sell",
+                                            "Entrée Buy / Sell",
+                                            "Entrada Buy / Sell",
+                                            "Ingresso Buy / Sell",
+                                            "Entrada Buy / Sell",
+                                            "एंट्री खरीद / बिक्री",
+                                            "Вход: покупка / продажа",
+                                            "انٹری خرید / فروخت",
+                                        ]),
                                         &mut self.custom_theme.entry_buy_color,
                                         &mut self.custom_theme.entry_sell_color,
                                     );
                                     edit_line_style_only(
                                         ui,
                                         "entry_style",
-                                        if tr { "Giriş Çizgi Tipi" } else { "Entry Line Type" },
+                                        t([
+                                            "Entry Line Type",
+                                            "Giriş Çizgi Tipi",
+                                            "Linientyp Einstieg",
+                                            "Type de ligne d'entrée",
+                                            "Tipo de línea de entrada",
+                                            "Tipo di linea di ingresso",
+                                            "Tipo de linha de entrada",
+                                            "एंट्री लाइन प्रकार",
+                                            "Тип линии входа",
+                                            "انٹری لائن کی قسم",
+                                        ]),
                                         &mut self.custom_theme.entry_line_style,
-                                        tr,
+                                        lang,
                                     );
                                     edit_color_and_style(
                                         ui,
@@ -2161,7 +2601,7 @@ impl AdvancedMetaApp {
                                         "SL",
                                         &mut self.custom_theme.sl_color,
                                         &mut self.custom_theme.sl_line_style,
-                                        tr,
+                                        lang,
                                     );
                                     edit_color_and_style(
                                         ui,
@@ -2169,15 +2609,26 @@ impl AdvancedMetaApp {
                                         "TP",
                                         &mut self.custom_theme.tp_color,
                                         &mut self.custom_theme.tp_line_style,
-                                        tr,
+                                        lang,
                                     );
                                     edit_color_and_style(
                                         ui,
                                         "pending_style",
-                                        if tr { "Bekleyen Emir" } else { "Pending Order" },
+                                        t([
+                                            "Pending Order",
+                                            "Bekleyen Emir",
+                                            "Pending Order",
+                                            "Ordre en attente",
+                                            "Orden pendiente",
+                                            "Ordine pendente",
+                                            "Ordem pendente",
+                                            "पेंडिंग ऑर्डर",
+                                            "Отложенный ордер",
+                                            "زیر التوا آرڈر",
+                                        ]),
                                         &mut self.custom_theme.pending_order_color,
                                         &mut self.custom_theme.pending_line_style,
-                                        tr,
+                                        lang,
                                     );
                                 });
                             });
@@ -2301,15 +2752,241 @@ impl AdvancedMetaApp {
                             });
                         });
                     }
+                    SettingsTab::Performance => {
+                        let lang = self.language;
+                        let t = |all: [&'static str; 10]| lang.pick(all);
+                        ui.strong(t([
+                            "Indicator Calculation",
+                            "Gösterge Hesaplama",
+                            "Indikatorberechnung",
+                            "Calcul des indicateurs",
+                            "Cálculo de indicadores",
+                            "Calcolo degli indicatori",
+                            "Cálculo de indicadores",
+                            "इंडिकेटर गणना",
+                            "Расчёт индикаторов",
+                            "انڈیکیٹر کا حساب",
+                        ]));
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.dynamic_indicator_calculation,
+                            t([
+                                "Dynamic Indicator Calculation",
+                                "Dinamik Gösterge Hesaplama",
+                                "Dynamische Indikatorberechnung",
+                                "Calcul dynamique des indicateurs",
+                                "Cálculo dinámico de indicadores",
+                                "Calcolo dinamico degli indicatori",
+                                "Cálculo dinâmico de indicadores",
+                                "डायनामिक इंडिकेटर गणना",
+                                "Динамический расчёт индикаторов",
+                                "متحرک انڈیکیٹر حساب",
+                            ]),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.strong(t([
+                            "Graphics Renderer",
+                            "Grafik Motoru (Renderer)",
+                            "Grafik-Renderer",
+                            "Moteur de rendu graphique",
+                            "Motor de renderizado",
+                            "Motore di rendering",
+                            "Renderizador gráfico",
+                            "ग्राफ़िक्स रेंडरर",
+                            "Графический рендерер",
+                            "گرافکس رینڈرر",
+                        ]));
+                        ui.add_space(4.0);
+                        let pref_label = |p: crate::config::RendererPreference| -> &'static str {
+                            match p {
+                                crate::config::RendererPreference::Auto => {
+                                    t([
+                                        "Auto (Benchmark)",
+                                        "Otomatik (Benchmark)",
+                                        "Auto (Benchmark)",
+                                        "Auto (benchmark)",
+                                        "Auto (benchmark)",
+                                        "Auto (benchmark)",
+                                        "Auto (benchmark)",
+                                        "स्वचालित (बेंचमार्क)",
+                                        "Авто (бенчмарк)",
+                                        "خودکار (بینچ مارک)",
+                                    ])
+                                }
+                                crate::config::RendererPreference::Glow => "OpenGL (Glow)",
+                                crate::config::RendererPreference::Wgpu => "DirectX 12 / Vulkan (WGPU)",
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(t([
+                                "Backend",
+                                "Mod",
+                                "Backend",
+                                "Moteur",
+                                "Motor",
+                                "Motore",
+                                "Motor",
+                                "बैकएंड",
+                                "Бэкенд",
+                                "بیک اینڈ",
+                            ]));
+                            egui::ComboBox::from_id_salt("settings_renderer_combo")
+                                .width(220.0)
+                                .selected_text(pref_label(self.renderer_preference))
+                                .show_ui(ui, |ui| {
+                                    for opt in [
+                                        crate::config::RendererPreference::Auto,
+                                        crate::config::RendererPreference::Glow,
+                                        crate::config::RendererPreference::Wgpu,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.renderer_preference,
+                                            opt,
+                                            pref_label(opt),
+                                        );
+                                    }
+                                });
+                        });
+                        if self.renderer_preference == crate::config::RendererPreference::Auto {
+                            ui.horizontal(|ui| {
+                                let cached_txt = match self.cached_best_renderer {
+                                    Some(p) => pref_label(p),
+                                    None => t([
+                                        "Not benchmarked yet",
+                                        "Henüz test edilmedi",
+                                        "Noch nicht getestet",
+                                        "Pas encore testé",
+                                        "Aún sin probar",
+                                        "Non ancora testato",
+                                        "Ainda não testado",
+                                        "अभी बेंचमार्क नहीं किया गया",
+                                        "Бенчмарк ещё не выполнялся",
+                                        "ابھی بینچ مارک نہیں کیا گیا",
+                                    ]),
+                                };
+                                ui.small(format!(
+                                    "{}: {cached_txt}",
+                                    t([
+                                        "Saved best",
+                                        "Kayıtlı en iyi",
+                                        "Gespeicherter Bestwert",
+                                        "Meilleur enregistré",
+                                        "Mejor guardado",
+                                        "Migliore salvato",
+                                        "Melhor salvo",
+                                        "सहेजा गया सर्वश्रेष्ठ",
+                                        "Сохранённый лучший",
+                                        "محفوظ شدہ بہترین",
+                                    ])
+                                ));
+                                if ui
+                                    .small_button(t([
+                                        "Re-run Benchmark",
+                                        "Yeniden Test Et",
+                                        "Benchmark wiederholen",
+                                        "Relancer le benchmark",
+                                        "Repetir benchmark",
+                                        "Ripeti benchmark",
+                                        "Repetir benchmark",
+                                        "बेंचमार्क फिर चलाएँ",
+                                        "Повторить бенчмарк",
+                                        "بینچ مارک دوبارہ چلائیں",
+                                    ]))
+                                    .clicked()
+                                {
+                                    let best = crate::renderer_bench::select_best_renderer();
+                                    self.cached_best_renderer =
+                                        Some(crate::renderer_bench::to_pref(best));
+                                }
+                            });
+                        }
+                        let target_effective = match self.renderer_preference {
+                            crate::config::RendererPreference::Auto => {
+                                self.cached_best_renderer.unwrap_or(self.active_renderer)
+                            }
+                            other => other,
+                        };
+                        ui.small(if target_effective != self.active_renderer {
+                            format!(
+                                "{}: {} — {}",
+                                t([
+                                    "Active",
+                                    "Aktif",
+                                    "Aktiv",
+                                    "Actif",
+                                    "Activo",
+                                    "Attivo",
+                                    "Ativo",
+                                    "सक्रिय",
+                                    "Активен",
+                                    "فعال",
+                                ]),
+                                pref_label(self.active_renderer),
+                                t([
+                                    "applies on restart",
+                                    "değişiklik yeniden başlatmada uygulanır",
+                                    "Änderung gilt nach Neustart",
+                                    "appliqué au redémarrage",
+                                    "se aplica al reiniciar",
+                                    "si applica al riavvio",
+                                    "aplicado ao reiniciar",
+                                    "पुनः आरंभ पर लागू होगा",
+                                    "применится после перезапуска",
+                                    "دوبارہ شروع کرنے پر لاگو ہوگا",
+                                ])
+                            )
+                        } else {
+                            format!(
+                                "{}: {}",
+                                t([
+                                    "Active",
+                                    "Aktif",
+                                    "Aktiv",
+                                    "Actif",
+                                    "Activo",
+                                    "Attivo",
+                                    "Ativo",
+                                    "सक्रिय",
+                                    "Активен",
+                                    "فعال",
+                                ]),
+                                pref_label(self.active_renderer)
+                            )
+                        });
+                    }
                     SettingsTab::Connection => {
-                        let tr = matches!(self.language, Language::Turkish);
+                        let lang = self.language;
                         let pal = self.palette();
                         ui.horizontal(|ui| {
                             ui.strong(self.s().accounts.bridge_label);
                             let (col, txt) = if self.mt5_connected {
-                                (pal.ok_fg, if tr { "Çevrimiçi" } else { "Online" })
+                                (pal.ok_fg, lang.pick([
+                                    "Online",
+                                    "Çevrimiçi",
+                                    "Online",
+                                    "En ligne",
+                                    "En línea",
+                                    "Online",
+                                    "Online",
+                                    "ऑनलाइन",
+                                    "В сети",
+                                    "آن لائن",
+                                ]))
                             } else {
-                                (pal.err_fg, if tr { "Çevrimdışı" } else { "Offline" })
+                                (pal.err_fg, lang.pick([
+                                    "Offline",
+                                    "Çevrimdışı",
+                                    "Offline",
+                                    "Hors ligne",
+                                    "Sin conexión",
+                                    "Offline",
+                                    "Offline",
+                                    "ऑफ़लाइन",
+                                    "Не в сети",
+                                    "آف لائن",
+                                ]))
                             };
                             ui.colored_label(col, egui::RichText::new(txt).strong());
                         });
@@ -2327,6 +3004,9 @@ impl AdvancedMetaApp {
         }
         if let Some(lang) = chosen_language {
             self.language = lang;
+            if !self.font_preset.supports_language(lang) {
+                self.font_preset = FontPreset::preferred_for_language(lang);
+            }
             self.refresh_tray_language();
         }
     }
@@ -2369,15 +3049,45 @@ fn draw_right_rail_button(
     resp
 }
 
-pub(super) fn line_style_label(style: LineStyle, tr: bool) -> &'static str {
-    match (style, tr) {
-        (LineStyle::Solid, false) => "Solid",
-        (LineStyle::Solid, true) => "Düz",
-        (LineStyle::Dashed, false) => "Dashed",
-        (LineStyle::Dashed, true) => "Kesikli",
-        (LineStyle::Dotted, false) => "Dotted",
-        (LineStyle::Dotted, true) => "Noktalı",
-    }
+pub(super) fn line_style_label(style: LineStyle, lang: Language) -> &'static str {
+    lang.pick(match style {
+        LineStyle::Solid => [
+            "Solid",
+            "Düz",
+            "Durchgezogen",
+            "Continue",
+            "Continua",
+            "Continua",
+            "Contínua",
+            "ठोस",
+            "Сплошная",
+            "ٹھوس",
+        ],
+        LineStyle::Dashed => [
+            "Dashed",
+            "Kesikli",
+            "Gestrichelt",
+            "Tirets",
+            "Discontinua",
+            "Tratteggiata",
+            "Tracejada",
+            "डैश",
+            "Штриховая",
+            "ڈیش دار",
+        ],
+        LineStyle::Dotted => [
+            "Dotted",
+            "Noktalı",
+            "Gepunktet",
+            "Pointillés",
+            "Punteada",
+            "Punteggiata",
+            "Pontilhada",
+            "बिंदीदार",
+            "Пунктирная",
+            "نقطے دار",
+        ],
+    })
 }
 
 fn edit_rgba_btn(ui: &mut egui::Ui, rgba: &mut [u8; 4]) {
@@ -2407,16 +3117,16 @@ fn edit_line_style_only(
     id_salt: &str,
     label: &str,
     style: &mut LineStyle,
-    tr: bool,
+    lang: Language,
 ) {
     ui.horizontal(|ui| {
         ui.label(label);
         egui::ComboBox::from_id_salt(id_salt)
             .width(86.0)
-            .selected_text(line_style_label(*style, tr))
+            .selected_text(line_style_label(*style, lang))
             .show_ui(ui, |ui| {
                 for opt in LineStyle::ALL {
-                    ui.selectable_value(style, opt, line_style_label(opt, tr));
+                    ui.selectable_value(style, opt, line_style_label(opt, lang));
                 }
             });
     });
@@ -2428,17 +3138,17 @@ fn edit_color_and_style(
     label: &str,
     rgba: &mut [u8; 4],
     style: &mut LineStyle,
-    tr: bool,
+    lang: Language,
 ) {
     ui.horizontal(|ui| {
         edit_rgba_btn(ui, rgba);
         ui.label(label);
         egui::ComboBox::from_id_salt(id_salt)
             .width(86.0)
-            .selected_text(line_style_label(*style, tr))
+            .selected_text(line_style_label(*style, lang))
             .show_ui(ui, |ui| {
                 for opt in LineStyle::ALL {
-                    ui.selectable_value(style, opt, line_style_label(opt, tr));
+                    ui.selectable_value(style, opt, line_style_label(opt, lang));
                 }
             });
     });

@@ -23,19 +23,69 @@ impl AlarmSoundKind {
         AlarmSoundKind::Soft,
     ];
 
-    pub fn label(self, turkish: bool) -> &'static str {
-        match (self, turkish) {
-            (AlarmSoundKind::Chime, false) => "Chime",
-            (AlarmSoundKind::Chime, true) => "Zil",
-            (AlarmSoundKind::Bell, false) => "Bell",
-            (AlarmSoundKind::Bell, true) => "Çan",
-            (AlarmSoundKind::Pulse, false) => "Pulse",
-            (AlarmSoundKind::Pulse, true) => "Nabız",
-            (AlarmSoundKind::Siren, false) => "Siren",
-            (AlarmSoundKind::Siren, true) => "Siren",
-            (AlarmSoundKind::Soft, false) => "Soft",
-            (AlarmSoundKind::Soft, true) => "Yumuşak",
-        }
+    pub fn label(self, lang: crate::i18n::Language) -> &'static str {
+        lang.pick(match self {
+            AlarmSoundKind::Chime => [
+                "Chime",
+                "Zil",
+                "Glockenspiel",
+                "Carillon",
+                "Campanilla",
+                "Campanello",
+                "Carrilhão",
+                "झंकार",
+                "Перезвон",
+                "جھنکار",
+            ],
+            AlarmSoundKind::Bell => [
+                "Bell",
+                "Çan",
+                "Glocke",
+                "Cloche",
+                "Campana",
+                "Campana",
+                "Sino",
+                "घंटी",
+                "Колокол",
+                "گھنٹی",
+            ],
+            AlarmSoundKind::Pulse => [
+                "Pulse",
+                "Nabız",
+                "Puls",
+                "Impulsion",
+                "Pulso",
+                "Impulso",
+                "Pulso",
+                "पल्स",
+                "Пульс",
+                "پلس",
+            ],
+            AlarmSoundKind::Siren => [
+                "Siren",
+                "Siren",
+                "Sirene",
+                "Sirène",
+                "Sirena",
+                "Sirena",
+                "Sirene",
+                "सायरन",
+                "Сирена",
+                "سائرن",
+            ],
+            AlarmSoundKind::Soft => [
+                "Soft",
+                "Yumuşak",
+                "Sanft",
+                "Doux",
+                "Suave",
+                "Delicato",
+                "Suave",
+                "मृदु",
+                "Мягкий",
+                "نرم",
+            ],
+        })
     }
 
     pub fn default_for_priority(priority: u8) -> Self {

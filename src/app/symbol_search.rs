@@ -234,10 +234,18 @@ impl AdvancedMetaApp {
                 let total = filter_symbols(symbols, &state.query).len();
                 ui.horizontal(|ui| {
                     let title = if state.add_to_watchlist {
-                        match self.language {
-                            crate::i18n::Language::English => "Add Symbol to Watchlist",
-                            crate::i18n::Language::Turkish => "İzleme Listesine Sembol Ekle",
-                        }
+                        self.language.pick([
+                            "Add Symbol to Watchlist",
+                            "İzleme Listesine Sembol Ekle",
+                            "Symbol zur Watchlist hinzufügen",
+                            "Ajouter un symbole à la liste",
+                            "Añadir símbolo a la lista",
+                            "Aggiungi simbolo alla watchlist",
+                            "Adicionar símbolo à lista",
+                            "वॉचलिस्ट में सिंबल जोड़ें",
+                            "Добавить символ в список наблюдения",
+                            "واچ لسٹ میں سمبل شامل کریں",
+                        ])
                     } else {
                         s.symbol_search.title
                     };

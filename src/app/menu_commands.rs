@@ -427,6 +427,8 @@ impl AdvancedMetaApp {
                         color: color.to_array(),
                         line_width: 1.5,
                         deviations: 2.0,
+                        slow_period: 26,
+                        signal_period: 9,
                     });
                 }
             }

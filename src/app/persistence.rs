@@ -2,12 +2,15 @@ use std::time::{Duration, Instant};
 
 use crate::config::{workspace_file_path, ChartTabConfig, WorkspaceConfig};
 
-use super::pane::ChartPane;
 use super::AdvancedMetaApp;
 
 impl AdvancedMetaApp {
-    pub(super) fn snapshot_config(&self) -> WorkspaceConfig {
-        let active_panes: Vec<_> = self.panes.iter().map(ChartPane::to_config).collect();
+    pub(super) fn snapshot_config_ex(&self, include_drawings: bool) -> WorkspaceConfig {
+        let active_panes: Vec<_> = self
+            .panes
+            .iter()
+            .map(|p| p.to_config_ex(include_drawings))
+            .collect();
         let active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
         let chart_tabs: Vec<ChartTabConfig> = self
             .chart_tabs
@@ -31,7 +34,11 @@ impl AdvancedMetaApp {
                         chart_row_weights: tab.chart_row_weights.clone(),
                         chart_col_weights: tab.chart_col_weights.clone(),
                         active_pane: tab.active_pane.min(tab.panes.len().saturating_sub(1)),
-                        panes: tab.panes.iter().map(ChartPane::to_config).collect(),
+                        panes: tab
+                            .panes
+                            .iter()
+                            .map(|p| p.to_config_ex(include_drawings))
+                            .collect(),
                         layout_panes: tab.layout_pane_cache.clone(),
                     }
                 }
@@ -101,6 +108,9 @@ impl AdvancedMetaApp {
             toolbox_tab: self.toolbox_state.active_tab,
             toolbox_col_widths: self.toolbox_state.col_widths.clone(),
             history_days: self.history_days,
+            renderer_preference: self.renderer_preference,
+            cached_best_renderer: self.cached_best_renderer,
+            dynamic_indicator_calculation: self.dynamic_indicator_calculation,
             window_width: self.window_width,
             window_height: self.window_height,
             window_x: self.window_x,
@@ -141,8 +151,15 @@ impl AdvancedMetaApp {
             return;
         }
         self.last_config_save_at = Instant::now();
-        let cfg = self.snapshot_config();
-        let split = cfg.to_split_jsons();
+        let check_drawings = force
+            || (self.drawings_possibly_dirty
+                && self.last_drawings_save_at.elapsed() >= Duration::from_secs(2));
+        if check_drawings {
+            self.drawings_possibly_dirty = false;
+            self.last_drawings_save_at = Instant::now();
+        }
+        let cfg = self.snapshot_config_ex(check_drawings);
+        let split = cfg.to_split_jsons_ex(check_drawings);
         let ws_path = workspace_file_path();
         if let Some(dir) = ws_path.parent() {
             if ws_path.file_name().and_then(|n| n.to_str()) == Some("workspace.json") {
@@ -150,7 +167,7 @@ impl AdvancedMetaApp {
                     WorkspaceConfig::save_json_to_path(&split.workspace, &ws_path);
                     self.last_saved_split.workspace = split.workspace;
                 }
-                if force || split.drawings != self.last_saved_split.drawings {
+                if check_drawings && (force || split.drawings != self.last_saved_split.drawings) {
                     WorkspaceConfig::save_json_to_path(&split.drawings, &dir.join("drawings.json"));
                     self.last_saved_split.drawings = split.drawings;
                 }

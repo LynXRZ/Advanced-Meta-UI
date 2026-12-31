@@ -1343,10 +1343,18 @@ pub fn render_left_drawing_toolbar_expanded(
     let mag_tip = format!(
         "{}\n{}",
         crate::i18n::drawing_magnifier_hover(lang, *magnifier_enabled),
-        match lang {
-            crate::i18n::Language::English => "Left + Right-click on chart: toggle on/off\nRight-click icon: timeframe & size  |  Ctrl+Scroll: resize",
-            crate::i18n::Language::Turkish => "Grafikte Sol + Sağ tık: aç/kapat\nSimgeye sağ tık: zaman dilimi & boyut  |  Ctrl+Tekerlek: boyutlandır",
-        }
+        lang.pick([
+            "Left + Right-click on chart: toggle on/off\nRight-click icon: timeframe & size  |  Ctrl+Scroll: resize",
+            "Grafikte Sol + Sağ tık: aç/kapat\nSimgeye sağ tık: zaman dilimi & boyut  |  Ctrl+Tekerlek: boyutlandır",
+            "Links- + Rechtsklick im Chart: ein/aus\nRechtsklick auf Symbol: Zeitrahmen & Größe  |  Strg+Mausrad: Größe ändern",
+            "Clic gauche + droit sur le graphique : activer/désactiver\nClic droit sur l'icône : unité de temps et taille  |  Ctrl+Molette : redimensionner",
+            "Clic izquierdo + derecho en el gráfico: activar/desactivar\nClic derecho en el icono: marco temporal y tamaño  |  Ctrl+Rueda: redimensionar",
+            "Clic sinistro + destro sul grafico: attiva/disattiva\nClic destro sull'icona: timeframe e dimensione  |  Ctrl+Rotellina: ridimensiona",
+            "Clique esquerdo + direito no gráfico: ligar/desligar\nClique direito no ícone: período e tamanho  |  Ctrl+Rolagem: redimensionar",
+            "चार्ट पर बायाँ + दायाँ क्लिक: चालू/बंद\nआइकन पर दायाँ क्लिक: टाइमफ़्रेम और आकार | Ctrl+स्क्रॉल: आकार बदलें",
+            "Левый + правый щелчок на графике: вкл./выкл.\nПравый щелчок по значку: таймфрейм и размер | Ctrl+колесо: изменить размер",
+            "چارٹ پر بایاں + دایاں کلک: آن/آف\nآئیکن پر دایاں کلک: ٹائم فریم اور سائز | Ctrl+اسکرول: سائز تبدیل کریں",
+        ])
     );
     let mag_icon = egui::include_image!("../assets/icons/drawings/magnifier.svg");
     let mag_resp = draw_tool_button(ui, *magnifier_enabled, &pal, mag_icon).on_hover_text(mag_tip);
@@ -1354,10 +1362,18 @@ pub fn render_left_drawing_toolbar_expanded(
         *magnifier_enabled = !*magnifier_enabled;
     }
     mag_resp.context_menu(|ui| {
-        let auto_lbl = match lang {
-            crate::i18n::Language::English => "Auto (1 step lower)",
-            crate::i18n::Language::Turkish => "Otomatik (1 alt periyot)",
-        };
+        let auto_lbl = lang.pick([
+            "Auto (1 step lower)",
+            "Otomatik (1 alt periyot)",
+            "Auto (1 Stufe tiefer)",
+            "Auto (1 cran en dessous)",
+            "Auto (1 nivel inferior)",
+            "Auto (1 livello inferiore)",
+            "Auto (1 nível abaixo)",
+            "स्वचालित (1 स्तर नीचे)",
+            "Авто (на 1 шаг ниже)",
+            "خودکار (1 درجہ نیچے)",
+        ]);
         if ui.selectable_label(magnifier_custom_tf.is_none(), auto_lbl).clicked() {
             *magnifier_enabled = true;
             action = Some(LeftToolbarAction::SetMagnifierTimeframe(None));
@@ -1382,10 +1398,12 @@ pub fn render_left_drawing_toolbar_expanded(
             }
         }
         ui.separator();
-        let size_lbl = match lang {
-            crate::i18n::Language::English => "Diameter",
-            crate::i18n::Language::Turkish => "Çap",
-        };
+        let size_lbl = lang.pick([
+            "Diameter", "Çap", "Durchmesser", "Diamètre", "Diámetro", "Diametro", "Diâmetro",
+            "व्यास",
+            "Диаметр",
+            "قطر",
+        ]);
         ui.horizontal(|ui| {
             ui.label(size_lbl);
             ui.add(
@@ -1422,12 +1440,33 @@ pub fn render_left_drawing_toolbar_expanded(
         } else {
             egui::include_image!("../assets/icons/drawings/star.svg")
         };
-        let fav_tip = match (lang, *show_favorites_bar) {
-            (crate::i18n::Language::English, true) => "Hide Favorites Toolbar",
-            (crate::i18n::Language::English, false) => "Show Favorites Toolbar",
-            (crate::i18n::Language::Turkish, true) => "Favori Araç Çubuğunu Gizle",
-            (crate::i18n::Language::Turkish, false) => "Favori Araç Çubuğunu Göster",
-        };
+        let fav_tip = lang.pick(if *show_favorites_bar {
+            [
+                "Hide Favorites Toolbar",
+                "Favori Araç Çubuğunu Gizle",
+                "Favoritenleiste ausblenden",
+                "Masquer la barre des favoris",
+                "Ocultar barra de favoritos",
+                "Nascondi barra preferiti",
+                "Ocultar barra de favoritos",
+                "पसंदीदा टूलबार छिपाएँ",
+                "Скрыть панель избранного",
+                "پسندیدہ ٹول بار چھپائیں",
+            ]
+        } else {
+            [
+                "Show Favorites Toolbar",
+                "Favori Araç Çubuğunu Göster",
+                "Favoritenleiste anzeigen",
+                "Afficher la barre des favoris",
+                "Mostrar barra de favoritos",
+                "Mostra barra preferiti",
+                "Mostrar barra de favoritos",
+                "पसंदीदा टूलबार दिखाएँ",
+                "Показать панель избранного",
+                "پسندیدہ ٹول بار دکھائیں",
+            ]
+        });
         if draw_tool_button(ui, *show_favorites_bar, &pal, fav_icon)
             .on_hover_text(fav_tip)
             .clicked()
@@ -1503,10 +1542,18 @@ pub fn render_favorites_floating_bar(
                     } else {
                         crate::ui_icons::UiIcon::ArrowsVertical
                     };
-                    let orient_tip = match lang {
-                        crate::i18n::Language::English => "Toggle Horizontal / Vertical",
-                        crate::i18n::Language::Turkish => "Yatay / Dikey Değiştir",
-                    };
+                    let orient_tip = lang.pick([
+                        "Toggle Horizontal / Vertical",
+                        "Yatay / Dikey Değiştir",
+                        "Horizontal / Vertikal wechseln",
+                        "Basculer horizontal / vertical",
+                        "Alternar horizontal / vertical",
+                        "Alterna orizzontale / verticale",
+                        "Alternar horizontal / vertical",
+                        "क्षैतिज / लंबवत बदलें",
+                        "Горизонтально / вертикально",
+                        "افقی / عمودی تبدیل کریں",
+                    ]);
                     let orient_btn = egui::Button::image(crate::ui_icons::svg_image(
                         orient_icon,
                         13.0,
@@ -1519,10 +1566,18 @@ pub fn render_favorites_floating_bar(
                     }
 
                     if favorite_tools.is_empty() {
-                        let empty_txt = match lang {
-                            crate::i18n::Language::English => "Star tools in groups",
-                            crate::i18n::Language::Turkish => "Gruplardan araç yıldızla",
-                        };
+                        let empty_txt = lang.pick([
+                            "Star tools in groups",
+                            "Gruplardan araç yıldızla",
+                            "Tools in Gruppen mit Stern markieren",
+                            "Ajoutez des outils avec l'étoile",
+                            "Marque herramientas con la estrella",
+                            "Aggiungi strumenti con la stella",
+                            "Marque ferramentas com a estrela",
+                            "समूहों में टूल पर तारा लगाएँ",
+                            "Отметьте инструменты звёздочкой в группах",
+                            "گروپس میں ٹولز پر ستارہ لگائیں",
+                        ]);
                         ui.horizontal(|ui| {
                             crate::ui_icons::icon(
                                 ui,

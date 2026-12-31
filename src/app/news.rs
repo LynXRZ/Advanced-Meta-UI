@@ -339,8 +339,8 @@ mod tests {
 }
 
 struct FxSessionDef {
-    name_en: &'static str,
-    name_tr: &'static str,
+    /// Ordered as [`crate::i18n::Language::pick`].
+    names: [&'static str; 10],
     open_utc_min: i64,
     close_utc_min: i64,
     color: Color32,
@@ -348,29 +348,69 @@ struct FxSessionDef {
 
 const FX_SESSIONS: [FxSessionDef; 4] = [
     FxSessionDef {
-        name_en: "Sydney",
-        name_tr: "Sidney",
+        names: [
+            "Sydney",
+            "Sidney",
+            "Sydney",
+            "Sydney",
+            "Sídney",
+            "Sydney",
+            "Sydney",
+            "सिडनी",
+            "Сидней",
+            "سڈنی",
+        ],
         open_utc_min: 22 * 60,
         close_utc_min: 7 * 60,
         color: Color32::from_rgb(55, 145, 225),
     },
     FxSessionDef {
-        name_en: "Tokyo",
-        name_tr: "Tokyo",
+        names: [
+            "Tokyo",
+            "Tokyo",
+            "Tokio",
+            "Tokyo",
+            "Tokio",
+            "Tokyo",
+            "Tóquio",
+            "टोक्यो",
+            "Токио",
+            "ٹوکیو",
+        ],
         open_utc_min: 0,
         close_utc_min: 9 * 60,
         color: Color32::from_rgb(235, 145, 45),
     },
     FxSessionDef {
-        name_en: "London",
-        name_tr: "Londra",
+        names: [
+            "London",
+            "Londra",
+            "London",
+            "Londres",
+            "Londres",
+            "Londra",
+            "Londres",
+            "लंदन",
+            "Лондон",
+            "لندن",
+        ],
         open_utc_min: 8 * 60,
         close_utc_min: 17 * 60,
         color: Color32::from_rgb(45, 180, 110),
     },
     FxSessionDef {
-        name_en: "New York",
-        name_tr: "New York",
+        names: [
+            "New York",
+            "New York",
+            "New York",
+            "New York",
+            "Nueva York",
+            "New York",
+            "Nova York",
+            "न्यूयॉर्क",
+            "Нью-Йорк",
+            "نیویارک",
+        ],
         open_utc_min: 13 * 60,
         close_utc_min: 22 * 60,
         color: Color32::from_rgb(225, 85, 85),
@@ -415,7 +455,7 @@ fn fmt_hhmm(min_of_day: i64) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
+fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::Language) {
     let utc_now = Utc::now();
     let local_now = crate::config::now_in_app_tz();
     let offset_sec = local_now.offset().local_minus_utc() as i64;
@@ -427,7 +467,7 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
     let active_names: Vec<&str> = FX_SESSIONS
         .iter()
         .filter(|s| is_session_open_now(s.open_utc_min, s.close_utc_min, utc_now))
-        .map(|s| if tr { s.name_tr } else { s.name_en })
+        .map(|s| lang.pick(s.names))
         .collect();
 
     egui::Frame::NONE
@@ -439,7 +479,18 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(if tr { "SEANSLAR" } else { "SESSIONS" })
+                    RichText::new(lang.pick([
+                        "SESSIONS",
+                        "SEANSLAR",
+                        "SITZUNGEN",
+                        "SÉANCES",
+                        "SESIONES",
+                        "SESSIONI",
+                        "SESSÕES",
+                        "सत्र",
+                        "СЕССИИ",
+                        "سیشنز",
+                    ]))
                         .small()
                         .strong(),
                 );
@@ -452,7 +503,18 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
                     );
                     if !market_open {
                         ui.label(
-                            RichText::new(if tr { "Hafta Sonu" } else { "Weekend" })
+                            RichText::new(lang.pick([
+                                "Weekend",
+                                "Hafta Sonu",
+                                "Wochenende",
+                                "Week-end",
+                                "Fin de semana",
+                                "Fine settimana",
+                                "Fim de semana",
+                                "सप्ताहांत",
+                                "Выходные",
+                                "ویک اینڈ",
+                            ]))
                                 .small()
                                 .color(pal.muted_fg),
                         );
@@ -530,7 +592,7 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
                 };
                 ui.painter()
                     .circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 3.0, dot_c);
-                let name = if tr { sess.name_tr } else { sess.name_en };
+                let name = lang.pick(sess.names);
                 let name_col = if is_open {
                     ui.visuals().strong_text_color()
                 } else {
@@ -581,13 +643,44 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, tr: bool) {
                 let open_local = fmt_hhmm(sess.open_utc_min + offset_min);
                 let close_local = fmt_hhmm(sess.close_utc_min + offset_min);
                 let status = if !market_open {
-                    if tr { "Kapalı (Hafta Sonu)" } else { "Closed (Weekend)" }
+                    lang.pick([
+                        "Closed (Weekend)",
+                        "Kapalı (Hafta Sonu)",
+                        "Geschlossen (Wochenende)",
+                        "Fermé (week-end)",
+                        "Cerrado (fin de semana)",
+                        "Chiuso (fine settimana)",
+                        "Fechado (fim de semana)",
+                        "बंद (सप्ताहांत)",
+                        "Закрыто (выходные)",
+                        "بند (ویک اینڈ)",
+                    ])
                 } else if is_open {
-                    if tr { "Açık" } else { "Open" }
-                } else if tr {
-                    "Kapalı"
+                    lang.pick([
+                        "Open",
+                        "Açık",
+                        "Geöffnet",
+                        "Ouvert",
+                        "Abierto",
+                        "Aperto",
+                        "Aberto",
+                        "खुला",
+                        "Открыто",
+                        "کھلا",
+                    ])
                 } else {
-                    "Closed"
+                    lang.pick([
+                        "Closed",
+                        "Kapalı",
+                        "Geschlossen",
+                        "Fermé",
+                        "Cerrado",
+                        "Chiuso",
+                        "Fechado",
+                        "बंद",
+                        "Закрыто",
+                        "بند",
+                    ])
                 };
                 resp.on_hover_text(format!("{name}: {open_local} – {close_local} ({status})"));
             }
@@ -655,11 +748,11 @@ impl AdvancedMetaApp {
     pub(super) fn render_right_news(&mut self, ui: &mut egui::Ui) {
         let s = self.s().news;
         let pal = self.palette();
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
+        let lang = self.language;
         let symbol = self.panes.get(self.active_pane).map(|p| p.symbol.clone()).unwrap_or_default();
         let now = Utc::now().timestamp();
         let ctx = ui.ctx().clone();
-        render_fx_sessions(ui, &pal, tr);
+        render_fx_sessions(ui, &pal, lang);
         ui.add_space(4.0);
         let news = &mut self.news_state;
 
@@ -707,10 +800,18 @@ impl AdvancedMetaApp {
         ui.add(egui::TextEdit::singleline(&mut news.search).hint_text(s.search).desired_width(f32::INFINITY));
         ui.checkbox(&mut news.filter.show_past, s.show_past);
         ui.checkbox(&mut news.sound_alert, s.sound_alert);
-        let pulse_lbl = match self.language {
-            crate::i18n::Language::English => "Pulse news icon before high impact",
-            crate::i18n::Language::Turkish => "Yüksek etkiden önce haber ikonunu yakıp söndür",
-        };
+        let pulse_lbl = lang.pick([
+            "Pulse news icon before high impact",
+            "Yüksek etkiden önce haber ikonunu yakıp söndür",
+            "News-Symbol vor wichtigen Ereignissen blinken lassen",
+            "Faire clignoter l'icône avant un fort impact",
+            "Parpadear el icono antes de alto impacto",
+            "Lampeggia l'icona prima di notizie ad alto impatto",
+            "Piscar o ícone antes de alto impacto",
+            "उच्च प्रभाव से पहले समाचार आइकन चमकाएँ",
+            "Мигать значком новостей перед важными событиями",
+            "زیادہ اثر والی خبر سے پہلے خبروں کا آئیکن چمکائیں",
+        ]);
         ui.checkbox(&mut news.pulse_high_impact, pulse_lbl);
         ui.separator();
 
@@ -844,10 +945,18 @@ impl AdvancedMetaApp {
                                     }
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.add_space(6.0);
-                                        let read_tip = match self.language {
-                                            crate::i18n::Language::English => "Read details on website",
-                                            crate::i18n::Language::Turkish => "Web sitesinde detayları oku",
-                                        };
+                                        let read_tip = self.language.pick([
+                                            "Read details on website",
+                                            "Web sitesinde detayları oku",
+                                            "Details auf der Website lesen",
+                                            "Lire les détails sur le site",
+                                            "Leer detalles en el sitio web",
+                                            "Leggi i dettagli sul sito",
+                                            "Ler detalhes no site",
+                                            "वेबसाइट पर विवरण पढ़ें",
+                                            "Подробнее на сайте",
+                                            "ویب سائٹ پر تفصیل پڑھیں",
+                                        ]);
                                         if crate::ui_icons::small_icon_button(
                                             ui,
                                             crate::ui_icons::UiIcon::BookOpen,

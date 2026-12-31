@@ -248,6 +248,35 @@ pub struct ChartOutput {
     pub selected_favorite_tool: Option<crate::drawings::DrawingTool>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndicatorCacheKey {
+    pub bar_count: usize,
+    pub first_time: Option<i64>,
+    pub last_time: Option<i64>,
+    pub chart_style: ChartStyle,
+    pub renko_brick_bits: u64,
+    pub indicators: Vec<crate::indicators::ChartIndicator>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OscillatorSeries {
+    pub kind: crate::indicators::IndicatorKind,
+    pub title: String,
+    pub color: eframe::egui::Color32,
+    pub line_width: f32,
+    pub primary: Vec<Option<f64>>,
+    pub secondary: Vec<Option<f64>>,
+    pub hist: Vec<Option<f64>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IndicatorCache {
+    pub key: IndicatorCacheKey,
+    pub last_close_bits: u64,
+    pub series: Vec<(Vec<Option<f64>>, eframe::egui::Color32, f32)>,
+    pub oscillators: Vec<OscillatorSeries>,
+}
+
 pub struct ChartState {
     /// How many bars from the right edge are scrolled off-screen to the right (can be negative for right padding).
     pub right_offset_bars: f32,
@@ -278,6 +307,8 @@ pub struct ChartState {
     pub last_dataset_key: String,
     pub last_dataset_symbol: String,
     pub prev_bar_count: usize,
+    pub osc_height: f32,
+    pub indicator_cache: Option<IndicatorCache>,
     /// Whether this pane's magnifier (lower-timeframe detail lens, shown near the
     /// cursor while hovering) is turned on. Per-pane, transient -- not persisted.
     pub magnifier_enabled: bool,
@@ -354,6 +385,8 @@ impl Default for ChartState {
             last_dataset_key: String::new(),
             last_dataset_symbol: String::new(),
             prev_bar_count: 0,
+            osc_height: 140.0,
+            indicator_cache: None,
             magnifier_enabled: false,
             magnifier_diameter: DEFAULT_MAGNIFIER_DIAMETER,
             magnifier_chord_active: false,

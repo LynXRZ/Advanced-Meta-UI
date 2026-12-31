@@ -498,6 +498,25 @@ pub fn apply_fonts(ctx: &egui::Context, preset: FontPreset, font_size: f32) {
             insert_font(file.to_owned(), egui::FontData::from_owned(bytes));
         }
     }
+    // Append system fallback fonts so multi-script glyphs (Cyrillic, Arabic/Urdu,
+    // Devanagari/Hindi) remain covered even when a narrower primary font is active.
+    for fb_file in ["segoeui.ttf", "Nirmala.ttc"] {
+        if preset.file() != Some(fb_file) {
+            if let Ok(bytes) = fs::read(PathBuf::from(r"C:\Windows\Fonts").join(fb_file)) {
+                let fb_name = format!("fallback:{fb_file}");
+                fonts
+                    .font_data
+                    .insert(fb_name.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts
+                        .families
+                        .entry(family)
+                        .or_default()
+                        .push(fb_name.clone());
+                }
+            }
+        }
+    }
     // Multiplied, not assigned: some egui fallback fonts carry their own scale tweak.
     for data in fonts.font_data.values_mut() {
         Arc::make_mut(data).tweak.scale *= font_size / 13.0;

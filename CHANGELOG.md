@@ -1,5 +1,26 @@
 # Changelog
 
+## [v0.2.1-Beta] - 2026-12-31
+
+### Added
+- **RSI & MACD Oscillators**: Added `RSI` and `MACD (12, 26, 9)` indicators rendered in resizable sub-panes above the bottom time bar, with customizable periods (`Period` / `Fast`, `Slow`, `Signal`), colors, and line widths.
+- **Multi-Language Support & System Auto-Detection**: Added 8 new languages (`Deutsch`, `Español`, `Français`, `Hindi`, `Italiano`, `Português`, `Russian`, `Urdu`) in an alphabetically sorted Settings dropdown, automatic Windows UI language detection on first launch, and per-language supported font filtering/auto-switching (including `Nirmala UI` and system fallbacks).
+- **Graphics Renderer Benchmark & Performance Tab**: Added `wgpu` (DirectX 12 / Vulkan) alongside `glow` (OpenGL) with a one-time startup benchmark that saves the faster backend, a new **Settings -> Performance** tab to switch backends or re-run the benchmark, and a **Dynamic Indicator Calculation** toggle to defer recalculation until parameter drag release.
+- **Update Checker**: Added startup release-date update checking against GitHub Releases and a centered **Check for Updates** button in the Information drawer.
+- **Timezone & FX Sessions**: Added Auto/manual UTC offset timezone selection in Settings and hourly markers on the FX Sessions timeline above News.
+- **Chart Trade Actions & Partial Close**: Added SL/TP hover visibility and right-click/middle-click close/cancel on chart trade/order lines, plus **Partial Close** in Toolbox Trades with Multi-Account copy support.
+
+### Changed
+- **Split Config Files**: Split `workspace.json` into separate `workspace.json`, `drawings.json`, `accounts.json`, and `guardian.json` files.
+- **Alarms, Toolbar & Right Rail**: Standardized alarms on `"Crosses"` with `Active` / `Passive` pill toggles, moved **Volume** into Indicators and **News** toggle onto the top bar, removed the Toolbox Calendar tab, and placed **Multi Accounts** and **Guardian** between **Information** and **Settings**.
+- **Windowed Top Bar & Dragging**: Collapsed timeframes into a drop-down when windowed, prevented top-bar wrapping over window controls, and allowed dragging the unmaximized window from anywhere on the top bar.
+- **Restricted Mode Defaults**: Multi Accounts and Guardian now default to off when Restricted Mode is disabled.
+
+### Fixed
+- **CPU & Rendering Performance**: Eliminated idle 450 ms `drawings.json` cloning/serialization, capped background tick/state repaints, added per-pane `IndicatorCache` with incremental live-bar updates and sub-pixel polyline decimation, and fixed the 2-second quiet/closed-market candle refetch loop.
+- **Candle History Loading & Pipe Stability**: Switched MT5 named-pipe I/O to overlapped handles with per-call timeouts, added `bar_cache` and initial 2,000-candle backfill/preloading, and fixed bridge disconnects on tab switches and unavailable symbols.
+- **Setup Tool, Toolbox & Oscillators**: Auto mode on the last candle now defaults to a market order, fixed Toolbox tab hover cursor, fixed Multi-Account partial-close sync, and bounded crosshair time badges strictly inside the bottom time bar.
+
 ## [v0.2.0-Beta] - 2026-12-29
 
 ### Added

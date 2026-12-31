@@ -87,6 +87,7 @@ pub(crate) fn draw_time_grid(
     plot_painter: &egui::Painter,
     painter: &egui::Painter,
     plot_rect: Rect,
+    time_label_y: f32,
     right_idx_f: f32,
     bar_spacing: f32,
     left_idx_f: f32,
@@ -116,7 +117,7 @@ pub(crate) fn draw_time_grid(
             if x >= plot_rect.min.x + 30.0 && x <= plot_rect.max.x - 30.0 {
                 if let Some(ts) = bar_time_signed(bars, timeframe, idx) {
                     painter.text(
-                        Pos2::new(x, plot_rect.max.y + 13.0),
+                        Pos2::new(x, time_label_y),
                         Align2::CENTER_CENTER,
                         fmt_axis_time_local(ts, timeframe, lang, server_offset),
                         FontId::monospace(12.5),
@@ -412,10 +413,21 @@ pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     pal: &ThemePalette,
 ) {
     let draw_line = |vals: &[Option<f64>], color: Color32, width: f32| {
-        let mut pts = Vec::with_capacity(end_idx - start_idx);
-        for (offset, val_opt) in vals[start_idx..end_idx].iter().enumerate() {
+        let slice = &vals[start_idx..end_idx];
+        let mut pts: Vec<Pos2> = Vec::with_capacity(slice.len().min(1024));
+        for (offset, val_opt) in slice.iter().enumerate() {
             if let Some(val) = val_opt {
-                pts.push(Pos2::new(bar_x(start_idx + offset), price_to_y(*val)));
+                let x = bar_x(start_idx + offset);
+                let y = price_to_y(*val);
+                if let Some(last) = pts.last() {
+                    if (x - last.x).abs() < 1.25
+                        && (y - last.y).abs() < 1.25
+                        && offset + 1 < slice.len()
+                    {
+                        continue;
+                    }
+                }
+                pts.push(Pos2::new(x, y));
             } else if pts.len() >= 2 {
                 plot_painter.line(std::mem::take(&mut pts), Stroke::new(width, color));
             } else {
@@ -434,6 +446,153 @@ pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     }
     for (vals, color, width) in custom {
         draw_line(vals, *color, *width);
+    }
+}
+
+pub(crate) fn draw_oscillator_panes<F: Fn(usize) -> f32>(
+    outer_painter: &egui::Painter,
+    osc_area_rect: Rect,
+    oscillators: &[super::OscillatorSeries],
+    start_idx: usize,
+    end_idx: usize,
+    bar_x: F,
+    bar_w: f32,
+    pal: &ThemePalette,
+) {
+    if oscillators.is_empty() || osc_area_rect.height() < 20.0 || start_idx >= end_idx {
+        return;
+    }
+    let count = oscillators.len();
+    let each_h = osc_area_rect.height() / count as f32;
+    let draw_poly = |painter: &egui::Painter,
+                     vals: &[Option<f64>],
+                     color: Color32,
+                     width: f32,
+                     to_y: &dyn Fn(f64) -> f32| {
+        let slice = &vals[start_idx..end_idx];
+        let mut pts: Vec<Pos2> = Vec::with_capacity(slice.len().min(1024));
+        for (offset, val_opt) in slice.iter().enumerate() {
+            if let Some(val) = val_opt {
+                let x = bar_x(start_idx + offset);
+                let y = to_y(*val);
+                if let Some(last) = pts.last() {
+                    if (x - last.x).abs() < 1.25
+                        && (y - last.y).abs() < 1.25
+                        && offset + 1 < slice.len()
+                    {
+                        continue;
+                    }
+                }
+                pts.push(Pos2::new(x, y));
+            } else if pts.len() >= 2 {
+                painter.line(std::mem::take(&mut pts), Stroke::new(width, color));
+            } else {
+                pts.clear();
+            }
+        }
+        if pts.len() >= 2 {
+            painter.line(pts, Stroke::new(width, color));
+        }
+    };
+
+    for (idx, osc) in oscillators.iter().enumerate() {
+        let top = osc_area_rect.min.y + idx as f32 * each_h;
+        let sub_rect = Rect::from_min_max(
+            Pos2::new(osc_area_rect.min.x, top),
+            Pos2::new(osc_area_rect.max.x, top + each_h),
+        );
+        outer_painter.line_segment(
+            [
+                Pos2::new(sub_rect.min.x, sub_rect.min.y),
+                Pos2::new(sub_rect.max.x, sub_rect.min.y),
+            ],
+            Stroke::new(1.0, pal.chart_border),
+        );
+        let sub_painter = outer_painter.with_clip_rect(sub_rect);
+        let pad_v = 8.0_f32.min(sub_rect.height() * 0.15);
+        let y_top = sub_rect.min.y + pad_v;
+        let y_bot = (sub_rect.max.y - pad_v).max(y_top + 1.0);
+
+        match osc.kind {
+            crate::indicators::IndicatorKind::Rsi => {
+                let to_y = |v: f64| -> f32 {
+                    let frac = (v.clamp(0.0, 100.0) / 100.0) as f32;
+                    y_bot - frac * (y_bot - y_top)
+                };
+                for level in [70.0, 30.0] {
+                    let ly = to_y(level);
+                    sub_painter.line_segment(
+                        [Pos2::new(sub_rect.min.x, ly), Pos2::new(sub_rect.max.x, ly)],
+                        Stroke::new(1.0, pal.chart_grid),
+                    );
+                }
+                draw_poly(&sub_painter, &osc.primary, osc.color, osc.line_width, &to_y);
+            }
+            crate::indicators::IndicatorKind::Macd => {
+                let mut max_abs = 1e-6_f64;
+                for slice in [&osc.primary, &osc.secondary, &osc.hist] {
+                    for v in slice[start_idx..end_idx].iter().flatten() {
+                        max_abs = max_abs.max(v.abs());
+                    }
+                }
+                let to_y = |v: f64| -> f32 {
+                    let frac = ((v / max_abs).clamp(-1.0, 1.0) * 0.5 + 0.5) as f32;
+                    y_bot - frac * (y_bot - y_top)
+                };
+                let zero_y = to_y(0.0);
+                sub_painter.line_segment(
+                    [Pos2::new(sub_rect.min.x, zero_y), Pos2::new(sub_rect.max.x, zero_y)],
+                    Stroke::new(1.0, pal.chart_grid),
+                );
+                let bw = (bar_w * 0.65).max(1.2);
+                for i in start_idx..end_idx {
+                    if let Some(h) = osc.hist[i] {
+                        let x = bar_x(i);
+                        let hy = to_y(h);
+                        let col = if h >= 0.0 {
+                            pal.up_candle.gamma_multiply(0.55)
+                        } else {
+                            pal.down_candle.gamma_multiply(0.55)
+                        };
+                        let r = Rect::from_min_max(
+                            Pos2::new(x - bw * 0.5, hy.min(zero_y)),
+                            Pos2::new(x + bw * 0.5, hy.max(zero_y)),
+                        );
+                        sub_painter.rect_filled(r, 0.0, col);
+                    }
+                }
+                draw_poly(&sub_painter, &osc.primary, osc.color, osc.line_width, &to_y);
+                draw_poly(
+                    &sub_painter,
+                    &osc.secondary,
+                    pal.ema50,
+                    (osc.line_width * 0.9).max(1.0),
+                    &to_y,
+                );
+            }
+            _ => {}
+        }
+
+        let last_val = osc.primary[start_idx..end_idx]
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .copied();
+        let hdr = match last_val {
+            Some(v) if osc.kind == crate::indicators::IndicatorKind::Rsi => {
+                format!("{}  {:.1}", osc.title, v)
+            }
+            Some(v) => format!("{}  {:.5}", osc.title, v),
+            None => osc.title.clone(),
+        };
+        sub_painter.text(
+            Pos2::new(sub_rect.min.x + 6.0, sub_rect.min.y + 3.0),
+            Align2::LEFT_TOP,
+            hdr,
+            FontId::proportional(11.0),
+            pal.axis_text,
+        );
     }
 }
 
@@ -1440,15 +1599,31 @@ pub(crate) fn draw_radial_favorites_wheel(
         );
     } else {
         let center_txt = if n == 0 {
-            match lang {
-                Language::English => "No Favorites",
-                Language::Turkish => "Favori Yok",
-            }
+            lang.pick([
+                "No Favorites",
+                "Favori Yok",
+                "Keine Favoriten",
+                "Aucun favori",
+                "Sin favoritos",
+                "Nessun preferito",
+                "Sem favoritos",
+                "कोई पसंदीदा नहीं",
+                "Нет избранного",
+                "کوئی پسندیدہ نہیں",
+            ])
         } else {
-            match lang {
-                Language::English => "Favorites",
-                Language::Turkish => "Favoriler",
-            }
+            lang.pick([
+                "Favorites",
+                "Favoriler",
+                "Favoriten",
+                "Favoris",
+                "Favoritos",
+                "Preferiti",
+                "Favoritos",
+                "पसंदीदा",
+                "Избранное",
+                "پسندیدہ",
+            ])
         };
         painter.text(
             center,

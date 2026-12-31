@@ -13,6 +13,18 @@ use crate::protocol::{BridgeMode, Timeframe};
 use crate::theme::{load_theme, AppTheme, CustomThemeConfig};
 use crate::toolbox::ToolboxTab;
 
+fn default_dynamic_indicator_calculation() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RendererPreference {
+    #[default]
+    Auto,
+    Glow,
+    Wgpu,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum RightDrawerTab {
     None,
@@ -60,7 +72,7 @@ impl From<String> for NewsSource {
 }
 
 /// Current release version string used to detect first launch of a new version.
-pub const APP_VERSION: &str = "v0.2.0-Beta";
+pub const APP_VERSION: &str = "v0.2.1-Beta";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NewsImpact {
@@ -308,19 +320,42 @@ pub enum FontPreset {
     LucidaConsole,
     #[default]
     Roboto,
+    NirmalaUi,
     EguiDefault,
 }
 
 impl FontPreset {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Tahoma,
         Self::SegoeUi,
         Self::Arial,
         Self::Consolas,
         Self::LucidaConsole,
         Self::Roboto,
+        Self::NirmalaUi,
         Self::EguiDefault,
     ];
+
+    /// Fonts known to render all glyphs for `lang` cleanly.
+    pub fn supported_for_language(lang: crate::i18n::Language) -> &'static [Self] {
+        match lang {
+            crate::i18n::Language::Hindi => &[Self::NirmalaUi],
+            crate::i18n::Language::Urdu => &[Self::Tahoma, Self::SegoeUi, Self::Arial],
+            _ => &Self::ALL,
+        }
+    }
+
+    pub fn supports_language(self, lang: crate::i18n::Language) -> bool {
+        Self::supported_for_language(lang).contains(&self)
+    }
+
+    pub fn preferred_for_language(lang: crate::i18n::Language) -> Self {
+        match lang {
+            crate::i18n::Language::Hindi => Self::NirmalaUi,
+            crate::i18n::Language::Urdu => Self::SegoeUi,
+            _ => Self::Roboto,
+        }
+    }
 
     /// File name in the Windows font folder; `None` = bundled or egui's own.
     pub fn file(self) -> Option<&'static str> {
@@ -330,6 +365,7 @@ impl FontPreset {
             Self::Arial => Some("arial.ttf"),
             Self::Consolas => Some("consola.ttf"),
             Self::LucidaConsole => Some("lucon.ttf"),
+            Self::NirmalaUi => Some("Nirmala.ttc"),
             Self::Roboto | Self::EguiDefault => None,
         }
     }
@@ -451,6 +487,7 @@ pub struct WorkspaceConfig {
     pub theme: AppTheme,
     #[serde(default)]
     pub custom_theme: CustomThemeConfig,
+    #[serde(default = "crate::i18n::Language::detect_system")]
     pub language: crate::i18n::Language,
     pub alarm_sound: bool,
     pub alarm_display: crate::toolbox::AlarmDisplay,
@@ -478,6 +515,12 @@ pub struct WorkspaceConfig {
     pub toolbox_tab: ToolboxTab,
     pub toolbox_col_widths: HashMap<String, Vec<f32>>,
     pub history_days: u32,
+    #[serde(default)]
+    pub renderer_preference: RendererPreference,
+    #[serde(default)]
+    pub cached_best_renderer: Option<RendererPreference>,
+    #[serde(default = "default_dynamic_indicator_calculation")]
+    pub dynamic_indicator_calculation: bool,
 
     pub window_width: Option<f32>,
     pub window_height: Option<f32>,
@@ -588,7 +631,7 @@ impl Default for WorkspaceConfig {
             order_volume: "0.10".into(),
             theme: load_theme(),
             custom_theme: CustomThemeConfig::default(),
-            language: crate::i18n::Language::default(),
+            language: crate::i18n::Language::detect_system(),
             alarm_sound: true,
             alarm_display: Default::default(),
             show_toolbar: true,
@@ -606,6 +649,9 @@ impl Default for WorkspaceConfig {
             toolbox_tab: ToolboxTab::Trades,
             toolbox_col_widths: HashMap::new(),
             history_days: 30,
+            renderer_preference: RendererPreference::Auto,
+            cached_best_renderer: None,
+            dynamic_indicator_calculation: true,
             window_width: None,
             window_height: None,
             window_x: None,
@@ -1135,25 +1181,36 @@ impl WorkspaceConfig {
     }
 
     pub fn to_split_jsons(&self) -> SplitWorkspaceJsons {
-        let drawings = DrawingsFile {
-            panes: self.panes.iter().map(|p| p.drawings_by_symbol.clone()).collect(),
-            layout_panes: self
-                .layout_panes
-                .iter()
-                .map(|(_, panes)| panes.iter().map(|p| p.drawings_by_symbol.clone()).collect())
-                .collect(),
-            chart_tabs: self
-                .chart_tabs
-                .iter()
-                .map(|t| TabDrawingsFile {
-                    panes: t.panes.iter().map(|p| p.drawings_by_symbol.clone()).collect(),
-                    layout_panes: t
-                        .layout_panes
-                        .iter()
-                        .map(|(_, panes)| panes.iter().map(|p| p.drawings_by_symbol.clone()).collect())
-                        .collect(),
-                })
-                .collect(),
+        self.to_split_jsons_ex(true)
+    }
+
+    pub fn to_split_jsons_ex(&self, include_drawings: bool) -> SplitWorkspaceJsons {
+        let drawings_json = if include_drawings {
+            let drawings = DrawingsFile {
+                panes: self.panes.iter().map(|p| p.drawings_by_symbol.clone()).collect(),
+                layout_panes: self
+                    .layout_panes
+                    .iter()
+                    .map(|(_, panes)| panes.iter().map(|p| p.drawings_by_symbol.clone()).collect())
+                    .collect(),
+                chart_tabs: self
+                    .chart_tabs
+                    .iter()
+                    .map(|t| TabDrawingsFile {
+                        panes: t.panes.iter().map(|p| p.drawings_by_symbol.clone()).collect(),
+                        layout_panes: t
+                            .layout_panes
+                            .iter()
+                            .map(|(_, panes)| {
+                                panes.iter().map(|p| p.drawings_by_symbol.clone()).collect()
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            };
+            serde_json::to_string_pretty(&drawings).unwrap_or_default()
+        } else {
+            String::new()
         };
         let accounts = AccountsFile {
             selected_terminal: self.selected_terminal.clone(),
@@ -1195,7 +1252,7 @@ impl WorkspaceConfig {
         }
         SplitWorkspaceJsons {
             workspace: serde_json::to_string_pretty(&slim).unwrap_or_default(),
-            drawings: serde_json::to_string_pretty(&drawings).unwrap_or_default(),
+            drawings: drawings_json,
             accounts: serde_json::to_string_pretty(&accounts).unwrap_or_default(),
             guardian: serde_json::to_string_pretty(&guardian).unwrap_or_default(),
         }
@@ -1394,6 +1451,9 @@ mod tests {
             toolbox_tab: ToolboxTab::History,
             toolbox_col_widths: HashMap::new(),
             history_days: 90,
+            renderer_preference: RendererPreference::Wgpu,
+            cached_best_renderer: Some(RendererPreference::Glow),
+            dynamic_indicator_calculation: false,
             window_width: Some(1600.0),
             window_height: Some(920.0),
             window_x: Some(40.0),
@@ -1866,6 +1926,8 @@ mod overlay_tests {
             color: [1, 2, 3, 255],
             line_width: f32::NAN,
             deviations: 2.0,
+            slow_period: 26,
+            signal_period: 9,
         }];
         cfg.sanitize();
         assert_eq!(cfg.right_drawer_width, 250.0);

@@ -12,6 +12,7 @@ mod mt5_pipe;
 mod multi_account;
 mod news;
 mod protocol;
+mod renderer_bench;
 mod sound;
 mod theme;
 mod toolbox;
@@ -23,6 +24,14 @@ use std::sync::Arc;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
+    let mut args = std::env::args().skip(1);
+    if let Some(flag) = args.next() {
+        if flag == "--bench-renderer" {
+            let target = args.next().unwrap_or_else(|| "glow".to_string());
+            return renderer_bench::run_bench_child(&target);
+        }
+    }
+
     #[cfg(windows)]
     let _instance_guard = match single_instance::acquire() {
         Some(guard) => guard,
@@ -70,8 +79,16 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let (chosen_renderer, newly_cached) = renderer_bench::resolve_startup_renderer(&cfg);
+    if let Some(cached_pref) = newly_cached {
+        let mut updated = cfg.clone();
+        updated.cached_best_renderer = Some(cached_pref);
+        let split = updated.to_split_jsons_ex(false);
+        config::WorkspaceConfig::save_json_to_path(&split.workspace, &config::workspace_file_path());
+    }
     let options = eframe::NativeOptions {
         viewport,
+        renderer: chosen_renderer,
         ..Default::default()
     };
 

@@ -80,12 +80,19 @@ impl AdvancedMetaApp {
         if !self.pair_match_ui.open {
             return;
         }
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
-        let title = if tr {
-            "Sembol Eşleştirme Sistemi"
-        } else {
-            "Symbol Matching System"
-        };
+        let lang = self.language;
+        let title = lang.pick([
+            "Symbol Matching System",
+            "Sembol Eşleştirme Sistemi",
+            "Symbolzuordnung",
+            "Correspondance des symboles",
+            "Emparejamiento de símbolos",
+            "Abbinamento simboli",
+            "Correspondência de símbolos",
+            "सिंबल मिलान प्रणाली",
+            "Система сопоставления символов",
+            "سمبل میچنگ سسٹم",
+        ]);
 
         if self.pair_match_ui.exe_a.is_empty() {
             let p_exe = self.primary_terminal_exe();
@@ -154,6 +161,18 @@ impl AdvancedMetaApp {
             })
             .collect();
 
+        let offline = self.language.pick([
+            "offline",
+            "çevrimdışı",
+            "offline",
+            "hors ligne",
+            "sin conexión",
+            "offline",
+            "offline",
+            "ऑफ़लाइन",
+            "не в сети",
+            "آف لائن",
+        ]);
         let label_for = |exe: &str| -> String {
             slot_choices
                 .iter()
@@ -162,7 +181,7 @@ impl AdvancedMetaApp {
                     if *conn {
                         lbl.clone()
                     } else {
-                        format!("{lbl} (offline)")
+                        format!("{lbl} ({offline})")
                     }
                 })
                 .unwrap_or_else(|| exe.to_string())
@@ -185,7 +204,18 @@ impl AdvancedMetaApp {
                 }
 
                 ui.horizontal(|ui| {
-                    ui.label(if tr { "Hesap A:" } else { "Account A:" });
+                    ui.label(lang.pick([
+                        "Account A:",
+                        "Hesap A:",
+                        "Konto A:",
+                        "Compte A :",
+                        "Cuenta A:",
+                        "Conto A:",
+                        "Conta A:",
+                        "खाता A:",
+                        "Счёт A:",
+                        "اکاؤنٹ A:",
+                    ]));
                     egui::ComboBox::from_id_salt("pair_match_acct_a")
                         .width(170.0)
                         .selected_text(label_for(&self.pair_match_ui.exe_a))
@@ -194,7 +224,7 @@ impl AdvancedMetaApp {
                                 let txt = if *conn {
                                     lbl.clone()
                                 } else {
-                                    format!("{lbl} (offline)")
+                                    format!("{lbl} ({offline})")
                                 };
                                 ui.selectable_value(
                                     &mut self.pair_match_ui.exe_a,
@@ -204,7 +234,18 @@ impl AdvancedMetaApp {
                             }
                         });
 
-                    ui.label(if tr { "Hesap B:" } else { "Account B:" });
+                    ui.label(lang.pick([
+                        "Account B:",
+                        "Hesap B:",
+                        "Konto B:",
+                        "Compte B :",
+                        "Cuenta B:",
+                        "Conto B:",
+                        "Conta B:",
+                        "खाता B:",
+                        "Счёт B:",
+                        "اکاؤنٹ B:",
+                    ]));
                     egui::ComboBox::from_id_salt("pair_match_acct_b")
                         .width(170.0)
                         .selected_text(label_for(&self.pair_match_ui.exe_b))
@@ -213,7 +254,7 @@ impl AdvancedMetaApp {
                                 let txt = if *conn {
                                     lbl.clone()
                                 } else {
-                                    format!("{lbl} (offline)")
+                                    format!("{lbl} ({offline})")
                                 };
                                 ui.selectable_value(
                                     &mut self.pair_match_ui.exe_b,
@@ -224,11 +265,31 @@ impl AdvancedMetaApp {
                         });
 
                     let scan_lbl = if self.pair_match_ui.scanning {
-                        if tr { "Taranıyor..." } else { "Scanning..." }
-                    } else if tr {
-                        "Tara"
+                        lang.pick([
+                            "Scanning...",
+                            "Taranıyor...",
+                            "Suche...",
+                            "Analyse...",
+                            "Escaneando...",
+                            "Scansione...",
+                            "Analisando...",
+                            "स्कैन हो रहा है...",
+                            "Сканирование...",
+                            "اسکین جاری ہے...",
+                        ])
                     } else {
-                        "Scan"
+                        lang.pick([
+                            "Scan",
+                            "Tara",
+                            "Suchen",
+                            "Analyser",
+                            "Escanear",
+                            "Scansiona",
+                            "Analisar",
+                            "स्कैन करें",
+                            "Сканировать",
+                            "اسکین کریں",
+                        ])
                     };
                     if ui
                         .add_enabled(!self.pair_match_ui.scanning, egui::Button::new(scan_lbl))
@@ -257,7 +318,18 @@ impl AdvancedMetaApp {
                 }
 
                 ui.horizontal(|ui| {
-                    ui.label(if tr { "Filtre:" } else { "Filter:" });
+                    ui.label(lang.pick([
+                        "Filter:",
+                        "Filtre:",
+                        "Filter:",
+                        "Filtre :",
+                        "Filtro:",
+                        "Filtro:",
+                        "Filtro:",
+                        "फ़िल्टर:",
+                        "Фильтр:",
+                        "فلٹر:",
+                    ]));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.pair_match_ui.filter)
                             .hint_text("NAS100 / USTEC / EURUSD...")
@@ -269,21 +341,23 @@ impl AdvancedMetaApp {
                         .iter()
                         .filter(|c| c.confirmed)
                         .count();
-                    ui.weak(if tr {
-                        format!(
-                            "{} aday • {} onaylı • {} kayıtlı",
-                            self.pair_match_ui.candidates.len(),
-                            confirmed_cnt,
-                            self.saved_pair_matches.len()
-                        )
-                    } else {
-                        format!(
-                            "{} candidates • {} confirmed • {} saved",
-                            self.pair_match_ui.candidates.len(),
-                            confirmed_cnt,
-                            self.saved_pair_matches.len()
-                        )
-                    });
+                    let (cand_w, conf_w, saved_w) = lang.pick([
+                        ("candidates", "confirmed", "saved"),
+                        ("aday", "onaylı", "kayıtlı"),
+                        ("Kandidaten", "bestätigt", "gespeichert"),
+                        ("candidats", "confirmés", "enregistrés"),
+                        ("candidatos", "confirmados", "guardados"),
+                        ("candidati", "confermati", "salvati"),
+                        ("candidatos", "confirmados", "salvos"),
+                        ("उम्मीदवार", "पुष्ट", "सहेजे गए"),
+                        ("кандидатов", "подтверждено", "сохранено"),
+                        ("امیدوار", "تصدیق شدہ", "محفوظ شدہ"),
+                    ]);
+                    ui.weak(format!(
+                        "{} {cand_w} • {confirmed_cnt} {conf_w} • {} {saved_w}",
+                        self.pair_match_ui.candidates.len(),
+                        self.saved_pair_matches.len()
+                    ));
                     let login_a = self
                         .multi_slots
                         .iter()
@@ -309,30 +383,57 @@ impl AdvancedMetaApp {
                         if verified {
                             ui.colored_label(
                                 pal.ok_fg,
-                                if tr {
-                                    format!("Doğrulandı (#{short_hash})")
-                                } else {
-                                    format!("Verified (#{short_hash})")
-                                },
+                                format!(
+                                    "{} (#{short_hash})",
+                                    lang.pick([
+                                        "Verified",
+                                        "Doğrulandı",
+                                        "Verifiziert",
+                                        "Vérifié",
+                                        "Verificado",
+                                        "Verificato",
+                                        "Verificado",
+                                        "सत्यापित",
+                                        "Проверено",
+                                        "تصدیق شدہ",
+                                    ])
+                                ),
                             );
                         } else {
                             ui.colored_label(
                                 pal.warn_fg,
-                                if tr {
-                                    format!("Doğrulanmadı (#{short_hash})")
-                                } else {
-                                    format!("Unverified (#{short_hash})")
-                                },
+                                format!(
+                                    "{} (#{short_hash})",
+                                    lang.pick([
+                                        "Unverified",
+                                        "Doğrulanmadı",
+                                        "Nicht verifiziert",
+                                        "Non vérifié",
+                                        "Sin verificar",
+                                        "Non verificato",
+                                        "Não verificado",
+                                        "असत्यापित",
+                                        "Не проверено",
+                                        "غیر تصدیق شدہ",
+                                    ])
+                                ),
                             );
                         }
                     }
                 });
                 ui.small(
-                    RichText::new(if tr {
-                        "Not: Aynı sembole sahip olsalar bile spread farkı nedeniyle %100'den düşük benzerliğe sahip çiftleri eşleştirmeniz önerilmez."
-                    } else {
-                        "Note: Matching pairs with similarity below 100% is not recommended due to spread differences, even if they share the same symbol."
-                    })
+                    RichText::new(lang.pick([
+                        "Note: Matching pairs with similarity below 100% is not recommended due to spread differences, even if they share the same symbol.",
+                        "Not: Aynı sembole sahip olsalar bile spread farkı nedeniyle %100'den düşük benzerliğe sahip çiftleri eşleştirmeniz önerilmez.",
+                        "Hinweis: Paare mit weniger als 100 % Ähnlichkeit sollten wegen Spread-Unterschieden nicht zugeordnet werden, auch bei gleichem Symbol.",
+                        "Remarque : associer des paires avec une similarité inférieure à 100 % est déconseillé en raison des écarts de spread, même si le symbole est identique.",
+                        "Nota: no se recomienda emparejar pares con una similitud inferior al 100 % por las diferencias de spread, aunque compartan símbolo.",
+                        "Nota: si sconsiglia di abbinare coppie con somiglianza inferiore al 100% per le differenze di spread, anche se il simbolo è lo stesso.",
+                        "Nota: não é recomendado combinar pares com similaridade abaixo de 100% devido às diferenças de spread, mesmo que o símbolo seja o mesmo.",
+                        "ध्यान दें: स्प्रेड के अंतर के कारण 100% से कम समानता वाले पेयर का मिलान करने की सलाह नहीं दी जाती, भले ही उनका सिंबल एक ही हो।",
+                        "Примечание: из-за разницы спредов не рекомендуется связывать пары со сходством ниже 100%, даже если символ у них одинаковый.",
+                        "نوٹ: اسپریڈ کے فرق کی وجہ سے 100% سے کم مماثلت والے پیئرز کو ملانے کی سفارش نہیں کی جاتی، چاہے ان کا سمبل ایک ہی ہو۔",
+                    ]))
                     .color(pal.warn_fg),
                 );
                 ui.separator();
@@ -386,22 +487,88 @@ impl AdvancedMetaApp {
                 let hdr_resp = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     col_cell(ui, col_w[0], row_h, |ui| {
-                        ui.strong(if tr { "Onay" } else { "Match" });
+                        ui.strong(lang.pick([
+                            "Match",
+                            "Onay",
+                            "Paar",
+                            "Valider",
+                            "Vincular",
+                            "Abbina",
+                            "Parear",
+                            "मिलान",
+                            "Связь",
+                            "میچ",
+                        ]));
                     });
                     col_cell(ui, col_w[1], row_h, |ui| {
-                        ui.strong(if tr { "Sembol A" } else { "Symbol A" });
+                        ui.strong(lang.pick([
+                            "Symbol A",
+                            "Sembol A",
+                            "Symbol A",
+                            "Symbole A",
+                            "Símbolo A",
+                            "Simbolo A",
+                            "Símbolo A",
+                            "सिंबल A",
+                            "Символ A",
+                            "سمبل A",
+                        ]));
                     });
                     col_cell(ui, col_w[2], row_h, |ui| {
-                        ui.strong(if tr { "Canlı Fiyat A" } else { "Live Price A" });
+                        ui.strong(lang.pick([
+                            "Live Price A",
+                            "Canlı Fiyat A",
+                            "Live-Preis A",
+                            "Cours en direct A",
+                            "Precio en vivo A",
+                            "Prezzo live A",
+                            "Preço atual A",
+                            "लाइव मूल्य A",
+                            "Текущая цена A",
+                            "لائیو قیمت A",
+                        ]));
                     });
                     col_cell(ui, col_w[3], row_h, |ui| {
-                        ui.strong(if tr { "Sembol B" } else { "Symbol B" });
+                        ui.strong(lang.pick([
+                            "Symbol B",
+                            "Sembol B",
+                            "Symbol B",
+                            "Symbole B",
+                            "Símbolo B",
+                            "Simbolo B",
+                            "Símbolo B",
+                            "सिंबल B",
+                            "Символ B",
+                            "سمبل B",
+                        ]));
                     });
                     col_cell(ui, col_w[4], row_h, |ui| {
-                        ui.strong(if tr { "Canlı Fiyat B" } else { "Live Price B" });
+                        ui.strong(lang.pick([
+                            "Live Price B",
+                            "Canlı Fiyat B",
+                            "Live-Preis B",
+                            "Cours en direct B",
+                            "Precio en vivo B",
+                            "Prezzo live B",
+                            "Preço atual B",
+                            "लाइव मूल्य B",
+                            "Текущая цена B",
+                            "لائیو قیمت B",
+                        ]));
                     });
                     col_cell(ui, col_w[5], row_h, |ui| {
-                        ui.strong(if tr { "Benzerlik" } else { "Similarity" });
+                        ui.strong(lang.pick([
+                            "Similarity",
+                            "Benzerlik",
+                            "Ähnlichkeit",
+                            "Similarité",
+                            "Similitud",
+                            "Somiglianza",
+                            "Similaridade",
+                            "समानता",
+                            "Сходство",
+                            "مماثلت",
+                        ]));
                     });
                 });
                 let hdr_rect = hdr_resp.response.rect;
@@ -502,23 +669,58 @@ impl AdvancedMetaApp {
                                             cand.price_diff_pct * 100.0
                                         ),
                                         None if same_base && cand.price_diff_pct <= 0.002 => {
-                                            if tr {
-                                                format!("Aynı sembol (Δ{:.2}%)", cand.price_diff_pct * 100.0)
-                                            } else {
-                                                format!("Same symbol (Δ{:.2}%)", cand.price_diff_pct * 100.0)
-                                            }
+                                            format!(
+                                                "{} (Δ{:.2}%)",
+                                                lang.pick([
+                                                    "Same symbol",
+                                                    "Aynı sembol",
+                                                    "Gleiches Symbol",
+                                                    "Même symbole",
+                                                    "Mismo símbolo",
+                                                    "Stesso simbolo",
+                                                    "Mesmo símbolo",
+                                                    "समान सिंबल",
+                                                    "Тот же символ",
+                                                    "ایک ہی سمبل",
+                                                ]),
+                                                cand.price_diff_pct * 100.0
+                                            )
                                         }
                                         None => {
                                             if self.pair_match_ui.scanning {
-                                                if tr {
-                                                    format!("Ölçülüyor (Δ{:.2}%)", cand.price_diff_pct * 100.0)
-                                                } else {
-                                                    format!("Checking (Δ{:.2}%)", cand.price_diff_pct * 100.0)
-                                                }
-                                            } else if tr {
-                                                format!("Fiyat Δ{:.2}%", cand.price_diff_pct * 100.0)
+                                                format!(
+                                                    "{} (Δ{:.2}%)",
+                                                    lang.pick([
+                                                        "Checking",
+                                                        "Ölçülüyor",
+                                                        "Prüfung",
+                                                        "Vérification",
+                                                        "Comprobando",
+                                                        "Verifica",
+                                                        "Verificando",
+                                                        "जाँच हो रही है",
+                                                        "Проверка",
+                                                        "جانچ جاری ہے",
+                                                    ]),
+                                                    cand.price_diff_pct * 100.0
+                                                )
                                             } else {
-                                                format!("Price Δ{:.2}%", cand.price_diff_pct * 100.0)
+                                                format!(
+                                                    "{} Δ{:.2}%",
+                                                    lang.pick([
+                                                        "Price",
+                                                        "Fiyat",
+                                                        "Preis",
+                                                        "Prix",
+                                                        "Precio",
+                                                        "Prezzo",
+                                                        "Preço",
+                                                        "मूल्य",
+                                                        "Цена",
+                                                        "قیمت",
+                                                    ]),
+                                                    cand.price_diff_pct * 100.0
+                                                )
                                             }
                                         }
                                     };
@@ -544,11 +746,18 @@ impl AdvancedMetaApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let save_lbl = if tr {
-                        "Eşleşmeleri Kaydet"
-                    } else {
-                        "Save Matches"
-                    };
+                    let save_lbl = lang.pick([
+                        "Save Matches",
+                        "Eşleşmeleri Kaydet",
+                        "Zuordnungen speichern",
+                        "Enregistrer les paires",
+                        "Guardar pares",
+                        "Salva abbinamenti",
+                        "Salvar pares",
+                        "मिलान सहेजें",
+                        "Сохранить связи",
+                        "میچز محفوظ کریں",
+                    ]);
                     if ui
                         .add_enabled(
                             !self.pair_match_ui.candidates.is_empty(),
@@ -558,7 +767,18 @@ impl AdvancedMetaApp {
                     {
                         do_save = true;
                     }
-                    let close_lbl = if tr { "Kapat" } else { "Close" };
+                    let close_lbl = lang.pick([
+                        "Close",
+                        "Kapat",
+                        "Schließen",
+                        "Fermer",
+                        "Cerrar",
+                        "Chiudi",
+                        "Fechar",
+                        "बंद करें",
+                        "Закрыть",
+                        "بند کریں",
+                    ]);
                     if ui.button(close_lbl).clicked() {
                         self.pair_match_ui.open = false;
                     }
@@ -570,11 +790,21 @@ impl AdvancedMetaApp {
         }
         if do_scan {
             self.pair_match_ui.scanning = true;
-            self.pair_match_ui.progress_text = Some(if tr {
-                "Fiyatlar taranıyor...".into()
-            } else {
-                "Scanning quotes...".into()
-            });
+            self.pair_match_ui.progress_text = Some(
+                lang.pick([
+                    "Scanning quotes...",
+                    "Fiyatlar taranıyor...",
+                    "Kurse werden geprüft...",
+                    "Analyse des cours...",
+                    "Escaneando cotizaciones...",
+                    "Scansione quotazioni...",
+                    "Analisando cotações...",
+                    "भाव स्कैन हो रहे हैं...",
+                    "Сканирование котировок...",
+                    "قیمتیں اسکین ہو رہی ہیں...",
+                ])
+                .into(),
+            );
             self.pair_match_ui.error = None;
             self.pair_match_ui.saved_notice = None;
             self.multi_bridge.send(MultiCommand::ScanPairMatches {
@@ -608,11 +838,21 @@ impl AdvancedMetaApp {
             crate::multi_account::save_pair_matches(&self.saved_pair_matches);
             self.multi_bridge
                 .send(MultiCommand::SetPairMatches(self.saved_pair_matches.clone()));
-            self.pair_match_ui.saved_notice = Some(if tr {
-                "Eşleşmeler pair_matches.json dosyasına kaydedildi.".into()
-            } else {
-                "Saved matches to pair_matches.json.".into()
-            });
+            self.pair_match_ui.saved_notice = Some(
+                lang.pick([
+                    "Saved matches to pair_matches.json.",
+                    "Eşleşmeler pair_matches.json dosyasına kaydedildi.",
+                    "Zuordnungen in pair_matches.json gespeichert.",
+                    "Paires enregistrées dans pair_matches.json.",
+                    "Pares guardados en pair_matches.json.",
+                    "Abbinamenti salvati in pair_matches.json.",
+                    "Pares salvos em pair_matches.json.",
+                    "मिलान pair_matches.json में सहेजे गए।",
+                    "Связи сохранены в pair_matches.json.",
+                    "میچز pair_matches.json میں محفوظ ہو گئے۔",
+                ])
+                .into(),
+            );
         }
     }
 
@@ -624,18 +864,52 @@ impl AdvancedMetaApp {
         if !self.symbol_scan_ui.open {
             return;
         }
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
+        let lang = self.language;
+        let cancel_lbl = lang.pick([
+            "Cancel",
+            "İptal",
+            "Abbrechen",
+            "Annuler",
+            "Cancelar",
+            "Annulla",
+            "Cancelar",
+            "रद्द करें",
+            "Отмена",
+            "منسوخ کریں",
+        ]);
+        let scanning_lbl = lang.pick([
+            "Scanning...",
+            "Taranıyor...",
+            "Suche...",
+            "Analyse...",
+            "Escaneando...",
+            "Scansione...",
+            "Analisando...",
+            "स्कैन हो रहा है...",
+            "Сканирование...",
+            "اسکین جاری ہے...",
+        ]);
         let missing = self.symbol_scan_ui.missing_symbol.clone();
         let mut open = self.symbol_scan_ui.open;
         let mut start_scan = false;
         let mut confirm_symbol: Option<String> = None;
 
         if !self.symbol_scan_ui.confirmed_prompt {
-            let title = if tr {
-                format!("Sembol Bulunamadı: {missing}")
-            } else {
-                format!("Symbol Not Found: {missing}")
-            };
+            let title = format!(
+                "{}: {missing}",
+                lang.pick([
+                    "Symbol Not Found",
+                    "Sembol Bulunamadı",
+                    "Symbol nicht gefunden",
+                    "Symbole introuvable",
+                    "Símbolo no encontrado",
+                    "Simbolo non trovato",
+                    "Símbolo não encontrado",
+                    "सिंबल नहीं मिला",
+                    "Символ не найден",
+                    "سمبل نہیں ملا",
+                ])
+            );
             egui::Window::new(&title)
                 .id(egui::Id::unique("symbol_scan_prompt"))
                 .order(egui::Order::Foreground)
@@ -648,20 +922,35 @@ impl AdvancedMetaApp {
                     ui.set_width(380.0);
                     modal_title_bar(ui, &title, &mut open);
                     ui.add_space(6.0);
-                    let msg = if tr {
-                        format!(
-                            "\"{missing}\" sembolü bu brokerda mevcut değil.\nFarklı isimdeki eşleşen sembolü bulmak için broker sembolleri ve fiyatları taransın mı?"
-                        )
-                    } else {
-                        format!(
-                            "Symbol \"{missing}\" is not available at this broker.\nWould you like to scan broker symbols and prices to find a matching symbol with a different name?"
-                        )
-                    };
+                    let msg = lang
+                        .pick([
+                            "Symbol \"{}\" is not available at this broker.\nWould you like to scan broker symbols and prices to find a matching symbol with a different name?",
+                            "\"{}\" sembolü bu brokerda mevcut değil.\nFarklı isimdeki eşleşen sembolü bulmak için broker sembolleri ve fiyatları taransın mı?",
+                            "Das Symbol \"{}\" ist bei diesem Broker nicht verfügbar.\nSymbole und Kurse durchsuchen, um ein passendes Symbol mit anderem Namen zu finden?",
+                            "Le symbole « {} » n'est pas disponible chez ce courtier.\nAnalyser les symboles et les cours pour trouver un équivalent sous un autre nom ?",
+                            "El símbolo \"{}\" no está disponible en este bróker.\n¿Desea escanear los símbolos y precios para encontrar uno equivalente con otro nombre?",
+                            "Il simbolo \"{}\" non è disponibile presso questo broker.\nAnalizzare simboli e prezzi per trovarne uno equivalente con un altro nome?",
+                            "O símbolo \"{}\" não está disponível nesta corretora.\nDeseja analisar os símbolos e preços para achar um equivalente com outro nome?",
+                            "सिंबल \"{}\" इस ब्रोकर पर उपलब्ध नहीं है।\nक्या आप अलग नाम वाला मेल खाता सिंबल खोजने के लिए ब्रोकर के सिंबल और भाव स्कैन करना चाहते हैं?",
+                            "Символ \"{}\" недоступен у этого брокера.\nПросканировать символы и цены брокера, чтобы найти соответствующий символ с другим названием?",
+                            "سمبل \"{}\" اس بروکر پر دستیاب نہیں ہے۔\nکیا آپ مختلف نام والا مماثل سمبل تلاش کرنے کے لیے بروکر کے سمبلز اور قیمتیں اسکین کرنا چاہتے ہیں؟",
+                        ])
+                        .replace("{}", &missing);
                     ui.add(egui::Label::new(msg).wrap());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        let scan_lbl = if tr { "Broker'ı Tara" } else { "Scan Broker" };
-                        let cancel_lbl = if tr { "İptal" } else { "Cancel" };
+                        let scan_lbl = lang.pick([
+                            "Scan Broker",
+                            "Broker'ı Tara",
+                            "Broker durchsuchen",
+                            "Analyser le courtier",
+                            "Escanear bróker",
+                            "Scansiona broker",
+                            "Analisar corretora",
+                            "ब्रोकर स्कैन करें",
+                            "Сканировать брокера",
+                            "بروکر اسکین کریں",
+                        ]);
                         if ui.button(RichText::new(scan_lbl).strong()).clicked() {
                             start_scan = true;
                         }
@@ -671,11 +960,21 @@ impl AdvancedMetaApp {
                     });
                 });
         } else {
-            let title = if tr {
-                format!("Sembol Eşleştirme — {missing}")
-            } else {
-                format!("Symbol Match Scan — {missing}")
-            };
+            let title = format!(
+                "{} — {missing}",
+                lang.pick([
+                    "Symbol Match Scan",
+                    "Sembol Eşleştirme",
+                    "Symbolsuche",
+                    "Recherche de correspondance",
+                    "Búsqueda de equivalencias",
+                    "Ricerca corrispondenze",
+                    "Busca de correspondência",
+                    "सिंबल मिलान स्कैन",
+                    "Поиск соответствия символа",
+                    "سمبل میچ اسکین",
+                ])
+            );
             egui::Window::new(&title)
                 .id(egui::Id::unique("symbol_scan_results"))
                 .order(egui::Order::Foreground)
@@ -689,25 +988,49 @@ impl AdvancedMetaApp {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if let Some(tp) = self.symbol_scan_ui.target_price {
-                            ui.small(if tr {
-                                format!("Referans fiyat: {tp:.5}")
-                            } else {
-                                format!("Reference price: {tp:.5}")
-                            });
+                            let ref_lbl = lang.pick([
+                                "Reference price",
+                                "Referans fiyat",
+                                "Referenzpreis",
+                                "Prix de référence",
+                                "Precio de referencia",
+                                "Prezzo di riferimento",
+                                "Preço de referência",
+                                "संदर्भ मूल्य",
+                                "Опорная цена",
+                                "حوالہ قیمت",
+                            ]);
+                            ui.small(format!("{ref_lbl}: {tp:.5}"));
                         } else {
-                            ui.small(if tr {
-                                "İsim/fiyat benzerliğine göre taranıyor"
-                            } else {
-                                "Ranked by name/alias & live quote availability"
-                            });
+                            ui.small(lang.pick([
+                                "Ranked by name/alias & live quote availability",
+                                "İsim/fiyat benzerliğine göre taranıyor",
+                                "Sortiert nach Name/Alias und verfügbaren Live-Kursen",
+                                "Classé par nom/alias et disponibilité des cours",
+                                "Ordenado por nombre/alias y cotización disponible",
+                                "Ordinato per nome/alias e quotazione disponibile",
+                                "Ordenado por nome/alias e cotação disponível",
+                                "नाम/उपनाम और लाइव भाव की उपलब्धता के अनुसार क्रमबद्ध",
+                                "Упорядочено по названию/псевдониму и наличию котировок",
+                                "نام/عرف اور لائیو قیمت کی دستیابی کے لحاظ سے ترتیب",
+                            ]));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let rescan_lbl = if self.symbol_scan_ui.scanning {
-                                if tr { "Taranıyor..." } else { "Scanning..." }
-                            } else if tr {
-                                "Yeniden Tara"
+                                scanning_lbl
                             } else {
-                                "Rescan"
+                                lang.pick([
+                                    "Rescan",
+                                    "Yeniden Tara",
+                                    "Erneut suchen",
+                                    "Relancer",
+                                    "Reescanear",
+                                    "Riscansiona",
+                                    "Reanalisar",
+                                    "फिर स्कैन करें",
+                                    "Сканировать снова",
+                                    "دوبارہ اسکین کریں",
+                                ])
                             };
                             if ui
                                 .add_enabled(!self.symbol_scan_ui.scanning, egui::Button::new(rescan_lbl))
@@ -722,7 +1045,18 @@ impl AdvancedMetaApp {
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.symbol_scan_ui.filter)
-                            .hint_text(if tr { "Sembol filtrele..." } else { "Filter symbols..." })
+                            .hint_text(lang.pick([
+                                "Filter symbols...",
+                                "Sembol filtrele...",
+                                "Symbole filtern...",
+                                "Filtrer les symboles...",
+                                "Filtrar símbolos...",
+                                "Filtra simboli...",
+                                "Filtrar símbolos...",
+                                "सिंबल फ़िल्टर करें...",
+                                "Фильтр символов...",
+                                "سمبلز فلٹر کریں...",
+                            ]))
                             .desired_width(f32::INFINITY),
                     );
                     ui.add_space(4.0);
@@ -738,10 +1072,32 @@ impl AdvancedMetaApp {
                                 .spacing([12.0, 4.0])
                                 .show(ui, |ui| {
                                     ui.strong("");
-                                    ui.strong(if tr { "Broker Sembolü" } else { "Broker Symbol" });
+                                    ui.strong(lang.pick([
+                                        "Broker Symbol",
+                                        "Broker Sembolü",
+                                        "Broker-Symbol",
+                                        "Symbole du courtier",
+                                        "Símbolo del bróker",
+                                        "Simbolo del broker",
+                                        "Símbolo da corretora",
+                                        "ब्रोकर सिंबल",
+                                        "Символ брокера",
+                                        "بروکر سمبل",
+                                    ]));
                                     ui.strong("Bid");
                                     ui.strong("Ask");
-                                    ui.strong(if tr { "Fark / Skor" } else { "Diff / Match" });
+                                    ui.strong(lang.pick([
+                                        "Diff / Match",
+                                        "Fark / Skor",
+                                        "Abw. / Treffer",
+                                        "Écart / Score",
+                                        "Dif. / Coinc.",
+                                        "Diff. / Corrisp.",
+                                        "Dif. / Corresp.",
+                                        "अंतर / मिलान",
+                                        "Разница / Сходство",
+                                        "فرق / میچ",
+                                    ]));
                                     ui.end_row();
 
                                     for cand in &self.symbol_scan_ui.candidates {
@@ -777,18 +1133,25 @@ impl AdvancedMetaApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         let chosen = self.symbol_scan_ui.selected_symbol.clone();
-                        let confirm_lbl = if tr {
-                            "Onayla ve Sembolü Kullan"
-                        } else {
-                            "Confirm & Use Symbol"
-                        };
+                        let confirm_lbl = lang.pick([
+                            "Confirm & Use Symbol",
+                            "Onayla ve Sembolü Kullan",
+                            "Bestätigen & Symbol nutzen",
+                            "Confirmer et utiliser",
+                            "Confirmar y usar símbolo",
+                            "Conferma e usa simbolo",
+                            "Confirmar e usar símbolo",
+                            "पुष्टि करें और सिंबल उपयोग करें",
+                            "Подтвердить и использовать",
+                            "تصدیق کریں اور سمبل استعمال کریں",
+                        ]);
                         if ui
                             .add_enabled(chosen.is_some(), egui::Button::new(confirm_lbl))
                             .clicked()
                         {
                             confirm_symbol = chosen;
                         }
-                        if ui.button(if tr { "İptal" } else { "Cancel" }).clicked() {
+                        if ui.button(cancel_lbl).clicked() {
                             open = false;
                         }
                     });

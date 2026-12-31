@@ -51,6 +51,7 @@ pub(super) struct ChartPane {
     pub(super) empty_retry: Option<Instant>,
     pub(super) empty_retry_count: u32,
     pub(super) last_verified_bucket: Option<i64>,
+    pub(super) last_verify_req_at: Option<Instant>,
     #[allow(dead_code)]
     pub(super) symbol_filter: String,
     pub(super) chart_state: ChartState,
@@ -82,6 +83,7 @@ impl ChartPane {
             empty_retry: None,
             empty_retry_count: 0,
             last_verified_bucket: None,
+            last_verify_req_at: None,
             symbol_filter: String::new(),
             chart_state: ChartState::default(),
             last_rect: None,
@@ -131,21 +133,27 @@ impl ChartPane {
     }
 
     pub(super) fn to_config(&self) -> PaneConfig {
+        self.to_config_ex(true)
+    }
+
+    pub(super) fn to_config_ex(&self, include_drawings: bool) -> PaneConfig {
         let mut drawings_by_symbol = HashMap::new();
-        for (sym, list) in &self.chart_state.drawings.drawings_by_symbol {
-            if !list.is_empty() {
-                drawings_by_symbol.insert(
-                    sym.clone(),
-                    list.iter()
-                        .map(|d| SavedDrawing {
-                            color: d.color.to_array(),
-                            geometry: d.geometry.clone(),
-                            group: d.group.clone(),
-                            style: d.style,
-                            visibility: d.visibility,
-                        })
-                        .collect(),
-                );
+        if include_drawings {
+            for (sym, list) in &self.chart_state.drawings.drawings_by_symbol {
+                if !list.is_empty() {
+                    drawings_by_symbol.insert(
+                        sym.clone(),
+                        list.iter()
+                            .map(|d| SavedDrawing {
+                                color: d.color.to_array(),
+                                geometry: d.geometry.clone(),
+                                group: d.group.clone(),
+                                style: d.style,
+                                visibility: d.visibility,
+                            })
+                            .collect(),
+                    );
+                }
             }
         }
         PaneConfig {
@@ -428,6 +436,7 @@ impl AdvancedMetaApp {
         if just_restored {
             for pane in &mut self.panes {
                 pane.last_verified_bucket = None;
+            pane.last_verify_req_at = None;
             }
             self.last_candle_verify_at = Instant::now();
             self.request_all_pane_bars();
@@ -457,7 +466,12 @@ impl AdvancedMetaApp {
                 continue;
             }
             let pane = &self.panes[idx];
-            if pane.bars_error.is_some() || self.unavailable_symbols.contains(&pane.symbol) {
+            if pane.bars_error.is_some()
+                || self.unavailable_symbols.contains(&pane.symbol)
+                || pane
+                    .last_verify_req_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            {
                 continue;
             }
             if needs_latest_bar_refresh(
@@ -467,6 +481,7 @@ impl AdvancedMetaApp {
                 pane.last_verified_bucket,
             ) {
                 requested.push(key);
+                self.panes[idx].last_verify_req_at = Some(Instant::now());
                 self.request_pane_bars(idx, 0);
             }
         }
@@ -502,6 +517,7 @@ impl AdvancedMetaApp {
             pane.empty_retry = None;
             pane.empty_retry_count = 0;
             pane.last_verified_bucket = None;
+            pane.last_verify_req_at = None;
             if let Some((bars, _)) = cached {
                 pane.bars = bars;
             } else {

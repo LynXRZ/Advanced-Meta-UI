@@ -4,7 +4,9 @@ use crate::drawings::{
     apply_drawing_drag, build_geometry, freehand_geometry,hit_test_drawings, render_all_drawings, ChartDrawing,
     ChartTransform, DrawingDragState, DrawingGeometry, DrawingTool, MeasureOverlay, PendingDrawing,
 };
-use crate::indicators::{compute_bollinger_bands, compute_ema, compute_sma, IndicatorKind};
+use crate::indicators::{
+    compute_bollinger_bands, compute_ema, compute_macd, compute_rsi, compute_sma, IndicatorKind,
+};
 use crate::protocol::{estimate_price_pnl, format_pnl_badge};
 use crate::theme::{contrast_text, LineStyle};
 
@@ -102,23 +104,39 @@ pub fn render_chart(
     // no top space reserved here.
     let fixed_axis_right_w = axis_right_w.min((full_rect.width() - 20.0).max(0.0));
     let fixed_axis_bottom_h = axis_bottom_h.min((full_rect.height() - 20.0).max(0.0));
+    let osc_count = params
+        .indicators
+        .iter()
+        .filter(|i| i.enabled && i.kind.is_oscillator())
+        .count();
+    let usable_h = (full_rect.height() - fixed_axis_bottom_h).max(1.0);
+    let osc_total_h = if osc_count == 0 {
+        0.0
+    } else {
+        state.osc_height.clamp(48.0, (usable_h * 0.65).max(48.0))
+    };
+    let time_top_y = (full_rect.max.y - fixed_axis_bottom_h).max(full_rect.min.y + 1.0);
     let plot_rect = Rect::from_min_max(
         full_rect.min,
         Pos2::new(
             (full_rect.max.x - fixed_axis_right_w).max(full_rect.min.x + 1.0),
-            (full_rect.max.y - fixed_axis_bottom_h).max(full_rect.min.y + 1.0),
+            (time_top_y - osc_total_h).max(full_rect.min.y + 1.0),
         ),
+    );
+    let osc_area_rect = Rect::from_min_max(
+        Pos2::new(plot_rect.min.x, plot_rect.max.y),
+        Pos2::new(plot_rect.max.x, time_top_y),
     );
     let price_axis_rect = Rect::from_min_max(
         Pos2::new(plot_rect.max.x, plot_rect.min.y),
         Pos2::new(full_rect.max.x, plot_rect.max.y),
     );
     let time_axis_rect = Rect::from_min_max(
-        Pos2::new(plot_rect.min.x, plot_rect.max.y),
+        Pos2::new(plot_rect.min.x, time_top_y),
         Pos2::new(plot_rect.max.x, full_rect.max.y),
     );
     let corner_rect = Rect::from_min_max(
-        Pos2::new(plot_rect.max.x, plot_rect.max.y),
+        Pos2::new(plot_rect.max.x, time_top_y),
         full_rect.max,
     );
 
@@ -610,8 +628,37 @@ pub fn render_chart(
         }
     }
 
+    let mut osc_split_active = false;
+    if osc_total_h > 4.0 {
+        let split_rect = Rect::from_min_max(
+            Pos2::new(plot_rect.min.x, plot_rect.max.y - 4.0),
+            Pos2::new(plot_rect.max.x, plot_rect.max.y + 4.0),
+        );
+        let split_resp = ui.interact(
+            split_rect,
+            ui.scope_id().with(("osc_split", params.pane_id)),
+            egui::Sense::drag(),
+        );
+        if split_resp.hovered() || split_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            painter.line_segment(
+                [
+                    Pos2::new(plot_rect.min.x, plot_rect.max.y),
+                    Pos2::new(plot_rect.max.x, plot_rect.max.y),
+                ],
+                Stroke::new(2.0, pal.accent),
+            );
+        }
+        if split_resp.dragged() {
+            osc_split_active = true;
+            if let Some(pos) = ui.ctx().pointer_latest_pos() {
+                state.osc_height = (time_top_y - pos.y).clamp(48.0, (usable_h * 0.65).max(48.0));
+            }
+        }
+    }
+
     // Determine active drag zone (lock on left-button drag_started so right-hold radial wheel never pans)
-    if !chord && response.drag_started_by(egui::PointerButton::Primary) {
+    if !chord && !osc_split_active && response.drag_started_by(egui::PointerButton::Primary) {
         let origin = ui.input(|i| i.pointer.press_origin()).or(hover_pos);
         if let Some(p) = origin {
             if price_axis_rect.contains(p) {
@@ -1012,32 +1059,188 @@ pub fn render_chart(
         max_vol = max_vol.max(b.volume);
     }
 
-    let mut custom_indicators: Vec<(Vec<Option<f64>>, Color32, f32)> = Vec::new();
-    for ind in params.indicators.iter().filter(|ind| ind.enabled) {
-        let [r, g, b, a] = ind.color;
-        let col = Color32::from_rgba_unmultiplied(r, g, b, a);
-        match ind.kind {
-            IndicatorKind::Ema => {
-                custom_indicators.push((compute_ema(series_bars, ind.period), col, ind.line_width));
+    let enabled_inds: Vec<crate::indicators::ChartIndicator> = params
+        .indicators
+        .iter()
+        .filter(|ind| ind.enabled)
+        .cloned()
+        .collect();
+    if enabled_inds.is_empty() {
+        state.indicator_cache = None;
+    } else {
+        let ind_key = super::IndicatorCacheKey {
+            bar_count: n,
+            first_time: series_bars.first().map(|b| b.time),
+            last_time: series_bars.last().map(|b| b.time),
+            chart_style: params.chart_style,
+            renko_brick_bits: params.renko_brick_size.to_bits(),
+            indicators: enabled_inds.clone(),
+        };
+        let last_close_bits = series_bars.last().map_or(0, |b| b.close.to_bits());
+        let cache_hit = state
+            .indicator_cache
+            .as_ref()
+            .is_some_and(|c| c.key == ind_key);
+        if cache_hit {
+            let cache = state.indicator_cache.as_mut().unwrap();
+            if cache.last_close_bits != last_close_bits && n > 0 {
+                cache.last_close_bits = last_close_bits;
+                let mut si = 0usize;
+                for ind in &enabled_inds {
+                    match ind.kind {
+                        IndicatorKind::Ema => {
+                            if let Some((vals, _, _)) = cache.series.get_mut(si) {
+                                let p = ind.period;
+                                if p > 0 && n >= p {
+                                    if n == p {
+                                        let sum: f64 =
+                                            series_bars[..p].iter().map(|b| b.close).sum();
+                                        vals[n - 1] = Some(sum / p as f64);
+                                    } else if let Some(prev_ema) = vals[n - 2] {
+                                        let k = 2.0 / (p as f64 + 1.0);
+                                        vals[n - 1] = Some(
+                                            series_bars[n - 1].close * k + prev_ema * (1.0 - k),
+                                        );
+                                    }
+                                }
+                            }
+                            si += 1;
+                        }
+                        IndicatorKind::Sma => {
+                            if let Some((vals, _, _)) = cache.series.get_mut(si) {
+                                let p = ind.period;
+                                if p > 0 && n >= p {
+                                    let sum: f64 =
+                                        series_bars[n - p..n].iter().map(|b| b.close).sum();
+                                    vals[n - 1] = Some(sum / p as f64);
+                                }
+                            }
+                            si += 1;
+                        }
+                        IndicatorKind::BollingerBands => {
+                            let p = ind.period.max(2);
+                            if n >= p && si + 2 < cache.series.len() {
+                                let ma = series_bars[n - p..n]
+                                    .iter()
+                                    .map(|b| b.close)
+                                    .sum::<f64>()
+                                    / p as f64;
+                                cache.series[si].0[n - 1] = Some(ma);
+                                if ind.deviations.is_finite() && ind.deviations > 0.0 {
+                                    let var_sum: f64 = series_bars[n - p..n]
+                                        .iter()
+                                        .map(|b| {
+                                            let d = b.close - ma;
+                                            d * d
+                                        })
+                                        .sum();
+                                    let sd = (var_sum / p as f64).sqrt();
+                                    cache.series[si + 1].0[n - 1] =
+                                        Some(ma + ind.deviations * sd);
+                                    cache.series[si + 2].0[n - 1] =
+                                        Some(ma - ind.deviations * sd);
+                                }
+                            }
+                            si += 3;
+                        }
+                        IndicatorKind::Rsi | IndicatorKind::Macd => {}
+                    }
+                }
+                let mut oi = 0usize;
+                for ind in &enabled_inds {
+                    match ind.kind {
+                        IndicatorKind::Rsi => {
+                            if let Some(osc) = cache.oscillators.get_mut(oi) {
+                                osc.primary = compute_rsi(series_bars, ind.period);
+                            }
+                            oi += 1;
+                        }
+                        IndicatorKind::Macd => {
+                            if let Some(osc) = cache.oscillators.get_mut(oi) {
+                                let (m, sg, h) = compute_macd(
+                                    series_bars,
+                                    ind.period,
+                                    ind.slow_period,
+                                    ind.signal_period,
+                                );
+                                osc.primary = m;
+                                osc.secondary = sg;
+                                osc.hist = h;
+                            }
+                            oi += 1;
+                        }
+                        _ => {}
+                    }
+                }
             }
-            IndicatorKind::Sma => {
-                custom_indicators.push((compute_sma(series_bars, ind.period), col, ind.line_width));
+        } else {
+            let mut series: Vec<(Vec<Option<f64>>, Color32, f32)> = Vec::new();
+            let mut oscillators: Vec<super::OscillatorSeries> = Vec::new();
+            for ind in &enabled_inds {
+                let [r, g, b, a] = ind.color;
+                let col = Color32::from_rgba_unmultiplied(r, g, b, a);
+                match ind.kind {
+                    IndicatorKind::Ema => {
+                        series.push((compute_ema(series_bars, ind.period), col, ind.line_width));
+                    }
+                    IndicatorKind::Sma => {
+                        series.push((compute_sma(series_bars, ind.period), col, ind.line_width));
+                    }
+                    IndicatorKind::BollingerBands => {
+                        let (mid, upper, lower) =
+                            compute_bollinger_bands(series_bars, ind.period.max(2), ind.deviations);
+                        let mid_col = Color32::from_rgba_unmultiplied(r, g, b, (a / 2).max(90));
+                        series.push((mid, mid_col, ind.line_width));
+                        series.push((upper, col, ind.line_width));
+                        series.push((lower, col, ind.line_width));
+                    }
+                    IndicatorKind::Rsi => {
+                        oscillators.push(super::OscillatorSeries {
+                            kind: IndicatorKind::Rsi,
+                            title: format!("RSI({})", ind.period),
+                            color: col,
+                            line_width: ind.line_width,
+                            primary: compute_rsi(series_bars, ind.period),
+                            secondary: Vec::new(),
+                            hist: Vec::new(),
+                        });
+                    }
+                    IndicatorKind::Macd => {
+                        let (m, sg, h) = compute_macd(
+                            series_bars,
+                            ind.period,
+                            ind.slow_period,
+                            ind.signal_period,
+                        );
+                        oscillators.push(super::OscillatorSeries {
+                            kind: IndicatorKind::Macd,
+                            title: format!(
+                                "MACD({},{},{})",
+                                ind.period, ind.slow_period, ind.signal_period
+                            ),
+                            color: col,
+                            line_width: ind.line_width,
+                            primary: m,
+                            secondary: sg,
+                            hist: h,
+                        });
+                    }
+                }
             }
-            IndicatorKind::BollingerBands => {
-                let (mid, upper, lower) =
-                    compute_bollinger_bands(series_bars, ind.period.max(2), ind.deviations);
-                let mid_col = Color32::from_rgba_unmultiplied(r, g, b, (a / 2).max(90));
-                custom_indicators.push((mid, mid_col, ind.line_width));
-                custom_indicators.push((upper, col, ind.line_width));
-                custom_indicators.push((lower, col, ind.line_width));
-            }
+            state.indicator_cache = Some(super::IndicatorCache {
+                key: ind_key,
+                last_close_bits,
+                series,
+                oscillators,
+            });
         }
     }
-
-    for (vals, _, _) in &custom_indicators {
-        for v in vals[start_idx..end_idx].iter().flatten() {
-            auto_min_p = auto_min_p.min(*v);
-            auto_max_p = auto_max_p.max(*v);
+    if let Some(cache) = state.indicator_cache.as_ref() {
+        for (vals, _, _) in &cache.series {
+            for v in vals[start_idx..end_idx].iter().flatten() {
+                auto_min_p = auto_min_p.min(*v);
+                auto_max_p = auto_max_p.max(*v);
+            }
         }
     }
 
@@ -1257,6 +1460,7 @@ pub fn render_chart(
         &plot_painter,
         &painter,
         plot_rect,
+        time_axis_rect.center().y,
         right_idx_f,
         render_spacing,
         left_idx_f,
@@ -1330,13 +1534,37 @@ pub fn render_chart(
         &plot_painter,
         None,
         None,
-        &custom_indicators,
+        state
+            .indicator_cache
+            .as_ref()
+            .map_or(&[], |c| c.series.as_slice()),
         start_idx,
         end_idx,
         bar_x,
         price_to_y,
         &pal,
     );
+    if osc_total_h > 4.0 {
+        painter.line_segment(
+            [
+                Pos2::new(full_rect.min.x, time_top_y),
+                Pos2::new(full_rect.max.x, time_top_y),
+            ],
+            Stroke::new(1.0, pal.chart_border),
+        );
+        if let Some(cache) = state.indicator_cache.as_ref() {
+            draw::draw_oscillator_panes(
+                &painter,
+                osc_area_rect,
+                &cache.oscillators,
+                start_idx,
+                end_idx,
+                bar_x,
+                body_w,
+                &pal,
+            );
+        }
+    }
 
     // Keep any Market-mode (or Auto-on-last-candle) TradeSetup's entry locked to the live market price.
     let last_bar_time = params.bars.last().map(|b| b.time);
@@ -1895,7 +2123,7 @@ pub fn render_chart(
                         draw_crosshair_time_badge(
                             &painter,
                             plot_rect,
-                            full_rect,
+                            time_axis_rect,
                             cross_x,
                             fmt_time_local(ts, params.timeframe, params.lang, params.server_offset),
                             pal.crosshair_badge_bg,
@@ -2039,7 +2267,7 @@ pub fn render_chart(
                     draw_crosshair_time_badge(
                         &painter,
                         plot_rect,
-                        full_rect,
+                        time_axis_rect,
                         sync_x,
                         fmt_time_local(synced.time, params.timeframe, params.lang, params.server_offset),
                         pal.crosshair_badge_bg,
@@ -2161,7 +2389,7 @@ pub fn render_chart(
 fn draw_crosshair_time_badge(
     painter: &egui::Painter,
     plot_rect: Rect,
-    full_rect: Rect,
+    time_axis_rect: Rect,
     x: f32,
     label: String,
     bg: Color32,
@@ -2177,8 +2405,8 @@ fn draw_crosshair_time_badge(
         (plot_rect.max.x - half_w).max(plot_rect.min.x + half_w),
     );
     let time_badge = Rect::from_min_max(
-        Pos2::new(badge_cx - half_w, plot_rect.max.y + 2.0),
-        Pos2::new(badge_cx + half_w, full_rect.max.y - 2.0),
+        Pos2::new(badge_cx - half_w, time_axis_rect.min.y + 2.0),
+        Pos2::new(badge_cx + half_w, time_axis_rect.max.y - 2.0),
     );
     painter.rect_filled(time_badge, CornerRadius::same(3), bg);
     let text_pos = Pos2::new(

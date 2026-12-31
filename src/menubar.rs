@@ -297,10 +297,18 @@ pub fn render_mt5_menubar(ui: &mut Ui, state: &MenuBarState<'_>) -> Option<MenuC
                 cmd = Some(MenuCommand::ToggleFullscreen);
             }
             ui.separator();
-            let (aot_lbl, op_lbl, ct_lbl) = match state.language {
-                Language::English => ("Always on Top", "Opacity", "Click-Through"),
-                Language::Turkish => ("Her Zaman Üstte", "Saydamlık", "Tıklama Geçişi"),
-            };
+            let (aot_lbl, op_lbl, ct_lbl) = state.language.pick([
+                ("Always on Top", "Opacity", "Click-Through"),
+                ("Her Zaman Üstte", "Saydamlık", "Tıklama Geçişi"),
+                ("Immer im Vordergrund", "Deckkraft", "Klickdurchlass"),
+                ("Toujours au premier plan", "Opacité", "Clic traversant"),
+                ("Siempre visible", "Opacidad", "Clic a través"),
+                ("Sempre in primo piano", "Opacità", "Click passante"),
+                ("Sempre visível", "Opacidade", "Clique através"),
+                ("हमेशा सबसे ऊपर", "अपारदर्शिता", "क्लिक-थ्रू"),
+                ("Поверх всех окон", "Непрозрачность", "Клик насквозь"),
+                ("ہمیشہ سب سے اوپر", "غیر شفافیت", "کلک تھرو"),
+            ]);
             if check_btn(ui, state.always_on_top, aot_lbl, "") {
                 cmd = Some(MenuCommand::ToggleAlwaysOnTop);
             }

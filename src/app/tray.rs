@@ -33,7 +33,7 @@ pub(super) struct TrayMenuHandles {
     guardian_on: CheckMenuItem,
     guardian_off: CheckMenuItem,
     exit_item: MenuItem,
-    last_tr: bool,
+    last_lang: crate::i18n::Language,
     last_multi: bool,
     last_guardian: bool,
 }
@@ -242,26 +242,97 @@ impl AdvancedMetaApp {
         self.guardian_config.enabled || self.multi_copy_enabled
     }
 
-    fn tray_labels(tr: bool, multi_on: bool, guardian_on: bool) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
-        let multi_sub = match (tr, multi_on) {
-            (true, true) => "Çoklu Hesap: Açık",
-            (true, false) => "Çoklu Hesap: Kapalı",
-            (false, true) => "Multi Accounts: On",
-            (false, false) => "Multi Accounts: Off",
-        };
-        let guard_sub = match (tr, guardian_on) {
-            (true, true) => "Guardian: Açık",
-            (true, false) => "Guardian: Kapalı",
-            (false, true) => "Guardian: On",
-            (false, false) => "Guardian: Off",
-        };
-        let on_lbl = if tr { "Açık" } else { "On" };
-        let off_lbl = if tr { "Kapalı" } else { "Off" };
-        let tooltip = if tr {
-            "Advanced Meta UI (Arka Plan Koruması Aktif)"
+    fn tray_labels(lang: crate::i18n::Language, multi_on: bool, guardian_on: bool) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+        let multi_sub = lang.pick(if multi_on {
+            [
+                "Multi Accounts: On",
+                "Çoklu Hesap: Açık",
+                "Mehrere Konten: Ein",
+                "Multi-comptes : activé",
+                "Multicuenta: activada",
+                "Multi-conto: attivo",
+                "Multicontas: ativado",
+                "मल्टी-अकाउंट: चालू",
+                "Мультисчета: вкл.",
+                "ملٹی اکاؤنٹس: آن",
+            ]
         } else {
-            "Advanced Meta UI (Background Protection Active)"
-        };
+            [
+                "Multi Accounts: Off",
+                "Çoklu Hesap: Kapalı",
+                "Mehrere Konten: Aus",
+                "Multi-comptes : désactivé",
+                "Multicuenta: desactivada",
+                "Multi-conto: disattivo",
+                "Multicontas: desativado",
+                "मल्टी-अकाउंट: बंद",
+                "Мультисчета: выкл.",
+                "ملٹی اکاؤنٹس: آف",
+            ]
+        });
+        let guard_sub = lang.pick(if guardian_on {
+            [
+                "Guardian: On",
+                "Guardian: Açık",
+                "Guardian: Ein",
+                "Guardian : activé",
+                "Guardian: activado",
+                "Guardian: attivo",
+                "Guardian: ativado",
+                "Guardian: चालू",
+                "Guardian: вкл.",
+                "Guardian: آن",
+            ]
+        } else {
+            [
+                "Guardian: Off",
+                "Guardian: Kapalı",
+                "Guardian: Aus",
+                "Guardian : désactivé",
+                "Guardian: desactivado",
+                "Guardian: disattivo",
+                "Guardian: desativado",
+                "Guardian: बंद",
+                "Guardian: выкл.",
+                "Guardian: آف",
+            ]
+        });
+        let on_lbl = lang.pick([
+            "On",
+            "Açık",
+            "Ein",
+            "Activé",
+            "Activado",
+            "Attivo",
+            "Ativado",
+            "चालू",
+            "Вкл.",
+            "آن",
+        ]);
+        let off_lbl = lang.pick([
+            "Off",
+            "Kapalı",
+            "Aus",
+            "Désactivé",
+            "Desactivado",
+            "Disattivo",
+            "Desativado",
+            "बंद",
+            "Выкл.",
+            "آف",
+        ]);
+        let tooltip = lang.pick([
+            "Advanced Meta UI (Background Protection Active)",
+            "Advanced Meta UI (Arka Plan Koruması Aktif)",
+            "Advanced Meta UI (Hintergrundschutz aktiv)",
+            "Advanced Meta UI (protection en arrière-plan active)",
+            "Advanced Meta UI (protección en segundo plano activa)",
+            "Advanced Meta UI (protezione in background attiva)",
+            "Advanced Meta UI (proteção em segundo plano ativa)",
+            "Advanced Meta UI (बैकग्राउंड सुरक्षा सक्रिय)",
+            "Advanced Meta UI (фоновая защита активна)",
+            "Advanced Meta UI (بیک گراؤنڈ تحفظ فعال)",
+        ]);
         (multi_sub, guard_sub, on_lbl, off_lbl, tooltip)
     }
 
@@ -315,17 +386,17 @@ impl AdvancedMetaApp {
     }
 
     fn sync_tray_menu_status(&mut self) {
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
+        let lang = self.language;
         let multi_on = self.multi_copy_enabled;
         let guard_on = self.guardian_config.enabled;
         let Some(h) = &mut self.tray_menu_handles else {
             return;
         };
-        if h.last_tr == tr && h.last_multi == multi_on && h.last_guardian == guard_on {
+        if h.last_lang == lang && h.last_multi == multi_on && h.last_guardian == guard_on {
             return;
         }
         let (multi_sub, guard_sub, on_lbl, off_lbl, tooltip) =
-            Self::tray_labels(tr, multi_on, guard_on);
+            Self::tray_labels(lang, multi_on, guard_on);
         h.multi_submenu.set_text(multi_sub);
         h.guardian_submenu.set_text(guard_sub);
         h.multi_on.set_text(on_lbl);
@@ -339,18 +410,18 @@ impl AdvancedMetaApp {
         if let Some(tray) = &self.tray_icon {
             let _ = tray.set_tooltip(Some(tooltip));
         }
-        h.last_tr = tr;
+        h.last_lang = lang;
         h.last_multi = multi_on;
         h.last_guardian = guard_on;
     }
 
     fn create_tray_icon(&mut self, ctx: &egui::Context) {
         let s = self.s().guardian;
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
+        let lang = self.language;
         let multi_on = self.multi_copy_enabled;
         let guard_on = self.guardian_config.enabled;
         let (multi_sub_lbl, guard_sub_lbl, on_lbl, off_lbl, tooltip) =
-            Self::tray_labels(tr, multi_on, guard_on);
+            Self::tray_labels(lang, multi_on, guard_on);
 
         let tray_menu = Menu::new();
         let show_item = MenuItem::new(s.tray_show, true, None);
@@ -454,7 +525,7 @@ impl AdvancedMetaApp {
             guardian_on: guard_on_item,
             guardian_off: guard_off_item,
             exit_item,
-            last_tr: tr,
+            last_lang: lang,
             last_multi: multi_on,
             last_guardian: guard_on,
         });
@@ -506,24 +577,71 @@ impl AdvancedMetaApp {
         if !self.show_tray_exit_warning {
             return;
         }
-        let tr = matches!(self.language, crate::i18n::Language::Turkish);
+        let lang = self.language;
         let guard_on = self.guardian_config.enabled;
         let multi_on = self.multi_copy_enabled;
-        let title = if tr {
-            "Çıkışı Onayla"
-        } else {
-            "Confirm Exit"
-        };
-        let body = match (tr, guard_on, multi_on) {
-            (false, true, true) => "Guardian and Multi Accounts are currently active. Exiting the application will stop all trade protection and account copying.\n\nAre you sure you want to exit?",
-            (false, true, false) => "Guardian is currently active. Exiting the application will stop all trade protection.\n\nAre you sure you want to exit?",
-            (false, false, true) => "Multi Accounts is currently active. Exiting the application will stop all account copying.\n\nAre you sure you want to exit?",
-            (true, true, true) => "Guardian ve Çoklu Hesap şu anda aktif. Uygulamadan çıkarsanız tüm işlem koruması ve hesap kopyalama duracaktır.\n\nÇıkmak istediğinize emin misiniz?",
-            (true, true, false) => "Guardian şu anda aktif. Uygulamadan çıkarsanız tüm işlem koruması duracaktır.\n\nÇıkmak istediğinize emin misiniz?",
-            (true, false, true) => "Çoklu Hesap şu anda aktif. Uygulamadan çıkarsanız tüm hesap kopyalama duracaktır.\n\nÇıkmak istediğinize emin misiniz?",
-            (false, false, false) => "Are you sure you want to exit?",
-            (true, false, false) => "Çıkmak istediğinize emin misiniz?",
-        };
+        let title = lang.pick([
+            "Confirm Exit",
+            "Çıkışı Onayla",
+            "Beenden bestätigen",
+            "Confirmer la fermeture",
+            "Confirmar salida",
+            "Conferma uscita",
+            "Confirmar saída",
+            "बाहर निकलने की पुष्टि करें",
+            "Подтверждение выхода",
+            "باہر نکلنے کی تصدیق کریں",
+        ]);
+        let body = lang.pick(match (guard_on, multi_on) {
+            (true, true) => [
+                "Guardian and Multi Accounts are currently active. Exiting the application will stop all trade protection and account copying.\n\nAre you sure you want to exit?",
+                "Guardian ve Çoklu Hesap şu anda aktif. Uygulamadan çıkarsanız tüm işlem koruması ve hesap kopyalama duracaktır.\n\nÇıkmak istediğinize emin misiniz?",
+                "Guardian und Mehrfachkonten sind aktiv. Beim Beenden stoppen jeglicher Handelsschutz und das Kontokopieren.\n\nWirklich beenden?",
+                "Guardian et Multi-comptes sont actifs. Quitter l'application arrêtera toute protection et la copie entre comptes.\n\nVoulez-vous vraiment quitter ?",
+                "Guardian y Multicuenta están activos. Al salir se detendrán la protección de operaciones y la copia entre cuentas.\n\n¿Seguro que desea salir?",
+                "Guardian e Multi-conto sono attivi. Uscendo si fermeranno la protezione delle operazioni e la copia tra conti.\n\nUscire davvero?",
+                "Guardian e Multicontas estão ativos. Sair do aplicativo interromperá a proteção das operações e a cópia entre contas.\n\nDeseja realmente sair?",
+                "Guardian और मल्टी-अकाउंट अभी सक्रिय हैं। ऐप से बाहर निकलने पर सारी ट्रेड सुरक्षा और खाता कॉपी करना बंद हो जाएगा।\n\nक्या आप वाकई बाहर निकलना चाहते हैं?",
+                "Guardian и мультисчета сейчас активны. При выходе из приложения вся защита сделок и копирование между счетами прекратятся.\n\nВы действительно хотите выйти?",
+                "Guardian اور ملٹی اکاؤنٹس اس وقت فعال ہیں۔ ایپ سے باہر نکلنے پر ٹریڈز کا تمام تحفظ اور اکاؤنٹ کاپی کرنا رک جائے گا۔\n\nکیا آپ واقعی باہر نکلنا چاہتے ہیں؟",
+            ],
+            (true, false) => [
+                "Guardian is currently active. Exiting the application will stop all trade protection.\n\nAre you sure you want to exit?",
+                "Guardian şu anda aktif. Uygulamadan çıkarsanız tüm işlem koruması duracaktır.\n\nÇıkmak istediğinize emin misiniz?",
+                "Guardian ist aktiv. Beim Beenden stoppt jeglicher Handelsschutz.\n\nWirklich beenden?",
+                "Guardian est actif. Quitter l'application arrêtera toute protection des trades.\n\nVoulez-vous vraiment quitter ?",
+                "Guardian está activo. Al salir se detendrá toda la protección de operaciones.\n\n¿Seguro que desea salir?",
+                "Guardian è attivo. Uscendo si fermerà ogni protezione delle operazioni.\n\nUscire davvero?",
+                "O Guardian está ativo. Sair do aplicativo interromperá toda a proteção das operações.\n\nDeseja realmente sair?",
+                "Guardian अभी सक्रिय है। ऐप से बाहर निकलने पर सारी ट्रेड सुरक्षा बंद हो जाएगी।\n\nक्या आप वाकई बाहर निकलना चाहते हैं?",
+                "Guardian сейчас активен. При выходе из приложения вся защита сделок прекратится.\n\nВы действительно хотите выйти?",
+                "Guardian اس وقت فعال ہے۔ ایپ سے باہر نکلنے پر ٹریڈز کا تمام تحفظ رک جائے گا۔\n\nکیا آپ واقعی باہر نکلنا چاہتے ہیں؟",
+            ],
+            (false, true) => [
+                "Multi Accounts is currently active. Exiting the application will stop all account copying.\n\nAre you sure you want to exit?",
+                "Çoklu Hesap şu anda aktif. Uygulamadan çıkarsanız tüm hesap kopyalama duracaktır.\n\nÇıkmak istediğinize emin misiniz?",
+                "Mehrfachkonten sind aktiv. Beim Beenden stoppt das gesamte Kontokopieren.\n\nWirklich beenden?",
+                "Multi-comptes est actif. Quitter l'application arrêtera toute la copie entre comptes.\n\nVoulez-vous vraiment quitter ?",
+                "Multicuenta está activo. Al salir se detendrá toda la copia entre cuentas.\n\n¿Seguro que desea salir?",
+                "Multi-conto è attivo. Uscendo si fermerà tutta la copia tra conti.\n\nUscire davvero?",
+                "Multicontas está ativo. Sair do aplicativo interromperá toda a cópia entre contas.\n\nDeseja realmente sair?",
+                "मल्टी-अकाउंट अभी सक्रिय है। ऐप से बाहर निकलने पर खातों की सारी कॉपी बंद हो जाएगी।\n\nक्या आप वाकई बाहर निकलना चाहते हैं?",
+                "Мультисчета сейчас активны. При выходе из приложения копирование между счетами прекратится.\n\nВы действительно хотите выйти?",
+                "ملٹی اکاؤنٹس اس وقت فعال ہے۔ ایپ سے باہر نکلنے پر اکاؤنٹس کی تمام کاپی رک جائے گی۔\n\nکیا آپ واقعی باہر نکلنا چاہتے ہیں؟",
+            ],
+            (false, false) => [
+                "Are you sure you want to exit?",
+                "Çıkmak istediğinize emin misiniz?",
+                "Wirklich beenden?",
+                "Voulez-vous vraiment quitter ?",
+                "¿Seguro que desea salir?",
+                "Uscire davvero?",
+                "Deseja realmente sair?",
+                "क्या आप वाकई बाहर निकलना चाहते हैं?",
+                "Вы действительно хотите выйти?",
+                "کیا آپ واقعی باہر نکلنا چاہتے ہیں؟",
+            ],
+        });
         let mut open = true;
         let mut confirm_exit = false;
         let mut cancel_exit = false;
@@ -558,8 +676,30 @@ impl AdvancedMetaApp {
                 ui.add(egui::Label::new(RichText::new(body).color(pal.warn_fg)).wrap());
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let exit_lbl = if tr { "Yine de Çık" } else { "Exit Anyway" };
-                    let cancel_lbl = if tr { "İptal" } else { "Cancel" };
+                    let exit_lbl = lang.pick([
+                        "Exit Anyway",
+                        "Yine de Çık",
+                        "Trotzdem beenden",
+                        "Quitter quand même",
+                        "Salir de todos modos",
+                        "Esci comunque",
+                        "Sair mesmo assim",
+                        "फिर भी बाहर निकलें",
+                        "Всё равно выйти",
+                        "پھر بھی باہر نکلیں",
+                    ]);
+                    let cancel_lbl = lang.pick([
+                        "Cancel",
+                        "İptal",
+                        "Abbrechen",
+                        "Annuler",
+                        "Cancelar",
+                        "Annulla",
+                        "Cancelar",
+                        "रद्द करें",
+                        "Отмена",
+                        "منسوخ کریں",
+                    ]);
                     if ui
                         .button(RichText::new(exit_lbl).strong().color(pal.err_fg))
                         .clicked()

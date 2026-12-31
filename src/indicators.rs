@@ -9,6 +9,8 @@ pub enum IndicatorKind {
     Ema,
     Sma,
     BollingerBands,
+    Rsi,
+    Macd,
 }
 
 impl IndicatorKind {
@@ -17,29 +19,99 @@ impl IndicatorKind {
             IndicatorKind::Ema => "EMA",
             IndicatorKind::Sma => "SMA",
             IndicatorKind::BollingerBands => "BB",
+            IndicatorKind::Rsi => "RSI",
+            IndicatorKind::Macd => "MACD",
         }
     }
 
-    pub fn full_name(self, turkish: bool) -> &'static str {
-        match (self, turkish) {
-            (IndicatorKind::Ema, false) => "Exponential Moving Average",
-            (IndicatorKind::Ema, true) => "Üssel Hareketli Ortalama",
-            (IndicatorKind::Sma, false) => "Simple Moving Average",
-            (IndicatorKind::Sma, true) => "Basit Hareketli Ortalama",
-            (IndicatorKind::BollingerBands, false) => "Bollinger Bands (MT5 BB.mq5)",
-            (IndicatorKind::BollingerBands, true) => "Bollinger Bantları (MT5 BB.mq5)",
-        }
+    pub fn is_oscillator(self) -> bool {
+        matches!(self, IndicatorKind::Rsi | IndicatorKind::Macd)
     }
 
-    pub const ALL: [IndicatorKind; 3] = [
+    pub fn full_name(self, lang: crate::i18n::Language) -> &'static str {
+        lang.pick(match self {
+            IndicatorKind::Ema => [
+                "Exponential Moving Average",
+                "Üssel Hareketli Ortalama",
+                "Exponentieller gleitender Durchschnitt",
+                "Moyenne mobile exponentielle",
+                "Media móvil exponencial",
+                "Media mobile esponenziale",
+                "Média móvel exponencial",
+                "एक्सपोनेंशियल मूविंग एवरेज",
+                "Экспоненциальная скользящая средняя",
+                "ایکسپونینشل موونگ ایوریج",
+            ],
+            IndicatorKind::Sma => [
+                "Simple Moving Average",
+                "Basit Hareketli Ortalama",
+                "Einfacher gleitender Durchschnitt",
+                "Moyenne mobile simple",
+                "Media móvil simple",
+                "Media mobile semplice",
+                "Média móvel simples",
+                "सिंपल मूविंग एवरेज",
+                "Простая скользящая средняя",
+                "سمپل موونگ ایوریج",
+            ],
+            IndicatorKind::BollingerBands => [
+                "Bollinger Bands (MT5 BB.mq5)",
+                "Bollinger Bantları (MT5 BB.mq5)",
+                "Bollinger-Bänder (MT5 BB.mq5)",
+                "Bandes de Bollinger (MT5 BB.mq5)",
+                "Bandas de Bollinger (MT5 BB.mq5)",
+                "Bande di Bollinger (MT5 BB.mq5)",
+                "Bandas de Bollinger (MT5 BB.mq5)",
+                "बोलिंजर बैंड (MT5 BB.mq5)",
+                "Полосы Боллинджера (MT5 BB.mq5)",
+                "بولنجر بینڈز (MT5 BB.mq5)",
+            ],
+            IndicatorKind::Rsi => [
+                "Relative Strength Index (RSI)",
+                "Göreceli Güç Endeksi (RSI)",
+                "Relativer Stärke-Index (RSI)",
+                "Indice de force relative (RSI)",
+                "Índice de fuerza relativa (RSI)",
+                "Indice di forza relativa (RSI)",
+                "Índice de Força Relativa (RSI)",
+                "रिलेटिव स्ट्रेंथ इंडेक्स (RSI)",
+                "Индекс относительной силы (RSI)",
+                "ریلیٹیو اسٹرینتھ انڈیکس (RSI)",
+            ],
+            IndicatorKind::Macd => [
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+                "MACD (12, 26, 9)",
+            ],
+        })
+    }
+
+    pub const ALL: [IndicatorKind; 5] = [
         IndicatorKind::Ema,
         IndicatorKind::Sma,
         IndicatorKind::BollingerBands,
+        IndicatorKind::Rsi,
+        IndicatorKind::Macd,
     ];
 }
 
 fn default_bb_deviations() -> f64 {
     2.0
+}
+
+fn default_macd_slow() -> usize {
+    26
+}
+
+fn default_macd_signal() -> usize {
+    9
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +124,10 @@ pub struct ChartIndicator {
     pub line_width: f32,
     #[serde(default = "default_bb_deviations")]
     pub deviations: f64,
+    #[serde(default = "default_macd_slow")]
+    pub slow_period: usize,
+    #[serde(default = "default_macd_signal")]
+    pub signal_period: usize,
 }
 
 pub fn infer_digits(symbol: &str, explicit: Option<i32>) -> usize {
@@ -130,6 +206,95 @@ pub fn compute_bollinger_bands(
         }
     }
     (mid, upper, lower)
+}
+
+/// Standard Wilder's RSI (0.0..=100.0), matching MT5 `iRSI`.
+pub fn compute_rsi(bars: &[BarItem], period: usize) -> Vec<Option<f64>> {
+    let n = bars.len();
+    let mut out = vec![None; n];
+    if period == 0 || n <= period {
+        return out;
+    }
+    let mut gain_sum = 0.0;
+    let mut loss_sum = 0.0;
+    for i in 1..=period {
+        let diff = bars[i].close - bars[i - 1].close;
+        if diff >= 0.0 {
+            gain_sum += diff;
+        } else {
+            loss_sum -= diff;
+        }
+    }
+    let p = period as f64;
+    let mut avg_gain = gain_sum / p;
+    let mut avg_loss = loss_sum / p;
+    let calc_rsi = |ag: f64, al: f64| -> f64 {
+        if al <= 1e-12 {
+            if ag <= 1e-12 { 50.0 } else { 100.0 }
+        } else {
+            let rs = ag / al;
+            100.0 - (100.0 / (1.0 + rs))
+        }
+    };
+    out[period] = Some(calc_rsi(avg_gain, avg_loss));
+    for i in (period + 1)..n {
+        let diff = bars[i].close - bars[i - 1].close;
+        let g = if diff > 0.0 { diff } else { 0.0 };
+        let l = if diff < 0.0 { -diff } else { 0.0 };
+        avg_gain = (avg_gain * (p - 1.0) + g) / p;
+        avg_loss = (avg_loss * (p - 1.0) + l) / p;
+        out[i] = Some(calc_rsi(avg_gain, avg_loss));
+    }
+    out
+}
+
+/// Standard MACD: returns `(macd_line, signal_line, histogram)`.
+pub fn compute_macd(
+    bars: &[BarItem],
+    fast_period: usize,
+    slow_period: usize,
+    signal_period: usize,
+) -> (Vec<Option<f64>>, Vec<Option<f64>>, Vec<Option<f64>>) {
+    let n = bars.len();
+    let fast_p = fast_period.max(1);
+    let slow_p = slow_period.max(fast_p + 1);
+    let sig_p = signal_period.max(1);
+
+    let fast_ema = compute_ema(bars, fast_p);
+    let slow_ema = compute_ema(bars, slow_p);
+
+    let mut macd = vec![None; n];
+    for i in 0..n {
+        if let (Some(f), Some(s)) = (fast_ema[i], slow_ema[i]) {
+            macd[i] = Some(f - s);
+        }
+    }
+
+    let mut signal = vec![None; n];
+    let mut hist = vec![None; n];
+    let first_valid = slow_p - 1;
+    if first_valid + sig_p <= n {
+        let k = 2.0 / (sig_p as f64 + 1.0);
+        let mut sum = 0.0;
+        for i in first_valid..(first_valid + sig_p) {
+            sum += macd[i].unwrap_or(0.0);
+        }
+        let mut sig = sum / sig_p as f64;
+        let sig_start = first_valid + sig_p - 1;
+        signal[sig_start] = Some(sig);
+        if let Some(m) = macd[sig_start] {
+            hist[sig_start] = Some(m - sig);
+        }
+        for i in (sig_start + 1)..n {
+            if let Some(m) = macd[i] {
+                sig = m * k + sig * (1.0 - k);
+                signal[i] = Some(sig);
+                hist[i] = Some(m - sig);
+            }
+        }
+    }
+
+    (macd, signal, hist)
 }
 
 /// Start of the month bucket containing `sec`, `buckets_ahead` buckets later. Buckets are
@@ -538,6 +703,8 @@ mod tests {
             color: [255, 200, 0, 255],
             line_width: 1.5,
             deviations: 2.0,
+            slow_period: 26,
+            signal_period: 9,
         };
         let json = serde_json::to_string(&ind).unwrap();
         let back: ChartIndicator = serde_json::from_str(&json).unwrap();

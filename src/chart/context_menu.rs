@@ -48,14 +48,19 @@ pub(crate) fn show_chart_context_menu(
                 .find(|d| d.id == draw_id)
                 .map(|d| drawing_geometry_tool(&d.geometry));
             if let Some(tool) = geom_kind {
-                let settings_lbl = match lang {
-                    Language::English => "Settings...",
-                    Language::Turkish => "Ayarlar...",
-                };
-                let del_lbl = match lang {
-                    Language::English => "Delete",
-                    Language::Turkish => "Sil",
-                };
+                let settings_lbl = lang.strings().setup_menu.settings_ellipsis;
+                let del_lbl = lang.pick([
+                    "Delete",
+                    "Sil",
+                    "Löschen",
+                    "Supprimer",
+                    "Eliminar",
+                    "Elimina",
+                    "Excluir",
+                    "हटाएँ",
+                    "Удалить",
+                    "حذف کریں",
+                ]);
                 if is_note {
                     let note = state
                         .drawings
@@ -110,15 +115,33 @@ pub(crate) fn show_chart_context_menu(
         }
         if let Some(td) = hovered_trade {
             let lbl = if td.is_order {
-                match lang {
-                    Language::English => format!("Close Order #{}", td.ticket),
-                    Language::Turkish => format!("Emri Kapat #{}", td.ticket),
-                }
+                let verb = lang.pick([
+                    "Close Order",
+                    "Emri Kapat",
+                    "Order schließen",
+                    "Fermer l'ordre",
+                    "Cerrar orden",
+                    "Chiudi ordine",
+                    "Fechar ordem",
+                    "ऑर्डर बंद करें",
+                    "Закрыть ордер",
+                    "آرڈر بند کریں",
+                ]);
+                format!("{verb} #{}", td.ticket)
             } else {
-                match lang {
-                    Language::English => format!("Close Trade #{}", td.ticket),
-                    Language::Turkish => format!("İşlemi Kapat #{}", td.ticket),
-                }
+                let verb = lang.pick([
+                    "Close Trade",
+                    "İşlemi Kapat",
+                    "Trade schließen",
+                    "Fermer la position",
+                    "Cerrar operación",
+                    "Chiudi operazione",
+                    "Fechar operação",
+                    "ट्रेड बंद करें",
+                    "Закрыть сделку",
+                    "ٹریڈ بند کریں",
+                ]);
+                format!("{verb} #{}", td.ticket)
             };
             if ui.button(lbl).clicked() {
                 if td.is_order {
@@ -163,22 +186,22 @@ pub(crate) fn show_chart_context_menu(
             let side = if is_buy { "BUY" } else { "SELL" };
             let lots = state.quick_order.lots.max(0.01);
             let price_txt = fmt_price(p, params.digits);
-            let limit_lbl = match lang {
-                Language::English => {
-                    if is_buy {
-                        format!("Enter Buy Limit {lots:.2} @ {price_txt}")
-                    } else {
-                        format!("Enter Sell Limit {lots:.2} @ {price_txt}")
-                    }
-                }
-                Language::Turkish => {
-                    if is_buy {
-                        format!("Buy Limit Gir {lots:.2} @ {price_txt}")
-                    } else {
-                        format!("Sell Limit Gir {lots:.2} @ {price_txt}")
-                    }
-                }
-            };
+            let kind = if is_buy { "Buy Limit" } else { "Sell Limit" };
+            let limit_lbl = lang
+                .pick([
+                    "Enter {} ",
+                    "{} Gir ",
+                    "{} setzen ",
+                    "Placer {} ",
+                    "Colocar {} ",
+                    "Inserisci {} ",
+                    "Inserir {} ",
+                    "{} लगाएँ ",
+                    "Выставить {} ",
+                    "{} لگائیں",
+                ])
+                .replace("{}", kind)
+                + &format!("{lots:.2} @ {price_txt}");
             if ui.button(limit_lbl).clicked() {
                 out.place_setup_orders.push(PlannedOrder {
                     symbol: params.symbol.to_string(),
@@ -827,10 +850,20 @@ pub(super) fn show_drawing_settings_modal(
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(16.0);
 
-    let title = match lang {
-        Language::English => format!("{} Settings", drawing_tool_label(lang, tool)),
-        Language::Turkish => format!("{} Ayarları", drawing_tool_label(lang, tool)),
-    };
+    let title = lang
+        .pick([
+            "{} Settings",
+            "{} Ayarları",
+            "{} – Einstellungen",
+            "Paramètres : {}",
+            "Ajustes: {}",
+            "Impostazioni: {}",
+            "Configurações: {}",
+            "{} सेटिंग्स",
+            "Настройки: {}",
+            "{} سیٹنگز",
+        ])
+        .replace("{}", drawing_tool_label(lang, tool));
     let mut is_open = true;
     let mut close_modal = false;
     egui::Window::new(title)
@@ -845,18 +878,53 @@ pub(super) fn show_drawing_settings_modal(
             ui.set_width(410.0);
 
             // Category Tabs: Style | Inputs | Visibility
-            let tab_labels = match lang {
-                Language::English => [
-                    (DrawingSettingsTab::Style, "Style"),
-                    (DrawingSettingsTab::Inputs, "Inputs"),
-                    (DrawingSettingsTab::Visibility, "Visibility"),
-                ],
-                Language::Turkish => [
-                    (DrawingSettingsTab::Style, "Stil"),
-                    (DrawingSettingsTab::Inputs, "Girdiler"),
-                    (DrawingSettingsTab::Visibility, "Görünürlük"),
-                ],
-            };
+            let tab_labels = [
+                (
+                    DrawingSettingsTab::Style,
+                    lang.pick([
+                        "Style",
+                        "Stil",
+                        "Stil",
+                        "Style",
+                        "Estilo",
+                        "Stile",
+                        "Estilo",
+                        "शैली",
+                        "Стиль",
+                        "اسٹائل",
+                    ]),
+                ),
+                (
+                    DrawingSettingsTab::Inputs,
+                    lang.pick([
+                        "Inputs",
+                        "Girdiler",
+                        "Eingaben",
+                        "Entrées",
+                        "Entradas",
+                        "Input",
+                        "Entradas",
+                        "इनपुट",
+                        "Параметры",
+                        "ان پٹس",
+                    ]),
+                ),
+                (
+                    DrawingSettingsTab::Visibility,
+                    lang.pick([
+                        "Visibility",
+                        "Görünürlük",
+                        "Sichtbarkeit",
+                        "Visibilité",
+                        "Visibilidad",
+                        "Visibilità",
+                        "Visibilidade",
+                        "दृश्यता",
+                        "Видимость",
+                        "مرئیت",
+                    ]),
+                ),
+            ];
             ui.horizontal(|ui| {
                 for (tab, lbl) in tab_labels {
                     let selected = state.drawing_settings_tab == tab;
@@ -935,10 +1003,18 @@ pub(super) fn show_drawing_settings_modal(
             ui.add_space(8.0);
             ui.separator();
             ui.horizontal(|ui| {
-                let del_lbl = match lang {
-                    Language::English => "Delete Drawing",
-                    Language::Turkish => "Çizimi Sil",
-                };
+                let del_lbl = lang.pick([
+                    "Delete Drawing",
+                    "Çizimi Sil",
+                    "Zeichnung löschen",
+                    "Supprimer le dessin",
+                    "Eliminar dibujo",
+                    "Elimina disegno",
+                    "Excluir desenho",
+                    "ड्रॉइंग हटाएँ",
+                    "Удалить рисунок",
+                    "ڈرائنگ حذف کریں",
+                ]);
                 if ui
                     .add(
                         egui::Button::new(RichText::new(del_lbl).color(pal.err_fg))
@@ -950,10 +1026,18 @@ pub(super) fn show_drawing_settings_modal(
                     close_modal = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok_lbl = match lang {
-                        Language::English => "Done",
-                        Language::Turkish => "Tamam",
-                    };
+                    let ok_lbl = lang.pick([
+                        "Done",
+                        "Tamam",
+                        "Fertig",
+                        "Terminé",
+                        "Listo",
+                        "Fatto",
+                        "Concluído",
+                        "हो गया",
+                        "Готово",
+                        "ہو گیا",
+                    ]);
                     if ui
                         .add(
                             egui::Button::new(RichText::new(ok_lbl).strong())
@@ -990,14 +1074,30 @@ fn render_drawing_style_tab(
         egui::Color32::WHITE,
     ];
     let is_box = matches!(d.geometry, DrawingGeometry::Rectangle { .. });
-    let (c_lbl, w_lbl, t_lbl, f_lbl) = match lang {
-        Language::English => ("Color", "Line Width", "Line Type", "Fill Opacity"),
-        Language::Turkish => ("Renk", "Çizgi Kalınlığı", "Çizgi Tipi", "Dolgu Opaklığı"),
-    };
-    let (line_lbl, inside_lbl) = match lang {
-        Language::English => ("Outside Line Color", "Inside Fill Color"),
-        Language::Turkish => ("Dış Çizgi Rengi", "İç Dolgu Rengi"),
-    };
+    let (c_lbl, w_lbl, t_lbl, f_lbl) = lang.pick([
+        ("Color", "Line Width", "Line Type", "Fill Opacity"),
+        ("Renk", "Çizgi Kalınlığı", "Çizgi Tipi", "Dolgu Opaklığı"),
+        ("Farbe", "Linienstärke", "Linienart", "Fülldeckkraft"),
+        ("Couleur", "Épaisseur", "Type de ligne", "Opacité du fond"),
+        ("Color", "Grosor de línea", "Tipo de línea", "Opacidad de relleno"),
+        ("Colore", "Spessore linea", "Tipo di linea", "Opacità riempimento"),
+        ("Cor", "Espessura", "Tipo de linha", "Opacidade do preenchimento"),
+        ("रंग", "लाइन मोटाई", "लाइन प्रकार", "भराव अपारदर्शिता"),
+        ("Цвет", "Толщина линии", "Тип линии", "Непрозрачность заливки"),
+        ("رنگ", "لائن کی موٹائی", "لائن کی قسم", "بھرائی کی غیر شفافیت"),
+    ]);
+    let (line_lbl, inside_lbl) = lang.pick([
+        ("Outside Line Color", "Inside Fill Color"),
+        ("Dış Çizgi Rengi", "İç Dolgu Rengi"),
+        ("Randfarbe", "Füllfarbe"),
+        ("Couleur du contour", "Couleur de fond"),
+        ("Color del borde", "Color de relleno"),
+        ("Colore del bordo", "Colore di riempimento"),
+        ("Cor da borda", "Cor do preenchimento"),
+        ("बाहरी लाइन का रंग", "अंदर के भराव का रंग"),
+        ("Цвет внешней линии", "Цвет внутренней заливки"),
+        ("بیرونی لائن کا رنگ", "اندرونی بھرائی کا رنگ"),
+    ]);
     let color_row = |ui: &mut egui::Ui, color: &mut egui::Color32| {
         ui.horizontal(|ui| {
             egui::color_picker::color_edit_button_srgba(
@@ -1056,18 +1156,53 @@ fn render_drawing_style_tab(
 
             ui.label(t_lbl);
             ui.horizontal(|ui| {
-                let styles = match lang {
-                    Language::English => [
-                        (LineStyle::Solid, "Solid"),
-                        (LineStyle::Dashed, "Dashed"),
-                        (LineStyle::Dotted, "Dotted"),
-                    ],
-                    Language::Turkish => [
-                        (LineStyle::Solid, "Düz"),
-                        (LineStyle::Dashed, "Kesikli"),
-                        (LineStyle::Dotted, "Noktalı"),
-                    ],
-                };
+                let styles = [
+                    (
+                        LineStyle::Solid,
+                        lang.pick([
+                            "Solid",
+                            "Düz",
+                            "Durchgezogen",
+                            "Continue",
+                            "Continua",
+                            "Continua",
+                            "Contínua",
+                            "ठोस",
+                            "Сплошная",
+                            "ٹھوس",
+                        ]),
+                    ),
+                    (
+                        LineStyle::Dashed,
+                        lang.pick([
+                            "Dashed",
+                            "Kesikli",
+                            "Gestrichelt",
+                            "Tirets",
+                            "Discontinua",
+                            "Tratteggiata",
+                            "Tracejada",
+                            "डैश",
+                            "Штриховая",
+                            "ڈیش دار",
+                        ]),
+                    ),
+                    (
+                        LineStyle::Dotted,
+                        lang.pick([
+                            "Dotted",
+                            "Noktalı",
+                            "Gepunktet",
+                            "Pointillés",
+                            "Punteada",
+                            "Punteggiata",
+                            "Pontilhada",
+                            "बिंदीदार",
+                            "Пунктирная",
+                            "نقطے دار",
+                        ]),
+                    ),
+                ];
                 for (st, lbl) in styles {
                     let active = d.style.line_style == st;
                     if ui.selectable_label(active, lbl).clicked() {
@@ -1104,10 +1239,18 @@ fn render_drawing_inputs_tab(
     lang: Language,
 ) {
     let step = 10f64.powi(-(digits as i32));
-    let (p_lbl, p1_lbl, p2_lbl, p3_lbl, off_lbl, txt_lbl) = match lang {
-        Language::English => ("Price", "Point 1", "Point 2", "Point 3", "Offset", "Text"),
-        Language::Turkish => ("Fiyat", "Nokta 1", "Nokta 2", "Nokta 3", "Fark", "Metin"),
-    };
+    let (p_lbl, p1_lbl, p2_lbl, p3_lbl, off_lbl, txt_lbl) = lang.pick([
+        ("Price", "Point 1", "Point 2", "Point 3", "Offset", "Text"),
+        ("Fiyat", "Nokta 1", "Nokta 2", "Nokta 3", "Fark", "Metin"),
+        ("Preis", "Punkt 1", "Punkt 2", "Punkt 3", "Versatz", "Text"),
+        ("Prix", "Point 1", "Point 2", "Point 3", "Décalage", "Texte"),
+        ("Precio", "Punto 1", "Punto 2", "Punto 3", "Desfase", "Texto"),
+        ("Prezzo", "Punto 1", "Punto 2", "Punto 3", "Scostamento", "Testo"),
+        ("Preço", "Ponto 1", "Ponto 2", "Ponto 3", "Deslocamento", "Texto"),
+        ("मूल्य", "बिंदु 1", "बिंदु 2", "बिंदु 3", "ऑफ़सेट", "टेक्स्ट"),
+        ("Цена", "Точка 1", "Точка 2", "Точка 3", "Смещение", "Текст"),
+        ("قیمت", "پوائنٹ 1", "پوائنٹ 2", "پوائنٹ 3", "آفسیٹ", "متن"),
+    ]);
     egui::Grid::new("drawing_inputs_grid")
         .num_columns(2)
         .spacing([12.0, 8.0])
@@ -1126,10 +1269,18 @@ fn render_drawing_inputs_tab(
                 let dt = chrono::DateTime::from_timestamp(*time, 0)
                     .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_else(|| time.to_string());
-                ui.label(match lang {
-                    Language::English => "Time",
-                    Language::Turkish => "Zaman",
-                });
+                ui.label(lang.pick([
+                    "Time",
+                    "Zaman",
+                    "Zeit",
+                    "Heure",
+                    "Hora",
+                    "Ora",
+                    "Hora",
+                    "समय",
+                    "Время",
+                    "وقت",
+                ]));
                 ui.monospace(dt);
                 ui.end_row();
             }
@@ -1195,10 +1346,18 @@ fn render_drawing_inputs_tab(
                 ui.end_row();
             }
             DrawingGeometry::Brush { points } | DrawingGeometry::Highlighter { points } => {
-                ui.label(match lang {
-                    Language::English => "Points",
-                    Language::Turkish => "Noktalar",
-                });
+                ui.label(lang.pick([
+                    "Points",
+                    "Noktalar",
+                    "Punkte",
+                    "Points",
+                    "Puntos",
+                    "Punti",
+                    "Pontos",
+                    "बिंदु",
+                    "Точки",
+                    "پوائنٹس",
+                ]));
                 ui.monospace(format!("{}", points.len()));
                 ui.end_row();
             }
@@ -1212,24 +1371,18 @@ fn render_drawing_visibility_tab(
     pal: &ThemePalette,
     lang: Language,
 ) {
-    let (m_lbl, h_lbl, d_lbl, w_lbl, mo_lbl, reset_lbl) = match lang {
-        Language::English => (
-            "Minutes",
-            "Hours",
-            "Days",
-            "Weeks",
-            "Months",
-            "Show on All Timeframes",
-        ),
-        Language::Turkish => (
-            "Dakika",
-            "Saat",
-            "Gün",
-            "Hafta",
-            "Ay",
-            "Tüm Zaman Dilimlerinde Göster",
-        ),
-    };
+    let (m_lbl, h_lbl, d_lbl, w_lbl, mo_lbl, reset_lbl) = lang.pick([
+        ("Minutes", "Hours", "Days", "Weeks", "Months", "Show on All Timeframes"),
+        ("Dakika", "Saat", "Gün", "Hafta", "Ay", "Tüm Zaman Dilimlerinde Göster"),
+        ("Minuten", "Stunden", "Tage", "Wochen", "Monate", "In allen Zeitrahmen anzeigen"),
+        ("Minutes", "Heures", "Jours", "Semaines", "Mois", "Afficher sur toutes les unités de temps"),
+        ("Minutos", "Horas", "Días", "Semanas", "Meses", "Mostrar en todos los marcos temporales"),
+        ("Minuti", "Ore", "Giorni", "Settimane", "Mesi", "Mostra su tutti i timeframe"),
+        ("Minutos", "Horas", "Dias", "Semanas", "Meses", "Mostrar em todos os períodos"),
+        ("मिनट", "घंटे", "दिन", "सप्ताह", "महीने", "सभी टाइमफ़्रेम पर दिखाएँ"),
+        ("Минуты", "Часы", "Дни", "Недели", "Месяцы", "Показывать на всех таймфреймах"),
+        ("منٹ", "گھنٹے", "دن", "ہفتے", "مہینے", "تمام ٹائم فریمز پر دکھائیں"),
+    ]);
 
     draw_tf_range_row(ui, "vis_min", m_lbl, &mut vis.minutes, 59, "m", pal);
     ui.add_space(4.0);

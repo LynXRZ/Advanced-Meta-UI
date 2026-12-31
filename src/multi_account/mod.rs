@@ -1180,12 +1180,22 @@ fn run_multi_loop(
 
             let snapshots: Vec<AccountSlotState> = pipes.iter().map(|p| p.state.clone()).collect();
             let _ = event_tx.send(MultiEvent::Snapshot(snapshots));
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(100));
             last_fast_sync = Instant::now();
         } else if sync_cfg.sync_linked
             && !sync_cfg.primary_exe.is_empty()
             && Instant::now() >= skip_auto_sltp_until
-            && last_fast_sync.elapsed() >= Duration::from_millis(60)
+            && last_fast_sync.elapsed() >= {
+                let any_active_trades = pipes.iter().any(|p| {
+                    p.state.connected
+                        && (!p.state.positions.is_empty() || !p.state.orders.is_empty())
+                });
+                if any_active_trades {
+                    Duration::from_millis(60)
+                } else {
+                    Duration::from_millis(250)
+                }
+            }
         {
             last_fast_sync = Instant::now();
             // High-frequency parallel poll for Primary + enabled Slave positions/orders (Rust & Python bridges)
@@ -1288,7 +1298,7 @@ fn run_multi_loop(
                     fast_poll_until = Instant::now() + Duration::from_secs(2);
                     let snapshots: Vec<AccountSlotState> = pipes.iter().map(|p| p.state.clone()).collect();
                     let _ = event_tx.send(MultiEvent::Snapshot(snapshots));
-                    ctx.request_repaint();
+                    ctx.request_repaint_after(Duration::from_millis(100));
                 }
             }
         }

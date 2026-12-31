@@ -55,10 +55,18 @@ impl AdvancedMetaApp {
             let body = if f.note.is_empty() {
                 msg
             } else {
-                let note_lbl = match lang {
-                    crate::i18n::Language::English => "Note",
-                    crate::i18n::Language::Turkish => "Not",
-                };
+                let note_lbl = lang.pick([
+                    "Note",
+                    "Not",
+                    "Notiz",
+                    "Note",
+                    "Nota",
+                    "Nota",
+                    "Nota",
+                    "नोट",
+                    "Заметка",
+                    "نوٹ",
+                ]);
                 format!("{msg}\n{note_lbl}: {}", f.note)
             };
             self.push_mail(from, alert_triggered_mail_subject(lang, &f.symbol), body);
@@ -182,17 +190,21 @@ impl AdvancedMetaApp {
                                 continue;
                             }
                             pane.digits = infer_digits(&symbol, Some(digits));
+                            let was_empty = pane.bars.is_empty();
                             let mut history_exhausted = false;
+                            let mut added_hist = 0usize;
                             if start_pos > 0 {
-                                let added = prepend_historical_bars(&mut pane.bars, bars.clone());
-                                if added == 0 || !has_more {
+                                added_hist = prepend_historical_bars(&mut pane.bars, bars.clone());
+                                if added_hist == 0 || !has_more {
                                     history_exhausted = true;
                                 } else {
                                     pane.has_more_history = true;
                                 }
                             } else {
                                 merge_latest_bars(&mut pane.bars, bars.clone());
-                                pane.has_more_history = has_more;
+                                if was_empty {
+                                    pane.has_more_history = has_more;
+                                }
                                 pane.last_verified_bucket = bars.last().map(|b| b.time);
                             }
                             if !pane.bars.is_empty() {
@@ -231,6 +243,7 @@ impl AdvancedMetaApp {
                                 && pane.gap_retry.is_none()
                                 && !pane.bars.is_empty()
                                 && pane.bars.len() < 2000
+                                && (was_empty || (start_pos > 0 && added_hist > 0))
                             {
                                 let sp = pane.bars.len().saturating_sub(10) as u32;
                                 if !auto_backfill.iter().any(|&(_, s)| s == sp) {

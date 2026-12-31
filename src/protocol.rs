@@ -337,7 +337,7 @@ pub struct TickItem {
     pub time_msc: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PositionItem {
     pub ticket: u64,
     pub symbol: String,
@@ -357,7 +357,7 @@ pub struct PositionItem {
     pub tick_size: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrderItem {
     pub ticket: u64,
     pub symbol: String,
@@ -604,7 +604,7 @@ pub struct HelloPayload {
     pub symbols: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountPayload {
     pub balance: f64,
     pub equity: f64,

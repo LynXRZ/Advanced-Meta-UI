@@ -522,19 +522,35 @@ impl AdvancedMetaApp {
             };
             let tab_resp = tab_resp.on_hover_text(tip);
             tab_resp.context_menu(|ui| {
-                let rename_lbl = match lang {
-                    crate::i18n::Language::English => "Rename Tab",
-                    crate::i18n::Language::Turkish => "Sekmeyi Yeniden Adlandır",
-                };
+                let rename_lbl = lang.pick([
+                    "Rename Tab",
+                    "Sekmeyi Yeniden Adlandır",
+                    "Tab umbenennen",
+                    "Renommer l'onglet",
+                    "Renombrar pestaña",
+                    "Rinomina scheda",
+                    "Renomear aba",
+                    "टैब का नाम बदलें",
+                    "Переименовать вкладку",
+                    "ٹیب کا نام تبدیل کریں",
+                ]);
                 if ui.button(rename_lbl).clicked() {
                     start_rename = Some((idx, tab.name.clone()));
                     ui.close();
                 }
                 if tab_count > 1 {
-                    let close_lbl = match lang {
-                        crate::i18n::Language::English => "Close Tab",
-                        crate::i18n::Language::Turkish => "Sekmeyi Kapat",
-                    };
+                    let close_lbl = lang.pick([
+                        "Close Tab",
+                        "Sekmeyi Kapat",
+                        "Tab schließen",
+                        "Fermer l'onglet",
+                        "Cerrar pestaña",
+                        "Chiudi scheda",
+                        "Fechar aba",
+                        "टैब बंद करें",
+                        "Закрыть вкладку",
+                        "ٹیب بند کریں",
+                    ]);
                     if ui.button(close_lbl).clicked() {
                         close_idx = Some(idx);
                         ui.close();
@@ -577,10 +593,18 @@ impl AdvancedMetaApp {
             }
         }
 
-        let add_tip = match lang {
-            crate::i18n::Language::English => "New chart tab",
-            crate::i18n::Language::Turkish => "Yeni grafik sekmesi",
-        };
+        let add_tip = lang.pick([
+            "New chart tab",
+            "Yeni grafik sekmesi",
+            "Neuer Chart-Tab",
+            "Nouvel onglet graphique",
+            "Nueva pestaña de gráfico",
+            "Nuova scheda grafico",
+            "Nova aba de gráfico",
+            "नया चार्ट टैब",
+            "Новая вкладка графика",
+            "نیا چارٹ ٹیب",
+        ]);
         row_ui.spacing_mut().button_padding = egui::Vec2::ZERO;
         let add_btn = egui::Button::new(egui::RichText::new("+").size(dims.font));
         if row_ui
@@ -1555,10 +1579,18 @@ fn render_chart_pane_cell(
                             }
                         }
 
-                        let sym_tip = match shared.lang {
-                            crate::i18n::Language::English => "Search symbol",
-                            crate::i18n::Language::Turkish => "Sembol ara",
-                        };
+                        let sym_tip = shared.lang.pick([
+                            "Search symbol",
+                            "Sembol ara",
+                            "Symbol suchen",
+                            "Rechercher un symbole",
+                            "Buscar símbolo",
+                            "Cerca simbolo",
+                            "Buscar símbolo",
+                            "सिंबल खोजें",
+                            "Поиск символа",
+                            "سمبل تلاش کریں",
+                        ]);
                         if ui
                             .add(
                                 egui::Button::new(RichText::new(&pane.symbol).strong())

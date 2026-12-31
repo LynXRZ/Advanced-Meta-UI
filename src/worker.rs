@@ -1134,10 +1134,13 @@ fn sync_rust_primary_state(
     client: &mut DirectMt5Client,
     rust_positions: &mut Vec<crate::mt5_pipe::PipePosition>,
     rust_orders: &mut Vec<crate::mt5_pipe::PipeOrder>,
+    last_sent_acct: &mut Option<AccountPayload>,
+    last_sent_positions: &mut Vec<PositionItem>,
+    last_sent_orders: &mut Vec<OrderItem>,
     rust_sym_specs: &mut HashMap<String, (f64, f64)>,
     event_tx: &mpsc::Sender<DriverEvent>,
     bg_alarms: &Arc<Mutex<BackgroundAlarmState>>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let acct = client.fetch_account_info()?;
     let positions = client.fetch_positions_all()?;
     let orders = client.fetch_orders_all()?;
@@ -1156,7 +1159,8 @@ fn sync_rust_primary_state(
         (0.0, 0.0)
     };
 
-    let _ = event_tx.send(DriverEvent::Account(AccountPayload {
+    let mut changed = false;
+    let acct_payload = AccountPayload {
         balance: (acct.balance * 100.0).round() / 100.0,
         equity: (acct.equity * 100.0).round() / 100.0,
         margin: (acct.margin * 100.0).round() / 100.0,
@@ -1167,7 +1171,12 @@ fn sync_rust_primary_state(
         } else {
             acct.currency
         },
-    }));
+    };
+    if last_sent_acct.as_ref() != Some(&acct_payload) {
+        *last_sent_acct = Some(acct_payload.clone());
+        let _ = event_tx.send(DriverEvent::Account(acct_payload));
+        changed = true;
+    }
 
     let pos_items: Vec<PositionItem> = positions
         .iter()
@@ -1196,7 +1205,11 @@ fn sync_rust_primary_state(
         })
         .collect();
     evaluate_bg_tp_sl_hits(bg_alarms, &pos_items);
-    let _ = event_tx.send(DriverEvent::Positions { items: pos_items });
+    if pos_items != *last_sent_positions {
+        *last_sent_positions = pos_items.clone();
+        let _ = event_tx.send(DriverEvent::Positions { items: pos_items });
+        changed = true;
+    }
 
     let ord_items: Vec<OrderItem> = orders
         .iter()
@@ -1217,11 +1230,15 @@ fn sync_rust_primary_state(
             }
         })
         .collect();
-    let _ = event_tx.send(DriverEvent::Orders { items: ord_items });
+    if ord_items != *last_sent_orders {
+        *last_sent_orders = ord_items.clone();
+        let _ = event_tx.send(DriverEvent::Orders { items: ord_items });
+        changed = true;
+    }
 
     *rust_positions = positions;
     *rust_orders = orders;
-    Ok(())
+    Ok(changed)
 }
 
 impl WorkerBridge {
@@ -1278,6 +1295,9 @@ impl WorkerBridge {
             let mut rust_symbols: Vec<String> = Vec::new();
             let mut rust_positions = Vec::new();
             let mut rust_orders = Vec::new();
+            let mut last_sent_acct: Option<AccountPayload> = None;
+            let mut last_sent_positions: Vec<PositionItem> = Vec::new();
+            let mut last_sent_orders: Vec<OrderItem> = Vec::new();
             let mut rust_sym_specs: HashMap<String, (f64, f64)> = HashMap::new();
             let mut timed_out_symbols: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
@@ -1319,10 +1339,16 @@ impl WorkerBridge {
                             active_bridge: ActiveBridge::Rust,
                         });
                         let _ = event_tx.send(DriverEvent::Hello(hello));
+                        let mut init_acct = None;
+                        let mut init_pos = Vec::new();
+                        let mut init_ord = Vec::new();
                         let sync_res = sync_rust_primary_state(
                             &mut c,
                             rust_pos,
                             rust_ord,
+                            &mut init_acct,
+                            &mut init_pos,
+                            &mut init_ord,
                             rust_specs,
                             &event_tx,
                             &bg_alarms_thread,
@@ -1474,19 +1500,28 @@ impl WorkerBridge {
                         }
                         DriverCommand::SyncState => {
                             if let Some(c) = rust_client.as_mut() {
-                                if let Err(err) = sync_rust_primary_state(
+                                match sync_rust_primary_state(
                                     c,
                                     &mut rust_positions,
                                     &mut rust_orders,
+                                    &mut last_sent_acct,
+                                    &mut last_sent_positions,
+                                    &mut last_sent_orders,
                                     &mut rust_sym_specs,
                                     &event_tx,
                                     &bg_alarms_thread,
                                 ) {
-                                    if is_pipe_transport_error(&err) || !c.is_connected() {
-                                        trigger_pipe_err = Some(err);
+                                    Err(err) => {
+                                        if is_pipe_transport_error(&err) || !c.is_connected() {
+                                            trigger_pipe_err = Some(err);
+                                        }
                                     }
-                                } else {
-                                    last_rust_state_sync = Instant::now();
+                                    Ok(changed) => {
+                                        last_rust_state_sync = Instant::now();
+                                        if changed {
+                                            ctx.request_repaint();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2200,7 +2235,7 @@ impl WorkerBridge {
                                         t.symbol = req_sym.clone();
                                         evaluate_bg_alarms(&bg_alarms_thread, &t, &ctx);
                                         let _ = event_tx.send(DriverEvent::Tick(t));
-                                        ctx.request_repaint();
+                                        ctx.request_repaint_after(Duration::from_millis(80));
                                     }
                                 }
                                 Err(e) => {
@@ -2304,19 +2339,26 @@ impl WorkerBridge {
                         };
                         if last_rust_state_sync.elapsed() >= state_every {
                             last_rust_state_sync = Instant::now();
-                            if let Err(e) = sync_rust_primary_state(
+                            match sync_rust_primary_state(
                                 c,
                                 &mut rust_positions,
                                 &mut rust_orders,
+                                &mut last_sent_acct,
+                                &mut last_sent_positions,
+                                &mut last_sent_orders,
                                 &mut rust_sym_specs,
                                 &event_tx,
                                 &bg_alarms_thread,
                             ) {
-                                if is_pipe_transport_error(&e) || !c.is_connected() {
-                                    trigger_pipe_err = Some(e);
+                                Err(e) => {
+                                    if is_pipe_transport_error(&e) || !c.is_connected() {
+                                        trigger_pipe_err = Some(e);
+                                    }
                                 }
-                            } else {
-                                ctx.request_repaint();
+                                Ok(true) => {
+                                    ctx.request_repaint_after(Duration::from_millis(100));
+                                }
+                                Ok(false) => {}
                             }
                         }
                     }

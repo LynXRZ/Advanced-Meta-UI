@@ -22,27 +22,119 @@
 
 use serde::{Deserialize, Serialize};
 
+mod de;
+mod es;
+mod fr;
+mod hi;
+mod it;
+mod pt;
+mod ru;
+mod ur;
+
+/// Forwards a dynamic string to its per-language module. English and Turkish are
+/// matched inline by every caller before this is reached.
+macro_rules! foreign {
+    ($lang:expr, $f:ident $(, $a:expr)*) => {
+        match $lang {
+            Language::German => de::$f($($a),*),
+            Language::French => fr::$f($($a),*),
+            Language::Spanish => es::$f($($a),*),
+            Language::Italian => it::$f($($a),*),
+            Language::Portuguese => pt::$f($($a),*),
+            Language::Hindi => hi::$f($($a),*),
+            Language::Russian => ru::$f($($a),*),
+            Language::Urdu => ur::$f($($a),*),
+            Language::English | Language::Turkish => unreachable!(),
+        }
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Language {
     #[default]
     English,
     Turkish,
+    German,
+    French,
+    Spanish,
+    Italian,
+    Portuguese,
+    Hindi,
+    Russian,
+    Urdu,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::English, Language::Turkish];
+    /// Dropdown order: alphabetical by Latin display name.
+    pub const ALL: [Language; 10] = [
+        Language::German,
+        Language::English,
+        Language::Spanish,
+        Language::French,
+        Language::Hindi,
+        Language::Italian,
+        Language::Portuguese,
+        Language::Russian,
+        Language::Turkish,
+        Language::Urdu,
+    ];
+
+    /// Values are ordered as the variants: en, tr, de, fr, es, it, pt, hi, ru, ur.
+    pub fn pick<T: Copy>(self, all: [T; 10]) -> T {
+        all[self as usize]
+    }
+
+    pub fn detect_system() -> Self {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+            let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+            match primary {
+                0x1F => Self::Turkish,
+                0x07 => Self::German,
+                0x0C => Self::French,
+                0x0A => Self::Spanish,
+                0x10 => Self::Italian,
+                0x16 => Self::Portuguese,
+                0x39 => Self::Hindi,
+                0x19 => Self::Russian,
+                0x20 => Self::Urdu,
+                _ => Self::English,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::English
+        }
+    }
 
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::English => "English",
-            Self::Turkish => "Türkçe",
-        }
+        self.pick([
+            "English",
+            "Türkçe",
+            "Deutsch",
+            "Français",
+            "Español",
+            "Italiano",
+            "Português",
+            "Hindi",
+            "Russian",
+            "Urdu",
+        ])
     }
 
     pub fn strings(self) -> &'static Strings {
         match self {
             Self::English => &ENGLISH,
             Self::Turkish => &TURKISH,
+            Self::German => &de::STRINGS,
+            Self::French => &fr::STRINGS,
+            Self::Spanish => &es::STRINGS,
+            Self::Italian => &it::STRINGS,
+            Self::Portuguese => &pt::STRINGS,
+            Self::Hindi => &hi::STRINGS,
+            Self::Russian => &ru::STRINGS,
+            Self::Urdu => &ur::STRINGS,
         }
     }
 }
@@ -926,6 +1018,7 @@ pub fn status_balance_line(
         Language::Turkish => format!(
             "Bakiye: {balance:.2} {currency}   Varlık: {equity:.2}   Teminat: {margin:.2}   Serbest Teminat: {free_margin:.2}   Teminat Seviyesi: {margin_level}"
         ),
+        lang => foreign!(lang, status_balance_line, balance, currency, equity, margin, free_margin, margin_level),
     }
 }
 
@@ -934,6 +1027,7 @@ pub fn status_pl_line(lang: Language, profit: f64) -> String {
     let label = match lang {
         Language::English => "PnL",
         Language::Turkish => "K/Z",
+        lang => return foreign!(lang, status_pl_line, profit),
     };
     if profit.abs() < 0.005 {
         format!("{label}: 0.00")
@@ -1167,6 +1261,7 @@ pub fn settings_active_bridge_line(lang: Language, bridge_label: &str) -> String
     match lang {
         Language::English => format!("Active Primary Bridge: {bridge_label}"),
         Language::Turkish => format!("Etkin Birincil Bağlantı: {bridge_label}"),
+        lang => foreign!(lang, settings_active_bridge_line, bridge_label),
     }
 }
 
@@ -1210,6 +1305,7 @@ pub fn about_broker_line(lang: Language, broker: &str, account: i64, server: &st
     match lang {
         Language::English => format!("Broker: {broker} | Account #{account} | {server}"),
         Language::Turkish => format!("Broker: {broker} | Hesap #{account} | {server}"),
+        lang => foreign!(lang, about_broker_line, broker, account, server),
     }
 }
 
@@ -1218,6 +1314,7 @@ pub fn about_terminal_line(lang: Language, terminal_path: &str) -> String {
     match lang {
         Language::English => format!("Terminal: {terminal_path}"),
         Language::Turkish => format!("Terminal: {terminal_path}"),
+        lang => foreign!(lang, about_terminal_line, terminal_path),
     }
 }
 
@@ -1258,23 +1355,23 @@ const WELCOME_EN: WelcomeStrings = WelcomeStrings {
     changed_heading: "Changed",
     fixed_heading: "Fixed",
     added_items: &[
-        "Ask & Bid Price Lines: Live Ask and Bid lines on the chart (on by default, toggleable in Settings).",
-        "Hide MT5 Taskbar Windows: Option to hide connected MT5 windows from the taskbar with per-account Show/Hide overrides.",
-        "Account-Hashed Pair Matching: H4 similarity verification bound to account login hashes, auto-scan on connection, and sub-100% pairs unchecked by default.",
-        "Native Windows Notifications: Replaced PowerShell toasts with native Win32 notifications and in-app Notification Center forwarding for Copy Trader.",
-        "Guardian Pre-Trade Risk Checks: Pre-trade max risk validation and blocking before orders reach the server.",
+        "RSI & MACD Oscillators: RSI and MACD (12, 26, 9) in resizable sub-panes above the time bar, with customizable periods, colors, and line widths.",
+        "Multi-Language Support: 8 new languages, automatic Windows UI language detection on first launch, and per-language font filtering and auto-switching.",
+        "Renderer Benchmark & Performance Tab: wgpu (DirectX 12 / Vulkan) alongside OpenGL with a one-time benchmark, a new Settings -> Performance tab, and a Dynamic Indicator Calculation toggle.",
+        "Update Checker: Startup release-date check against GitHub Releases and a Check for Updates button in the Information drawer.",
+        "Timezone & FX Sessions: Auto/manual UTC offset selection in Settings and hourly markers on the FX Sessions timeline above News.",
+        "Chart Trade Actions & Partial Close: SL/TP on hover, right/middle-click close/cancel on trade lines, and Partial Close in Toolbox Trades with Multi-Account copy.",
     ],
     changed_items: &[
-        "Removed Python Bridge: Removed the Python bridge permanently and standardized on NativeBridge.",
-        "Viewed vs. Primary Account: Top-bar account selector now changes only the viewed chart/account without changing Primary Account.",
-        "News Drawer: Day-boxed cards, red current-time line, today's past news kept visible, auto post-release Actual enrichment, and per-event website links.",
-        "Status Bar & Toolbox: Full account summary (Balance, Equity, Margin, Free Margin, Margin Level, PnL) moved to the bottom bar; Toolbox News tab & duplicate bottom button removed; notification icon opens Toolbox Notifications.",
-        "Chart Symbol Search & SL/TP Snap: Chart symbol button opens SymbolSearch modal; dragging SL/TP onto another SL/TP box snaps both to the same level.",
-        "Alarm Priority Colors & Sounds: I (red / Pulse), II (orange / Chime), III (yellow / Bell) with no [PX] prefix.",
+        "Split Config Files: workspace.json split into workspace.json, drawings.json, accounts.json, and guardian.json.",
+        "Alarms, Toolbar & Right Rail: Alarms standardized on Crosses with Active/Passive toggles, Volume moved to Indicators, News toggle on the top bar, Calendar tab removed, Multi Accounts and Guardian placed between Information and Settings.",
+        "Windowed Top Bar & Dragging: Timeframes collapse into a drop-down when windowed, the top bar no longer wraps over window controls, and the window can be dragged from anywhere on it.",
+        "Restricted Mode Defaults: Multi Accounts and Guardian now default to off when Restricted Mode is disabled.",
     ],
     fixed_items: &[
-        "Guardian & Protect SL: Fixed false daily-limit blocks, Protect SL enforcement, and reverting SLs loosened while Guardian was off.",
-        "Pair Match & Multi-Account Stability: Fixed scanning/exit UI freezes, Algo Trading false-offline / CPU spikes, and verified account counts.",
+        "CPU & Rendering Performance: Removed idle drawings.json serialization, capped background repaints, added indicator caching and line decimation, and fixed the closed-market candle refetch loop.",
+        "Candle History & Pipe Stability: Per-call timeouts for MT5 pipe I/O, candle caching with 2,000-candle preloading, and no more disconnects on tab switches or unavailable symbols.",
+        "Setup Tool, Toolbox & Oscillators: Auto mode on the last candle defaults to a market order; fixed Toolbox tab hover cursor, Multi-Account partial-close sync, and crosshair time badge bounds.",
     ],
 };
 
@@ -1294,23 +1391,23 @@ const WELCOME_TR: WelcomeStrings = WelcomeStrings {
     changed_heading: "Değiştirilenler",
     fixed_heading: "Düzeltilenler",
     added_items: &[
-        "Ask ve Bid Fiyat Çizgileri: Grafikte canlı Ask ve Bid çizgileri (varsayılan açık, Ayarlar'dan kapatılabilir).",
-        "MT5 Pencerelerini Gizleme: Bağlı MT5 pencerelerini görev çubuğundan gizleme ve hesap bazlı Göster/Gizle seçeneği.",
-        "Hesap Karma Doğrulamalı Parite Eşleştirme: Hesap numaralarına bağlı H4 benzerlik doğrulaması, bağlantıda otomatik tarama ve %100 altı eşleşmelerin işaretsiz gelmesi.",
-        "Yerel Windows Bildirimleri: PowerShell yerine Advanced Meta UI'a ait yerel Win32 bildirimleri ve Copy Trader Bildirim Merkezi entegrasyonu.",
-        "Guardian İşlem Öncesi Risk Kontrolü: Emir sunucuya gitmeden önce işlem başı maksimum risk kontrolü ve engelleme.",
+        "RSI ve MACD Osilatörleri: Zaman çubuğunun üstünde boyutlandırılabilir alt panellerde RSI ve MACD (12, 26, 9); periyot, renk ve çizgi kalınlığı ayarlanabilir.",
+        "Çoklu Dil Desteği: 8 yeni dil, ilk açılışta Windows arayüz dilinin otomatik algılanması ve dile göre yazı tipi filtreleme ile otomatik geçiş.",
+        "Grafik Motoru Testi ve Performans Sekmesi: OpenGL'in yanında wgpu (DirectX 12 / Vulkan) ve tek seferlik hız testi, yeni Ayarlar -> Performans sekmesi ve Dinamik Gösterge Hesaplama seçeneği.",
+        "Güncelleme Denetleyicisi: Açılışta GitHub Releases üzerinden sürüm tarihi kontrolü ve Bilgi panelinde Güncellemeleri Kontrol Et butonu.",
+        "Saat Dilimi ve FX Seansları: Ayarlar'da otomatik/manuel UTC farkı seçimi ve Haberler üzerindeki FX Seansları çizelgesinde saat işaretleri.",
+        "Grafikten İşlem ve Kısmi Kapatma: Üzerine gelince SL/TP görünümü, işlem çizgilerinde sağ/orta tıkla kapatma/iptal ve Araç Kutusu İşlemler'de Çok Hesap kopyalamalı Kısmi Kapatma.",
     ],
     changed_items: &[
-        "Python Köprüsü Kaldırıldı: Python köprüsü kalıcı olarak kaldırıldı ve NativeBridge standart hale getirildi.",
-        "Görüntülenen ve Birincil Hesap Ayrımı: Üst çubuktan hesap seçimi artık Birincil Hesabı değiştirmeden yalnızca görüntülenen grafiği değiştirir.",
-        "Haberler Paneli: Gün kutuları, belirgin kart çizgileri, kırmızı canlı saat çizgisi, bugünün geçmiş haberlerini koruma, otomatik Actual tamamlama ve web okuma simgesi.",
-        "Alt Çubuk ve Araç Kutusu: Tam hesap özeti (Bakiye, Varlık, Teminat, Serbest Teminat, Teminat Seviyesi, K/Z) alt çubuğa taşındı; Araç Kutusu Haberler sekmesi ve alt buton kaldırıldı; bildirim simgesi Araç Kutusu Bildirimler sekmesini açar.",
-        "Grafik Sembol Arama ve SL/TP Hizalama: Grafikteki sembol butonu SymbolSearch penceresini açar; SL/TP diğer kutuya sürüklenince aynı seviyeye sabitlenir.",
-        "Alarm Öncelik Renkleri ve Sesleri: I (kırmızı / Nabız), II (turuncu / Zil), III (sarı / Çan), [PX] öneki olmadan.",
+        "Ayrılmış Yapılandırma Dosyaları: workspace.json; workspace.json, drawings.json, accounts.json ve guardian.json olarak ayrıldı.",
+        "Alarmlar, Araç Çubuğu ve Sağ Şerit: Alarmlar Aktif/Pasif düğmeli Crosses'ta standartlaştı, Hacim Göstergeler'e ve Haberler düğmesi üst çubuğa taşındı, Takvim sekmesi kaldırıldı, Çoklu Hesaplar ve Guardian, Bilgi ile Ayarlar arasına alındı.",
+        "Pencereli Üst Çubuk ve Sürükleme: Pencere modunda zaman dilimleri açılır listede toplanır, üst çubuk pencere düğmelerinin üstüne taşmaz ve pencere üst çubuğun her yerinden sürüklenebilir.",
+        "Kısıtlı Mod Varsayılanları: Kısıtlı Mod kapalıyken Çoklu Hesaplar ve Guardian artık varsayılan olarak kapalı.",
     ],
     fixed_items: &[
-        "Guardian ve Protect SL: Hatalı günlük limit engellemeleri, Protect SL ve Guardian kapalıyken gevşetilen SL'lerin geri alınması düzeltildi.",
-        "Parite Eşleştirme ve Çok Hesap Kararlılığı: Tarama/çıkış donmaları, yanlış Algo Trading çevrimdışı uyarısı ve yüksek CPU kullanımı giderildi.",
+        "CPU ve Çizim Performansı: Boştayken drawings.json yazımı kaldırıldı, arka plan yenilemeleri sınırlandı, gösterge önbelleği ve çizgi seyreltme eklendi, kapalı piyasada mum yeniden çekme döngüsü düzeltildi.",
+        "Mum Geçmişi ve Bağlantı Kararlılığı: MT5 pipe işlemlerine zaman aşımı, 2.000 mumluk ön yüklemeli önbellek; sekme değiştirirken ve mevcut olmayan sembollerde bağlantı artık kopmuyor.",
+        "Setup Aracı, Araç Kutusu ve Osilatörler: Son mumda Otomatik mod artık piyasa emri açar; Araç Kutusu sekme imleci, Çok Hesap kısmi kapatma eşitlemesi ve artı imleç saat etiketinin sınırları düzeltildi.",
     ],
 };
 
@@ -1378,6 +1475,7 @@ pub fn order_title(lang: Language, symbol: &str) -> String {
     match lang {
         Language::English => format!("Order — {symbol}"),
         Language::Turkish => format!("Emir — {symbol}"),
+        lang => foreign!(lang, order_title, symbol),
     }
 }
 
@@ -1386,6 +1484,7 @@ pub fn send_to_all_enabled_label(lang: Language, enabled_n: usize, connected_n: 
     match lang {
         Language::English => format!("Send to All Enabled ({enabled_n}/{connected_n})"),
         Language::Turkish => format!("Etkin Olan Tümüne Gönder ({enabled_n}/{connected_n})"),
+        lang => foreign!(lang, send_to_all_enabled_label, enabled_n, connected_n),
     }
 }
 
@@ -1394,6 +1493,7 @@ pub fn account_row_masked(lang: Language, label: &str) -> String {
     match lang {
         Language::English => format!("{label} (#••••, Eq ••••)"),
         Language::Turkish => format!("{label} (#••••, Öz ••••)"),
+        lang => foreign!(lang, account_row_masked, label),
     }
 }
 
@@ -1402,6 +1502,7 @@ pub fn account_row(lang: Language, label: &str, login: i64, equity: f64, currenc
     match lang {
         Language::English => format!("{label} (#{login}, Eq {equity:.0} {currency})"),
         Language::Turkish => format!("{label} (#{login}, Öz {equity:.0} {currency})"),
+        lang => foreign!(lang, account_row, label, login, equity, currency),
     }
 }
 
@@ -1410,6 +1511,7 @@ pub fn account_row_offline(lang: Language, label: &str) -> String {
     match lang {
         Language::English => format!("{label} (Offline)"),
         Language::Turkish => format!("{label} (Çevrimdışı)"),
+        lang => foreign!(lang, account_row_offline, label),
     }
 }
 
@@ -1525,6 +1627,7 @@ pub fn auto_terminal_with_label(lang: Language, label: &str) -> String {
     match lang {
         Language::English => format!("Auto ({label})"),
         Language::Turkish => format!("Otomatik ({label})"),
+        lang => foreign!(lang, auto_terminal_with_label, label),
     }
 }
 
@@ -1533,6 +1636,7 @@ pub fn active_terminal_label(lang: Language, label: &str) -> String {
     match lang {
         Language::English => format!("{label} [Active]"),
         Language::Turkish => format!("{label} [Etkin]"),
+        lang => foreign!(lang, active_terminal_label, label),
     }
 }
 
@@ -1545,6 +1649,7 @@ pub fn generic_terminal_label(lang: Language, idx: usize) -> String {
     match lang {
         Language::English => format!("Terminal {}", idx + 1),
         Language::Turkish => format!("Terminal {}", idx + 1),
+        lang => foreign!(lang, generic_terminal_label, idx),
     }
 }
 
@@ -1563,6 +1668,7 @@ pub fn terminal_display_label(lang: Language, label: &str, idx: usize, hidden: b
 pub fn terminal_label_masked(lang: Language, label: &str) -> String {
     match lang {
         Language::English | Language::Turkish => format!("{label} (#••••)"),
+        lang => foreign!(lang, terminal_label_masked, label),
     }
 }
 
@@ -1570,6 +1676,7 @@ pub fn terminal_label_masked(lang: Language, label: &str) -> String {
 pub fn terminal_label_with_login(lang: Language, label: &str, login: i64) -> String {
     match lang {
         Language::English | Language::Turkish => format!("{label} (#{login})"),
+        lang => foreign!(lang, terminal_label_with_login, label, login),
     }
 }
 
@@ -1578,6 +1685,7 @@ pub fn terminal_detail_masked(lang: Language, label: &str) -> String {
     match lang {
         Language::English => format!("{label} (#•••• • Eq ••••)"),
         Language::Turkish => format!("{label} (#•••• • Öz ••••)"),
+        lang => foreign!(lang, terminal_detail_masked, label),
     }
 }
 
@@ -1586,6 +1694,7 @@ pub fn terminal_detail_with_equity(lang: Language, label: &str, login: i64, equi
     match lang {
         Language::English => format!("{label} (#{login} • Eq {equity:.0} {currency})"),
         Language::Turkish => format!("{label} (#{login} • Öz {equity:.0} {currency})"),
+        lang => foreign!(lang, terminal_detail_with_equity, label, login, equity, currency),
     }
 }
 
@@ -1595,6 +1704,7 @@ pub fn bridge_mode_switched_msg(lang: Language, mode_label: &str) -> String {
     match lang {
         Language::English => format!("Switched MT5 bridge mode -> {mode_label}"),
         Language::Turkish => format!("MT5 bağlantı modu değiştirildi -> {mode_label}"),
+        lang => foreign!(lang, bridge_mode_switched_msg, mode_label),
     }
 }
 
@@ -1603,6 +1713,7 @@ pub fn switching_terminal_msg(lang: Language, target: &str) -> String {
     match lang {
         Language::English => format!("Switching terminal to {target}"),
         Language::Turkish => format!("Terminal değiştiriliyor: {target}"),
+        lang => foreign!(lang, switching_terminal_msg, target),
     }
 }
 
@@ -1611,6 +1722,7 @@ pub fn auto_label(lang: Language) -> &'static str {
     match lang {
         Language::English => "Auto",
         Language::Turkish => "Otomatik",
+        lang => foreign!(lang, auto_label),
     }
 }
 
@@ -1619,6 +1731,7 @@ pub fn open_data_folder_failed_msg(lang: Language, err: &str) -> String {
     match lang {
         Language::English => format!("Failed to open data folder: {err}"),
         Language::Turkish => format!("Veri klasörü açılamadı: {err}"),
+        lang => foreign!(lang, open_data_folder_failed_msg, err),
     }
 }
 
@@ -1627,6 +1740,7 @@ pub fn open_data_folder_opened_msg(lang: Language, path: &str) -> String {
     match lang {
         Language::English => format!("Opened data folder: {path}"),
         Language::Turkish => format!("Veri klasörü açıldı: {path}"),
+        lang => foreign!(lang, open_data_folder_opened_msg, path),
     }
 }
 
@@ -1636,6 +1750,7 @@ pub fn open_data_folder_opened_msg_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "Opened data folder",
         Language::Turkish => "Veri klasörü açıldı",
+        lang => foreign!(lang, open_data_folder_opened_msg_masked),
     }
 }
 
@@ -1644,6 +1759,7 @@ pub fn metaeditor_not_found_msg(lang: Language) -> &'static str {
     match lang {
         Language::English => "MetaEditor64.exe not found in MT5 installation directory.",
         Language::Turkish => "MetaEditor64.exe, MT5 kurulum dizininde bulunamadı.",
+        lang => foreign!(lang, metaeditor_not_found_msg),
     }
 }
 
@@ -1652,6 +1768,7 @@ pub fn launch_metaeditor_failed_msg(lang: Language, err: &str) -> String {
     match lang {
         Language::English => format!("Failed to launch MetaEditor: {err}"),
         Language::Turkish => format!("MetaEditor başlatılamadı: {err}"),
+        lang => foreign!(lang, launch_metaeditor_failed_msg, err),
     }
 }
 
@@ -1660,6 +1777,7 @@ pub fn metaeditor_launched_msg(lang: Language) -> &'static str {
     match lang {
         Language::English => "Launched MetaQuotes Language Editor.",
         Language::Turkish => "MetaQuotes Dil Düzenleyici başlatıldı.",
+        lang => foreign!(lang, metaeditor_launched_msg),
     }
 }
 
@@ -1667,6 +1785,7 @@ pub fn metaeditor_launched_msg(lang: Language) -> &'static str {
 pub fn account_identity_masked(lang: Language) -> &'static str {
     match lang {
         Language::English | Language::Turkish => "#•••• • ••••• (1:••)",
+        lang => foreign!(lang, account_identity_masked),
     }
 }
 
@@ -1674,6 +1793,7 @@ pub fn account_identity_masked(lang: Language) -> &'static str {
 pub fn account_identity(lang: Language, login: i64, company: &str, leverage: i64) -> String {
     match lang {
         Language::English | Language::Turkish => format!("#{login} • {company} (1:{leverage})"),
+        lang => foreign!(lang, account_identity, login, company, leverage),
     }
 }
 
@@ -1682,6 +1802,7 @@ pub fn account_bal_eq_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "Bal •••• | Eq ••••",
         Language::Turkish => "Bak •••• | Öz ••••",
+        lang => foreign!(lang, account_bal_eq_masked),
     }
 }
 
@@ -1690,6 +1811,7 @@ pub fn account_bal_eq(lang: Language, balance: f64, equity: f64, currency: &str)
     match lang {
         Language::English => format!("Bal {balance:.2} | Eq {equity:.2} {currency}"),
         Language::Turkish => format!("Bak {balance:.2} | Öz {equity:.2} {currency}"),
+        lang => foreign!(lang, account_bal_eq, balance, equity, currency),
     }
 }
 
@@ -1698,6 +1820,7 @@ pub fn account_pos_pending_trade(lang: Language, positions: usize, pending: usiz
     match lang {
         Language::English => format!("Pos: {positions} | Pending: {pending} | Trade: {trade_allowed_word}"),
         Language::Turkish => format!("Poz: {positions} | Bekleyen: {pending} | İşlem: {trade_allowed_word}"),
+        lang => foreign!(lang, account_pos_pending_trade, positions, pending, trade_allowed_word),
     }
 }
 
@@ -1705,6 +1828,7 @@ pub fn trade_match_summary(lang: Language, matched: usize, non: usize) -> String
     match lang {
         Language::English => format!("Matched: {matched} · Non-matching: {non}"),
         Language::Turkish => format!("Eşleşen: {matched} · Eşleşmeyen: {non}"),
+        lang => foreign!(lang, trade_match_summary, matched, non),
     }
 }
 
@@ -1757,6 +1881,7 @@ pub fn remove_from_watchlist_hover(lang: Language, sym: &str) -> String {
     match lang {
         Language::English => format!("Remove {sym} from watchlist"),
         Language::Turkish => format!("{sym}'i izleme listesinden kaldır"),
+        lang => foreign!(lang, remove_from_watchlist_hover, sym),
     }
 }
 
@@ -1765,6 +1890,7 @@ pub fn remove_symbol_item(lang: Language, sym: &str) -> String {
     match lang {
         Language::English => format!("Remove {sym}"),
         Language::Turkish => format!("{sym}'i Kaldır"),
+        lang => foreign!(lang, remove_symbol_item, sym),
     }
 }
 
@@ -1772,6 +1898,7 @@ pub fn remove_symbol_item(lang: Language, sym: &str) -> String {
 pub fn watchlist_row_hover(lang: Language, sym: &str, bid: &str, ask: &str) -> String {
     match lang {
         Language::English | Language::Turkish => format!("{sym}  {bid} / {ask}"),
+        lang => foreign!(lang, watchlist_row_hover, sym, bid, ask),
     }
 }
 
@@ -1780,6 +1907,7 @@ pub fn watchlist_row_hover(lang: Language, sym: &str, bid: &str, ask: &str) -> S
 pub fn add_symbol_btn(lang: Language, sym: &str) -> String {
     match lang {
         Language::English | Language::Turkish => format!("+ {sym}"),
+        lang => foreign!(lang, add_symbol_btn, sym),
     }
 }
 
@@ -1861,6 +1989,7 @@ const ALARMS_TR: AlarmsStrings = AlarmsStrings {
 pub fn alarm_hits_line(lang: Language, hits: u32, last_triggered: &str) -> String {
     match lang {
         Language::English | Language::Turkish => format!("Hits: {hits} ({last_triggered})"),
+        lang => foreign!(lang, alarm_hits_line, hits, last_triggered),
     }
 }
 
@@ -1965,6 +2094,7 @@ pub fn daily_loss_breach_desc(lang: Language, current: f64, limit: f64) -> Strin
     match lang {
         Language::English => format!("daily loss limit reached (${current:.2} / ${limit:.2} limit)"),
         Language::Turkish => format!("günlük zarar limitine ulaşıldı (${current:.2} / ${limit:.2} limit)"),
+        lang => foreign!(lang, daily_loss_breach_desc, current, limit),
     }
 }
 
@@ -1973,6 +2103,7 @@ pub fn daily_drawdown_breach_desc(lang: Language, current: f64, limit: f64) -> S
     match lang {
         Language::English => format!("daily drawdown limit reached (${current:.2} / ${limit:.2} limit)"),
         Language::Turkish => format!("günlük düşüş (drawdown) limitine ulaşıldı (${current:.2} / ${limit:.2} limit)"),
+        lang => foreign!(lang, daily_drawdown_breach_desc, current, limit),
     }
 }
 
@@ -1982,6 +2113,7 @@ pub fn daily_loss_breach_desc_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "daily loss limit reached",
         Language::Turkish => "günlük zarar limitine ulaşıldı",
+        lang => foreign!(lang, daily_loss_breach_desc_masked),
     }
 }
 
@@ -1990,6 +2122,7 @@ pub fn daily_drawdown_breach_desc_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "daily drawdown limit reached",
         Language::Turkish => "günlük düşüş (drawdown) limitine ulaşıldı",
+        lang => foreign!(lang, daily_drawdown_breach_desc_masked),
     }
 }
 
@@ -1998,6 +2131,7 @@ pub fn cooldown_breach_desc(lang: Language, mins: i64) -> String {
     match lang {
         Language::English => format!("post-win cooldown active ({mins}m remaining)"),
         Language::Turkish => format!("kazanç sonrası soğuma süresi aktif (kalan {mins} dk)"),
+        lang => foreign!(lang, cooldown_breach_desc, mins),
     }
 }
 
@@ -2006,6 +2140,7 @@ pub fn guardian_block_reason_msg(lang: Language, joined_breaches: &str) -> Strin
     match lang {
         Language::English => format!("Guardian: {joined_breaches}"),
         Language::Turkish => format!("Guardian: {joined_breaches}"),
+        lang => foreign!(lang, guardian_block_reason_msg, joined_breaches),
     }
 }
 
@@ -2018,6 +2153,7 @@ pub fn no_sl_warning_msg(lang: Language, ticket: u64) -> String {
         Language::Turkish => format!(
             "Pozisyon #{ticket}'in zarar durdur (SL) seviyesi yok -- biri ayarlanmazsa ~60 sn içinde otomatik olarak kapatılacak."
         ),
+        lang => foreign!(lang, no_sl_warning_msg, ticket),
     }
 }
 
@@ -2026,6 +2162,7 @@ pub fn closing_position_msg(lang: Language, ticket: u64, reason_txt: &str) -> St
     match lang {
         Language::English => format!("Closing position #{ticket}: {reason_txt}."),
         Language::Turkish => format!("Pozisyon #{ticket} kapatılıyor: {reason_txt}."),
+        lang => foreign!(lang, closing_position_msg, ticket, reason_txt),
     }
 }
 
@@ -2038,6 +2175,7 @@ pub fn sl_reverted_msg(lang: Language, ticket: u64, sl: f64) -> String {
         Language::Turkish => format!(
             "Pozisyon #{ticket}'in zarar durdur (SL) seviyesi gevşetildi veya kaldırıldı -- ${sl:.5} değerine geri döndürülüyor."
         ),
+        lang => foreign!(lang, sl_reverted_msg, ticket, sl),
     }
 }
 
@@ -2049,6 +2187,7 @@ pub fn realized_today_line(lang: Language, current: f64, limit: f64) -> String {
     match lang {
         Language::English => format!("Realized today: {sign}${cur:.2}  (limit -${lim:.2})"),
         Language::Turkish => format!("Bugün gerçekleşen: {sign}${cur:.2}  (limit -${lim:.2})"),
+        lang => foreign!(lang, realized_today_line, current, limit),
     }
 }
 
@@ -2060,6 +2199,7 @@ pub fn floating_drawdown_line(lang: Language, current: f64, limit: f64) -> Strin
     match lang {
         Language::English => format!("Daily floating drawdown: {sign}${cur:.2}  (limit -${lim:.2})"),
         Language::Turkish => format!("Günlük değişken düşüş: {sign}${cur:.2}  (limit -${lim:.2})"),
+        lang => foreign!(lang, floating_drawdown_line, current, limit),
     }
 }
 
@@ -2068,6 +2208,7 @@ pub fn realized_today_line_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "Realized today: ••••  (limit ••••)",
         Language::Turkish => "Bugün gerçekleşen: ••••  (limit ••••)",
+        lang => foreign!(lang, realized_today_line_masked),
     }
 }
 
@@ -2076,6 +2217,7 @@ pub fn floating_drawdown_line_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "Daily floating drawdown: ••••  (limit ••••)",
         Language::Turkish => "Günlük değişken düşüş: ••••  (limit ••••)",
+        lang => foreign!(lang, floating_drawdown_line_masked),
     }
 }
 
@@ -2084,6 +2226,7 @@ pub fn cooldown_active_line(lang: Language, mins: u64, secs: u64) -> String {
     match lang {
         Language::English => format!("Cooldown active, {mins}m {secs}s remaining"),
         Language::Turkish => format!("Soğuma süresi aktif, kalan {mins} dk {secs} sn"),
+        lang => foreign!(lang, cooldown_active_line, mins, secs),
     }
 }
 
@@ -2092,6 +2235,7 @@ pub fn no_sl_countdown_line(lang: Language, ticket: u64, remaining: u64) -> Stri
     match lang {
         Language::English => format!("  #{ticket}: no SL, closing in {remaining}s"),
         Language::Turkish => format!("  #{ticket}: SL yok, {remaining} sn içinde kapatılacak"),
+        lang => foreign!(lang, no_sl_countdown_line, ticket, remaining),
     }
 }
 
@@ -2456,6 +2600,7 @@ pub fn trades_tab_label(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("Trades ({count})"),
         Language::Turkish => format!("İşlemler ({count})"),
+        lang => foreign!(lang, trades_tab_label, count),
     }
 }
 
@@ -2464,6 +2609,7 @@ pub fn mailbox_tab_label(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("Mailbox ({count})"),
         Language::Turkish => format!("Posta Kutusu ({count})"),
+        lang => foreign!(lang, mailbox_tab_label, count),
     }
 }
 
@@ -2472,6 +2618,7 @@ pub fn alerts_tab_label(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("Alerts ({count})"),
         Language::Turkish => format!("Alarmlar ({count})"),
+        lang => foreign!(lang, alerts_tab_label, count),
     }
 }
 
@@ -2480,6 +2627,7 @@ pub fn rate_col_header(lang: Language, currency: &str) -> String {
     match lang {
         Language::English => format!("Rate ({currency})"),
         Language::Turkish => format!("Kur ({currency})"),
+        lang => foreign!(lang, rate_col_header, currency),
     }
 }
 
@@ -2488,6 +2636,7 @@ pub fn value_col_header(lang: Language, currency: &str) -> String {
     match lang {
         Language::English => format!("Value ({currency})"),
         Language::Turkish => format!("Değer ({currency})"),
+        lang => foreign!(lang, value_col_header, currency),
     }
 }
 
@@ -2496,6 +2645,7 @@ pub fn deals_tab_label(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("Deals ({count})"),
         Language::Turkish => format!("İşlemler ({count})"),
+        lang => foreign!(lang, deals_tab_label, count),
     }
 }
 
@@ -2504,6 +2654,7 @@ pub fn orders_tab_label(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("Orders ({count})"),
         Language::Turkish => format!("Emirler ({count})"),
+        lang => foreign!(lang, orders_tab_label, count),
     }
 }
 
@@ -2513,6 +2664,7 @@ pub fn news_error_line(lang: Language, err: &str) -> String {
     match lang {
         Language::English => format!("News error: {err}"),
         Language::Turkish => format!("Haber hatası: {err}"),
+        lang => foreign!(lang, news_error_line, err),
     }
 }
 
@@ -2522,6 +2674,7 @@ pub fn calendar_error_line(lang: Language, err: &str) -> String {
     match lang {
         Language::English => format!("Calendar error: {err}"),
         Language::Turkish => format!("Takvim hatası: {err}"),
+        lang => foreign!(lang, calendar_error_line, err),
     }
 }
 
@@ -2529,6 +2682,7 @@ pub fn calendar_error_line(lang: Language, err: &str) -> String {
 pub fn mail_from_line(lang: Language, from: &str, time: &str) -> String {
     match lang {
         Language::English | Language::Turkish => format!("From: {from} • {time}"),
+        lang => foreign!(lang, mail_from_line, from, time),
     }
 }
 
@@ -2542,6 +2696,7 @@ pub fn trades_account_summary_masked(lang: Language) -> &'static str {
         Language::Turkish => {
             "Bakiye: ••••   Varlık: ••••   Teminat: ••••   Serbest Teminat: ••••   Teminat Seviyesi: ••••   Kâr: ••••"
         }
+        lang => foreign!(lang, trades_account_summary_masked),
     }
 }
 
@@ -2564,6 +2719,7 @@ pub fn trades_account_summary(
         Language::Turkish => format!(
             "Bakiye: {balance:.2} {currency}   Varlık: {equity:.2}   Teminat: {margin:.2}   Serbest Teminat: {free_margin:.2}   Teminat Seviyesi: {margin_level}   Kâr: {profit:+.2}"
         ),
+        lang => foreign!(lang, trades_account_summary, balance, currency, equity, margin, free_margin, margin_level, profit),
     }
 }
 
@@ -2572,6 +2728,7 @@ pub fn history_totals_masked(lang: Language) -> &'static str {
     match lang {
         Language::English => "Profit: ••••  Comm: ••••  Swap: ••••  Net: ••••",
         Language::Turkish => "Kâr: ••••  Kom: ••••  Swap: ••••  Net: ••••",
+        lang => foreign!(lang, history_totals_masked),
     }
 }
 
@@ -2586,6 +2743,7 @@ pub fn history_totals(lang: Language, profit: f64, comm: f64, swap: f64) -> Stri
             "Kâr: {profit:+.2}  Kom: {comm:.2}  Swap: {swap:.2}  Net: {:+.2}",
             profit + comm + swap
         ),
+        lang => foreign!(lang, history_totals, profit, comm, swap),
     }
 }
 
@@ -2624,6 +2782,7 @@ pub fn alert_triggered_msg(
         Language::Turkish => format!(
             "Alarm tetiklendi: {symbol} {condition} {value} (Alış {bid}, Satış {ask})"
         ),
+        lang => foreign!(lang, alert_triggered_msg, symbol, condition, value, bid, ask),
     }
 }
 
@@ -2632,6 +2791,7 @@ pub fn alert_triggered_mail_subject(lang: Language, symbol: &str) -> String {
     match lang {
         Language::English => format!("{symbol} Alert Triggered"),
         Language::Turkish => format!("{symbol} Alarmı Tetiklendi"),
+        lang => foreign!(lang, alert_triggered_mail_subject, symbol),
     }
 }
 
@@ -2650,6 +2810,7 @@ pub fn connected_account_msg(
         Language::Turkish => format!(
             "Hesap Bağlandı #{account} ({broker} • {trade_mode}) [{bridge_tag}]"
         ),
+        lang => foreign!(lang, connected_account_msg, account, broker, trade_mode, bridge_tag),
     }
 }
 
@@ -2668,6 +2829,7 @@ pub fn connected_account_mail_body(
         Language::Turkish => format!(
             "Sunucu: {server}\nPara Birimi: {currency}\nKaldıraç: 1:{leverage}\nTerminal: {terminal_path}"
         ),
+        lang => foreign!(lang, connected_account_mail_body, server, currency, leverage, terminal_path),
     }
 }
 
@@ -2680,6 +2842,7 @@ pub fn order_result_msg(lang: Language, ticket: u64, comment: &str, retcode: u32
         Language::Turkish => format!(
             "Emir #{ticket}: {comment} (retcode={retcode}, fiyat={price})"
         ),
+        lang => foreign!(lang, order_result_msg, ticket, comment, retcode, price),
     }
 }
 
@@ -2688,6 +2851,7 @@ pub fn order_executed_subject(lang: Language, ticket: u64) -> String {
     match lang {
         Language::English => format!("Order Executed #{ticket}"),
         Language::Turkish => format!("Emir Gerçekleşti #{ticket}"),
+        lang => foreign!(lang, order_executed_subject, ticket),
     }
 }
 
@@ -2696,6 +2860,7 @@ pub fn order_rejected_subject(lang: Language, retcode: u32) -> String {
     match lang {
         Language::English => format!("Order Rejected ({retcode})"),
         Language::Turkish => format!("Emir Reddedildi ({retcode})"),
+        lang => foreign!(lang, order_rejected_subject, retcode),
     }
 }
 
@@ -2704,6 +2869,7 @@ pub fn multi_log_tag(lang: Language, label: &str) -> String {
     match lang {
         Language::English => format!("Multi • {label}"),
         Language::Turkish => format!("Çoklu • {label}"),
+        lang => foreign!(lang, multi_log_tag, label),
     }
 }
 
@@ -2734,6 +2900,7 @@ pub fn chart_layout_label(lang: Language, layout: crate::chart::ChartLayout) -> 
         (Language::Turkish, ChartLayout::SixGrid) => "6 Grafik (2x3)",
         (Language::Turkish, ChartLayout::Seven) => "7 Grafik (4+3)",
         (Language::Turkish, ChartLayout::EightGrid) => "8 Grafik (2x4)",
+        (lang, layout) => foreign!(lang, chart_layout_label, layout),
     }
 }
 
@@ -2759,6 +2926,7 @@ pub fn chart_layout_short_label(lang: Language, layout: crate::chart::ChartLayou
         (Language::Turkish, ChartLayout::SixGrid) => "6 (2x3)",
         (Language::Turkish, ChartLayout::Seven) => "7",
         (Language::Turkish, ChartLayout::EightGrid) => "8 (2x4)",
+        (lang, layout) => foreign!(lang, chart_layout_short_label, layout),
     }
 }
 
@@ -2840,6 +3008,7 @@ pub fn pause_alarm_label(lang: Language, price: &str) -> String {
     match lang {
         Language::English => format!("Pause Alarm ({price})"),
         Language::Turkish => format!("Alarmı Duraklat ({price})"),
+        lang => foreign!(lang, pause_alarm_label, price),
     }
 }
 
@@ -2848,6 +3017,7 @@ pub fn arm_alarm_label(lang: Language, price: &str) -> String {
     match lang {
         Language::English => format!("Arm Alarm ({price})"),
         Language::Turkish => format!("Alarmı Kur ({price})"),
+        lang => foreign!(lang, arm_alarm_label, price),
     }
 }
 
@@ -2856,6 +3026,7 @@ pub fn delete_alarm_label(lang: Language, price: &str) -> String {
     match lang {
         Language::English => format!("Delete Alarm ({price})"),
         Language::Turkish => format!("Alarmı Sil ({price})"),
+        lang => foreign!(lang, delete_alarm_label, price),
     }
 }
 
@@ -2864,6 +3035,7 @@ pub fn add_alarm_at_label(lang: Language, price: &str) -> String {
     match lang {
         Language::English => format!("Add Alarm at {price}"),
         Language::Turkish => format!("{price} Seviyesine Alarm Ekle"),
+        lang => foreign!(lang, add_alarm_at_label, price),
     }
 }
 
@@ -2921,6 +3093,7 @@ pub fn drawing_tool_label(lang: Language, tool: crate::drawings::DrawingTool) ->
         (Language::English, DrawingTool::Callout) => "Callout",
         (Language::Turkish, DrawingTool::Highlighter) => "Vurgulayıcı",
         (Language::Turkish, DrawingTool::Callout) => "Açıklama Balonu",
+        (lang, tool) => foreign!(lang, drawing_tool_label, tool),
     }
 }
 
@@ -2933,6 +3106,7 @@ pub fn drawing_group_name(lang: Language, group: usize) -> &'static str {
         Language::Turkish => {
             ["Çizgiler", "Fibonacci", "Şekiller", "Fırçalar", "Metin", "Tahmin ve Ölçüm"]
         }
+        lang => return foreign!(lang, drawing_group_name, group),
     };
     names[group]
 }
@@ -2942,6 +3116,7 @@ pub fn drawing_note_default(lang: Language) -> &'static str {
     match lang {
         Language::English => "Text",
         Language::Turkish => "Metin",
+        lang => foreign!(lang, drawing_note_default),
     }
 }
 
@@ -2949,6 +3124,7 @@ pub fn drawing_lock_tool_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Stay in Drawing Mode (Lock Tool)",
         Language::Turkish => "Çizim Modunda Kal (Aracı Kilitle)",
+        lang => foreign!(lang, drawing_lock_tool_hover),
     }
 }
 
@@ -2959,6 +3135,7 @@ pub fn drawing_toggle_all_hover(lang: Language, currently_shown: bool) -> &'stat
         (Language::English, false) => "Show All Drawings",
         (Language::Turkish, true) => "Tüm Çizimleri Gizle",
         (Language::Turkish, false) => "Tüm Çizimleri Göster",
+        (lang, shown) => foreign!(lang, drawing_toggle_all_hover, shown),
     }
 }
 
@@ -2967,6 +3144,7 @@ pub fn drawing_remove_selected_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Remove Selected Drawing (Del)",
         Language::Turkish => "Seçili Çizimi Kaldır (Del)",
+        lang => foreign!(lang, drawing_remove_selected_hover),
     }
 }
 
@@ -2975,6 +3153,7 @@ pub fn drawing_remove_all_hover(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("Remove All Drawings ({count})"),
         Language::Turkish => format!("Tüm Çizimleri Kaldır ({count})"),
+        lang => foreign!(lang, drawing_remove_all_hover, count),
     }
 }
 
@@ -2985,6 +3164,7 @@ pub fn drawing_magnifier_hover(lang: Language, currently_on: bool) -> &'static s
         (Language::English, false) => "Show Magnifier (lower timeframe detail near cursor)",
         (Language::Turkish, true) => "Büyüteci Gizle",
         (Language::Turkish, false) => "Büyüteci Göster (imlecin yakınında alt zaman dilimi detayı)",
+        (lang, on) => foreign!(lang, drawing_magnifier_hover, on),
     }
 }
 
@@ -2995,6 +3175,7 @@ pub fn drawing_magnet_hover(lang: Language, currently_on: bool) -> &'static str 
         (Language::English, false) => "Magnet Mode: OFF (hold Ctrl to snap to candle OHLC)",
         (Language::Turkish, true) => "Mıknatıs Modu: AÇIK (OHLC'ye yapış — kapatmak için Ctrl basılı tut)",
         (Language::Turkish, false) => "Mıknatıs Modu: KAPALI (OHLC'ye yapışmak için Ctrl basılı tut)",
+        (lang, on) => foreign!(lang, drawing_magnet_hover, on),
     }
 }
 
@@ -3004,6 +3185,7 @@ pub fn transparency_hover(lang: Language, currently_on: bool) -> &'static str {
         (Language::English, false) => "Transparency: OFF (right-click for options)",
         (Language::Turkish, true) => "Saydamlık: AÇIK (seçenekler için sağ tık)",
         (Language::Turkish, false) => "Saydamlık: KAPALI (seçenekler için sağ tık)",
+        (lang, on) => foreign!(lang, transparency_hover, on),
     }
 }
 
@@ -3012,6 +3194,7 @@ pub fn transparency_menu_labels(lang: Language) -> [&'static str; 3] {
     match lang {
         Language::English => ["Transparency (on top)", "Opacity", "Click-Through (Ctrl+Shift+F12)"],
         Language::Turkish => ["Saydamlık (üstte)", "Opaklık", "Tıklama Geçişi (Ctrl+Shift+F12)"],
+        lang => foreign!(lang, transparency_menu_labels),
     }
 }
 
@@ -3022,6 +3205,7 @@ pub fn chart_search_ticker_hint(lang: Language) -> &'static str {
     match lang {
         Language::English => "Search ticker...",
         Language::Turkish => "Sembol ara...",
+        lang => foreign!(lang, chart_search_ticker_hint),
     }
 }
 
@@ -3030,6 +3214,7 @@ pub fn chart_add_alarm_hint(lang: Language) -> &'static str {
     match lang {
         Language::English => "Add Alarm",
         Language::Turkish => "Alarm Ekle",
+        lang => foreign!(lang, chart_add_alarm_hint),
     }
 }
 
@@ -3040,6 +3225,7 @@ pub fn chart_set_stop_tag(lang: Language, is_tp: bool) -> &'static str {
         (Language::English, false) => "SET SL",
         (Language::Turkish, true) => "TP AYARLA",
         (Language::Turkish, false) => "SL AYARLA",
+        (lang, is_tp) => foreign!(lang, chart_set_stop_tag, is_tp),
     }
 }
 
@@ -3048,6 +3234,7 @@ pub fn chart_loading_history_badge(lang: Language) -> &'static str {
     match lang {
         Language::English => "[Loading history...]",
         Language::Turkish => "[Geçmiş yükleniyor...]",
+        lang => foreign!(lang, chart_loading_history_badge),
     }
 }
 
@@ -3056,6 +3243,7 @@ pub fn chart_close_section_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Close chart section",
         Language::Turkish => "Grafik bölümünü kapat",
+        lang => foreign!(lang, chart_close_section_hover),
     }
 }
 
@@ -3064,6 +3252,7 @@ pub fn quick_order_open_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Quick Order",
         Language::Turkish => "Hızlı Emir",
+        lang => foreign!(lang, quick_order_open_hover),
     }
 }
 
@@ -3071,6 +3260,7 @@ pub fn quick_order_close_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Collapse Quick Order",
         Language::Turkish => "Hızlı Emri daralt",
+        lang => foreign!(lang, quick_order_close_hover),
     }
 }
 
@@ -3078,6 +3268,7 @@ pub fn quick_order_lots_hover(lang: Language) -> &'static str {
     match lang {
         Language::English => "Lot size (drag or type)",
         Language::Turkish => "Lot miktarı (sürükleyin veya yazın)",
+        lang => foreign!(lang, quick_order_lots_hover),
     }
 }
 
@@ -3085,6 +3276,7 @@ pub fn quick_order_sell(lang: Language) -> &'static str {
     match lang {
         Language::English => "SELL",
         Language::Turkish => "SAT",
+        lang => foreign!(lang, quick_order_sell),
     }
 }
 
@@ -3092,6 +3284,7 @@ pub fn quick_order_buy(lang: Language) -> &'static str {
     match lang {
         Language::English => "BUY",
         Language::Turkish => "AL",
+        lang => foreign!(lang, quick_order_buy),
     }
 }
 
@@ -3099,6 +3292,7 @@ pub fn chart_retry_load_btn(lang: Language) -> &'static str {
     match lang {
         Language::English => "Retry Load",
         Language::Turkish => "Yeniden Dene",
+        lang => foreign!(lang, chart_retry_load_btn),
     }
 }
 
@@ -3111,6 +3305,7 @@ pub fn chart_waiting_for_candles(lang: Language, symbol: &str, timeframe: &str) 
         Language::Turkish => format!(
             "{symbol} ({timeframe}) mumları bekleniyor...\nMetaTrader 5'in çalıştığından emin olun."
         ),
+        lang => foreign!(lang, chart_waiting_for_candles, symbol, timeframe),
     }
 }
 
@@ -3123,6 +3318,7 @@ pub fn chart_timed_out_loading(lang: Language, symbol: &str, timeframe: &str) ->
         Language::Turkish => format!(
             "{symbol} ({timeframe}) mumları yüklenirken zaman aşımı oluştu.\nYeniden Dene'ye tıklayın veya MetaTrader 5'i kontrol edin."
         ),
+        lang => foreign!(lang, chart_timed_out_loading, symbol, timeframe),
     }
 }
 
@@ -3135,6 +3331,7 @@ pub fn chart_auto_pill_label(lang: Language) -> &'static str {
     match lang {
         Language::English => "AUTO",
         Language::Turkish => "OTO",
+        lang => foreign!(lang, chart_auto_pill_label),
     }
 }
 
@@ -3144,6 +3341,7 @@ pub fn chart_market_closed_label(lang: Language) -> &'static str {
     match lang {
         Language::English => "Closed",
         Language::Turkish => "Kapalı",
+        lang => foreign!(lang, chart_market_closed_label),
     }
 }
 
@@ -3152,6 +3350,7 @@ pub fn chart_magnifier_loading(lang: Language, timeframe: &str) -> String {
     match lang {
         Language::English => format!("Loading {timeframe}..."),
         Language::Turkish => format!("{timeframe} yükleniyor..."),
+        lang => foreign!(lang, chart_magnifier_loading, timeframe),
     }
 }
 
@@ -3160,6 +3359,7 @@ pub fn chart_magnifier_no_data(lang: Language, timeframe: &str) -> String {
     match lang {
         Language::English => format!("No {timeframe} data"),
         Language::Turkish => format!("{timeframe} verisi yok"),
+        lang => foreign!(lang, chart_magnifier_no_data, timeframe),
     }
 }
 
@@ -3170,6 +3370,7 @@ pub fn broadcast_lot_mode_label(lang: Language, same_lot: bool) -> &'static str 
         (Language::English, false) => "Proportional Equity",
         (Language::Turkish, true) => "Tümünde Aynı Lot",
         (Language::Turkish, false) => "Özkaynağa Oranlı",
+        (lang, same_lot) => foreign!(lang, broadcast_lot_mode_label, same_lot),
     }
 }
 
@@ -3250,6 +3451,17 @@ pub const TURKISH: Strings = Strings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn languages_are_listed_alphabetically_by_native_name() {
+        assert_eq!(
+            Language::ALL.map(Language::display_name),
+            [
+                "Deutsch", "English", "Español", "Français", "Hindi", "Italiano", "Português",
+                "Russian", "Türkçe", "Urdu",
+            ]
+        );
+    }
 
     #[test]
     fn terminal_display_label_masks_the_real_folder_derived_label() {
