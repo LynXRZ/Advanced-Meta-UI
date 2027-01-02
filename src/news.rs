@@ -411,10 +411,29 @@ pub fn parse_fxstreet(json: &str) -> Result<Vec<NewsItem>, String> {
     Ok(items)
 }
 
-/// Blocking download and parse; call from a background thread.
-pub fn fetch(source: NewsSource) -> Result<Vec<NewsItem>, String> {
-    let now = Utc::now();
-    let (from, to) = (now - Duration::days(3), now + Duration::days(7));
+fn curl_fetch(source: NewsSource, url: &str, origin: Option<&str>) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    // No --fail: the status code is appended to the body so 429 can be told apart.
+    cmd.args(["-sS", "-L", "--compressed", "--max-time", "30", "-A", "Mozilla/5.0", "-w", "\n%{http_code}"]);
+    if let Some(origin) = origin {
+        cmd.arg("-H").arg(format!("Origin: {origin}"));
+        cmd.arg("-H").arg(format!("Referer: {origin}/"));
+    }
+    cmd.arg(url);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output().map_err(|e| format!("cannot run curl: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    http_body(source, &stdout).map(str::to_string)
+}
+
+fn fetch_single(source: NewsSource, from: DateTime<Utc>, to: DateTime<Utc>) -> Result<Vec<NewsItem>, String> {
     let (url, origin) = match source {
         NewsSource::ForexFactory => ("https://nfs.faireconomy.media/ff_calendar_thisweek.json".to_string(), None),
         NewsSource::TradingView => (
@@ -434,30 +453,33 @@ pub fn fetch(source: NewsSource) -> Result<Vec<NewsItem>, String> {
             Some("https://www.fxstreet.com"),
         ),
     };
-    let mut cmd = std::process::Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-    // No --fail: the status code is appended to the body so 429 can be told apart.
-    cmd.args(["-sS", "-L", "--compressed", "--max-time", "30", "-A", "Mozilla/5.0", "-w", "\n%{http_code}"]);
-    if let Some(origin) = origin {
-        cmd.arg("-H").arg(format!("Origin: {origin}"));
-        cmd.arg("-H").arg(format!("Referer: {origin}/"));
-    }
-    cmd.arg(&url);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let out = cmd.output().map_err(|e| format!("cannot run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let body = http_body(source, &stdout)?;
+    let body = curl_fetch(source, &url, origin)?;
     match source {
-        NewsSource::ForexFactory => parse_forexfactory(body),
-        NewsSource::TradingView => parse_tradingview(body),
-        NewsSource::FxStreet => parse_fxstreet(body),
+        NewsSource::ForexFactory => parse_forexfactory(&body),
+        NewsSource::TradingView => parse_tradingview(&body),
+        NewsSource::FxStreet => parse_fxstreet(&body),
     }
+}
+
+/// Blocking download and parse; call from a background thread.
+pub fn fetch(source: NewsSource) -> Result<Vec<NewsItem>, String> {
+    let now = Utc::now();
+    let (from, to) = (now - Duration::days(3), now + Duration::days(7));
+    let mut items = fetch_single(source, from, to)?;
+    // ForexFactory's public JSON only covers the current Sunday–Friday week (and
+    // ff_calendar_nextweek.json returns 404). On Friday/weekends when no future
+    // events remain in thisweek, supplement upcoming days from TradingView/FXStreet.
+    let now_ts = now.timestamp();
+    if source == NewsSource::ForexFactory && !items.iter().any(|i| i.time > now_ts) {
+        let cutoff = items.iter().map(|i| i.time).max().unwrap_or(now_ts).max(now_ts);
+        let extra = fetch_single(NewsSource::TradingView, now, to)
+            .or_else(|_| fetch_single(NewsSource::FxStreet, now, to));
+        if let Ok(more) = extra {
+            items.extend(more.into_iter().filter(|i| i.time > cutoff));
+            items.sort_by_key(|i| (i.time, i.impact as u8));
+        }
+    }
+    Ok(items)
 }
 
 /// Splits curl's trailing `-w` status line off the body; non-2xx is an error.

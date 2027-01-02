@@ -66,8 +66,6 @@ pub struct CustomThemeConfig {
     pub crosshair_stroke: [u8; 4],
     pub bid_line: [u8; 4],
     pub line_series: [u8; 4],
-    pub ema20: [u8; 4],
-    pub ema50: [u8; 4],
 
     pub tab_active_bg: [u8; 4],
     pub tab_inactive_bg: [u8; 4],
@@ -112,8 +110,6 @@ impl CustomThemeConfig {
             crosshair_stroke: c32_to_rgba(p.crosshair_stroke),
             bid_line: c32_to_rgba(p.bid_line),
             line_series: c32_to_rgba(p.line_series),
-            ema20: c32_to_rgba(p.ema20),
-            ema50: c32_to_rgba(p.ema50),
             tab_active_bg: c32_to_rgba(p.tab_active_bg),
             tab_inactive_bg: c32_to_rgba(p.tab_inactive_bg),
             tab_active_fg: c32_to_rgba(p.tab_active_fg),
@@ -174,8 +170,6 @@ pub struct ThemePalette {
     pub down_wick: Color32,
     pub candle_border_width: f32,
     pub line_series: Color32,
-    pub ema20: Color32,
-    pub ema50: Color32,
     pub pending_order: Color32,
     pub pending_line_style: LineStyle,
     pub entry_buy_line: Color32,
@@ -243,8 +237,6 @@ impl ThemePalette {
         pal.crosshair_stroke = rgba_to_c32(custom.crosshair_stroke);
         pal.bid_line = rgba_to_c32(custom.bid_line);
         pal.line_series = rgba_to_c32(custom.line_series);
-        pal.ema20 = rgba_to_c32(custom.ema20);
-        pal.ema50 = rgba_to_c32(custom.ema50);
 
         pal.tab_active_bg = rgba_to_c32(custom.tab_active_bg);
         pal.tab_inactive_bg = rgba_to_c32(custom.tab_inactive_bg);
@@ -307,8 +299,6 @@ impl ThemePalette {
             down_wick: Color32::from_rgb(239, 68, 68),
             candle_border_width: 1.0,
             line_series: Color32::from_rgb(56, 189, 248),
-            ema20: Color32::from_rgb(56, 189, 248),
-            ema50: Color32::from_rgb(245, 158, 11),
             pending_order: Color32::from_rgb(168, 85, 247),
             pending_line_style: LineStyle::Dashed,
             entry_buy_line: Color32::from_rgb(34, 197, 94),
@@ -391,8 +381,6 @@ impl ThemePalette {
             down_wick: Color32::from_rgb(220, 38, 38),
             candle_border_width: 1.0,
             line_series: Color32::from_rgb(2, 132, 199),
-            ema20: Color32::from_rgb(2, 132, 199),
-            ema50: Color32::from_rgb(217, 119, 6),
             pending_order: Color32::from_rgb(147, 51, 234),
             pending_line_style: LineStyle::Dashed,
             entry_buy_line: Color32::from_rgb(22, 163, 74),
@@ -544,6 +532,122 @@ pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
     ctx.set_visuals_of(egui::Theme::Dark, build_visuals(AppTheme::Dark));
     ctx.set_visuals_of(egui::Theme::Light, build_visuals(AppTheme::Light));
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(sys_theme));
+}
+
+pub fn lerp_color32(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+impl ThemePalette {
+    pub fn lerp(a: &Self, b: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let c = |x: Color32, y: Color32| lerp_color32(x, y, t);
+        let base = if t >= 0.5 { *b } else { *a };
+        Self {
+            is_dark: base.is_dark,
+            panel_fill: c(a.panel_fill, b.panel_fill),
+            window_fill: c(a.window_fill, b.window_fill),
+            extreme_bg: c(a.extreme_bg, b.extreme_bg),
+            rail_fill: c(a.rail_fill, b.rail_fill),
+            widget_inactive_bg: c(a.widget_inactive_bg, b.widget_inactive_bg),
+            widget_hovered_bg: c(a.widget_hovered_bg, b.widget_hovered_bg),
+            widget_active_bg: c(a.widget_active_bg, b.widget_active_bg),
+            selection_bg: c(a.selection_bg, b.selection_bg),
+            selection_stroke: c(a.selection_stroke, b.selection_stroke),
+            accent: c(a.accent, b.accent),
+            chart_bg: c(a.chart_bg, b.chart_bg),
+            chart_border: c(a.chart_border, b.chart_border),
+            chart_grid: c(a.chart_grid, b.chart_grid),
+            axis_text: c(a.axis_text, b.axis_text),
+            empty_text: c(a.empty_text, b.empty_text),
+            hud_bg: c(a.hud_bg, b.hud_bg),
+            crosshair_stroke: c(a.crosshair_stroke, b.crosshair_stroke),
+            crosshair_badge_bg: c(a.crosshair_badge_bg, b.crosshair_badge_bg),
+            crosshair_badge_fg: c(a.crosshair_badge_fg, b.crosshair_badge_fg),
+            bid_line: c(a.bid_line, b.bid_line),
+            bid_badge_bg: c(a.bid_badge_bg, b.bid_badge_bg),
+            bid_badge_fg: c(a.bid_badge_fg, b.bid_badge_fg),
+            up_candle: c(a.up_candle, b.up_candle),
+            down_candle: c(a.down_candle, b.down_candle),
+            up_border: c(a.up_border, b.up_border),
+            down_border: c(a.down_border, b.down_border),
+            up_wick: c(a.up_wick, b.up_wick),
+            down_wick: c(a.down_wick, b.down_wick),
+            candle_border_width: a.candle_border_width + (b.candle_border_width - a.candle_border_width) * t,
+            line_series: c(a.line_series, b.line_series),
+            pending_order: c(a.pending_order, b.pending_order),
+            pending_line_style: base.pending_line_style,
+            entry_buy_line: c(a.entry_buy_line, b.entry_buy_line),
+            entry_sell_line: c(a.entry_sell_line, b.entry_sell_line),
+            entry_line_style: base.entry_line_style,
+            sl_line: c(a.sl_line, b.sl_line),
+            sl_line_style: base.sl_line_style,
+            tp_line: c(a.tp_line, b.tp_line),
+            tp_line_style: base.tp_line_style,
+            alarm_line: c(a.alarm_line, b.alarm_line),
+            alarm_line_style: base.alarm_line_style,
+            tab_active_bg: c(a.tab_active_bg, b.tab_active_bg),
+            tab_inactive_bg: c(a.tab_inactive_bg, b.tab_inactive_bg),
+            tab_active_fg: c(a.tab_active_fg, b.tab_active_fg),
+            tab_accent: c(a.tab_accent, b.tab_accent),
+            auto_pill_bg_on: c(a.auto_pill_bg_on, b.auto_pill_bg_on),
+            auto_pill_bg_off: c(a.auto_pill_bg_off, b.auto_pill_bg_off),
+            auto_pill_fg_on: c(a.auto_pill_fg_on, b.auto_pill_fg_on),
+            auto_pill_fg_off: c(a.auto_pill_fg_off, b.auto_pill_fg_off),
+            rail_btn_active_bg: c(a.rail_btn_active_bg, b.rail_btn_active_bg),
+            rail_btn_hover_bg: c(a.rail_btn_hover_bg, b.rail_btn_hover_bg),
+            rail_btn_active_fg: c(a.rail_btn_active_fg, b.rail_btn_active_fg),
+            rail_btn_hover_fg: c(a.rail_btn_hover_fg, b.rail_btn_hover_fg),
+            rail_btn_idle_fg: c(a.rail_btn_idle_fg, b.rail_btn_idle_fg),
+            rail_btn_disabled_fg: c(a.rail_btn_disabled_fg, b.rail_btn_disabled_fg),
+            rail_btn_active_border: c(a.rail_btn_active_border, b.rail_btn_active_border),
+            handle_fill: c(a.handle_fill, b.handle_fill),
+            splitter_hover: c(a.splitter_hover, b.splitter_hover),
+            splitter_drag: c(a.splitter_drag, b.splitter_drag),
+            ok_fg: c(a.ok_fg, b.ok_fg),
+            warn_fg: c(a.warn_fg, b.warn_fg),
+            err_fg: c(a.err_fg, b.err_fg),
+            muted_fg: c(a.muted_fg, b.muted_fg),
+        }
+    }
+}
+
+fn lerp_widget_visuals(
+    a: &egui::style::WidgetVisuals,
+    b: &egui::style::WidgetVisuals,
+    t: f32,
+) -> egui::style::WidgetVisuals {
+    let mut out = if t >= 0.5 { *b } else { *a };
+    out.bg_fill = lerp_color32(a.bg_fill, b.bg_fill, t);
+    out.weak_bg_fill = lerp_color32(a.weak_bg_fill, b.weak_bg_fill, t);
+    out.bg_stroke.color = lerp_color32(a.bg_stroke.color, b.bg_stroke.color, t);
+    out.fg_stroke.color = lerp_color32(a.fg_stroke.color, b.fg_stroke.color, t);
+    out
+}
+
+pub fn apply_blended_theme(ctx: &egui::Context, t: f32) {
+    let t = t.clamp(0.0, 1.0);
+    let a = build_visuals(AppTheme::Dark);
+    let b = build_visuals(AppTheme::Light);
+    let mut v = if t >= 0.5 { b.clone() } else { a.clone() };
+    v.panel_fill = lerp_color32(a.panel_fill, b.panel_fill, t);
+    v.window_fill = lerp_color32(a.window_fill, b.window_fill, t);
+    v.extreme_bg_color = lerp_color32(a.extreme_bg_color, b.extreme_bg_color, t);
+    v.faint_bg_color = lerp_color32(a.faint_bg_color, b.faint_bg_color, t);
+    v.window_stroke.color = lerp_color32(a.window_stroke.color, b.window_stroke.color, t);
+    v.selection.bg_fill = lerp_color32(a.selection.bg_fill, b.selection.bg_fill, t);
+    v.selection.stroke.color = lerp_color32(a.selection.stroke.color, b.selection.stroke.color, t);
+    v.widgets.noninteractive = lerp_widget_visuals(&a.widgets.noninteractive, &b.widgets.noninteractive, t);
+    v.widgets.inactive = lerp_widget_visuals(&a.widgets.inactive, &b.widgets.inactive, t);
+    v.widgets.hovered = lerp_widget_visuals(&a.widgets.hovered, &b.widgets.hovered, t);
+    v.widgets.active = lerp_widget_visuals(&a.widgets.active, &b.widgets.active, t);
+    v.widgets.open = lerp_widget_visuals(&a.widgets.open, &b.widgets.open, t);
+    if let (Some(oa), Some(ob)) = (a.override_text_color, b.override_text_color) {
+        v.override_text_color = Some(lerp_color32(oa, ob, t));
+    }
+    ctx.set_visuals(v);
 }
 
 #[cfg(target_os = "windows")]

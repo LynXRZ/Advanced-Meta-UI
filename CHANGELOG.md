@@ -1,5 +1,23 @@
 # Changelog
 
+## [v0.2.2] - 2027-01-02
+
+### Added
+- **Setup Tool Extra Options (Multiple TPs & Cluster Entry)**: Added a tabbed **Extra Options** switch for **Multiple TPs** (including TP1–TP5 with adjustable per-target lot sizes, percentage readouts, and 3D thumbwheels) and **Cluster Entry** (multiple entry levels between Entry and SL sharing one TP), fully wired to Multi Accounts and Guardian.
+- **Notification & Alarm Placement**: Added a 6-position placement picker (4 corners + 2 centers, defaulting to Top Center) with an interactive window diagram in both the Alarms drawer and **Settings -> General**.
+- **Ctrl+Drag Multi-Drawing Selection & Alarm Notes**: Added `Ctrl + Drag` box selection to select, move, or delete multiple drawings at once (including Brush/Highlighter), plus inline editable notes on alarm cards.
+- **Bottom-Bar Clock & DST Timezone**: Added a clickable clock and timezone selector on the bottom status bar with automatic DST-aware offset updates.
+- **Windows Installers**: Added Inno Setup (`.exe`) and WiX (`.msi`) installer configurations with `build-setup.bat`.
+
+### Changed
+- **UI, Theme & Animations**: Set default font to `Segoe UI 13 px`; moved the Dark/Light mode switch to **Settings -> Themes** with smooth transitions; removed legacy EMA 20/50 color options; matched left/right rail sizes with larger icons; added smooth slide animations for the right drawer and Toolbox (instant manual resize); compacted Alarm cards to 2 lines with clickable `I`/`II`/`III` priority boxes synced to priority sounds.
+- **Setup Tool R-Multiple & Controls**: Post-execution SL moves now update SL `R` relative to the initial setup reference without shifting TP `R` (also across Multi Accounts); added 3D thumbwheels and SVG close icons across adjustable inputs.
+- **Tabs & Broker Switching**: Adding a tab via `+` opens symbol search and assigns the chosen symbol; multi-chart layouts duplicate the first chart's symbol; switching brokers automatically updates chart symbols to the matched broker symbol; per-chart `auto_price_scale` now persists across restarts.
+- **FX Sessions & News**: Grayed out FX Sessions when the market is closed and added TradingView/FXStreet future-news support.
+
+### Fixed
+- **UX, Tray & Layout**: Removed raw MT5 retcode numbers from user notifications; system tray Exit confirmation now brings the window to the foreground; fixed Toolbox grid divider lines, right drawer animation/Alarms panel overflow, and removed hit-count lines from the right Alarms drawer (kept in Toolbox Alarms).
+
 ## [v0.2.1-Beta] - 2026-12-31
 
 ### Added

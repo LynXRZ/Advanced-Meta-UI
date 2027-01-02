@@ -24,6 +24,7 @@ pub(super) struct PaneRenderShared<'a> {
     pub(super) symbol_specs: &'a HashMap<String, super::SymbolSpecCached>,
     pub(super) positions: &'a [PositionItem],
     pub(super) orders: &'a [OrderItem],
+    pub(super) initial_risk_by_ticket: &'a HashMap<u64, f64>,
     pub(super) history_deals: &'a [HistoryDealItem],
     pub(super) alerts: &'a [PriceAlert],
     pub(super) hovered_alarm_id: Option<u64>,
@@ -138,7 +139,7 @@ impl AdvancedMetaApp {
         let mut magnifier_turned_on = false;
         egui::Panel::left("left_drawing_toolbar")
             .resizable(false)
-            .exact_size(48.0)
+            .exact_size(40.0)
             .frame(
                 egui::Frame::side_top_panel(ui.style())
                     .fill(pal.rail_fill)
@@ -233,7 +234,7 @@ impl AdvancedMetaApp {
         let ctx = ui.ctx().clone();
         let anim_id = egui::Id::unique("left_drawing_overlay_anim");
 
-        const OVERLAY_W: f32 = 48.0;
+        const OVERLAY_W: f32 = 40.0;
         const EDGE_TRIGGER_PX: f32 = 3.0;
         let full_rect = ui.available_rect_before_wrap();
         let overlay_rect = egui::Rect::from_min_max(
@@ -631,7 +632,7 @@ impl AdvancedMetaApp {
         } else if let Some(idx) = switch_to {
             self.switch_chart_tab(idx);
         } else if add_new {
-            self.add_chart_tab();
+            self.symbol_search = Some(super::symbol_search::SymbolSearch::for_new_tab());
         }
     }
 
@@ -913,6 +914,12 @@ impl AdvancedMetaApp {
         }
 
         let active_idx = self.active_pane.min(panes_len - 1);
+        let viewed_acct_key = self.selected_terminal.to_ascii_lowercase();
+        let initial_risk_for_viewed: HashMap<u64, f64> = self
+            .initial_risk_by_account_ticket
+            .iter()
+            .filter_map(|((k, t), &d)| (k == &viewed_acct_key).then_some((*t, d)))
+            .collect();
         let mt5_connected = self.mt5_connected;
         let server_now_sec = self.current_server_now_sec();
         let shared = PaneRenderShared {
@@ -920,6 +927,7 @@ impl AdvancedMetaApp {
             symbol_specs: &symbol_specs,
             positions: &self.positions,
             orders: &self.orders,
+            initial_risk_by_ticket: &initial_risk_for_viewed,
             history_deals: &self.history_deals,
             alerts: &self.alerts,
             hovered_alarm_id: self.hovered_alarm_id,
@@ -1752,6 +1760,7 @@ fn render_chart_pane_cell(
                                 server_offset: shared.server_offset,
                                 positions: shared.positions,
                                 orders: shared.orders,
+                                initial_risk_by_ticket: shared.initial_risk_by_ticket,
                                 history_deals: shared.history_deals,
                                 alerts: shared.alerts,
                                 hovered_alarm_id: shared.hovered_alarm_id,

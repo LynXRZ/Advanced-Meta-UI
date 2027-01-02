@@ -19,7 +19,8 @@ use super::geometry::{
 };
 use super::hit_test::{commit_trade_drag, find_hovered_alarm_line};
 use super::trade_lines::{
-    candles_reach_right, compute_r_multiple, draw_side_pill_segments, format_order_line_label,
+    candles_reach_right, compute_r_multiple_with_ref, draw_side_pill_segments,
+    format_order_line_label,
     format_position_line_segments, format_stop_line_label, LabelSide, TradeLineSpec,
 };
 use super::{
@@ -298,15 +299,19 @@ pub fn render_chart(
         {
             state.drawings.select_tool(DrawingTool::Cursor);
         } else {
-            state.drawings.selected_id = None;
+            state.drawings.clear_selection();
         }
         state.drawings.active_drag = None;
+        state.drawings.active_multi_drag.clear();
+        state.drawings.selection_box = None;
         state.trade_drag = None;
         state.alarm_drag = None;
-        if state.drag_mode == DragMode::Drawing {
+        if matches!(state.drag_mode, DragMode::Drawing | DragMode::SelectionBox) {
             state.drag_mode = DragMode::None;
         }
-    } else if del_pressed && state.drawings.selected_id.is_some() {
+    } else if del_pressed
+        && (state.drawings.selected_id.is_some() || !state.drawings.selected_ids.is_empty())
+    {
         state.drawings.delete_selected_or_clear(params.symbol);
     }
 
@@ -448,7 +453,13 @@ pub fn render_chart(
                 let tool = state.drawings.active_tool;
                 match tool {
                     DrawingTool::Cursor => {
-                        state.drawings.selected_id = hovered_drawing.map(|(id, _)| id);
+                        if ctrl_held {
+                            if let Some((id, _)) = hovered_drawing {
+                                state.drawings.toggle_selection(id);
+                            }
+                        } else {
+                            state.drawings.set_single_selection(hovered_drawing.map(|(id, _)| id));
+                        }
                         if state.drawings.measure.as_ref().is_some_and(|m| !m.active) {
                             state.drawings.measure = None;
                         }
@@ -616,6 +627,8 @@ pub fn render_chart(
                                     split_entries: 1,
                                     ladder_from_price,
                                     order_type,
+                                    extra_mode: crate::drawings::SetupExtraMode::None,
+                                    extra_entries: Vec::new(),
                                 },
                             ),
                         );
@@ -804,7 +817,26 @@ pub fn render_chart(
                         .map(|d| d.geometry.clone())
                     {
                         state.drag_mode = DragMode::Drawing;
-                        state.drawings.selected_id = Some(id);
+                        if !state.drawings.is_selected(id) {
+                            if ctrl_held {
+                                state.drawings.toggle_selection(id);
+                            } else {
+                                state.drawings.set_single_selection(Some(id));
+                            }
+                        }
+                        state.drawings.active_multi_drag.clear();
+                        if handle == crate::drawings::DrawingHandle::Body
+                            && state.drawings.selected_ids.len() > 1
+                        {
+                            let multi: Vec<(u64, DrawingGeometry)> = state
+                                .drawings
+                                .drawings_for(params.symbol)
+                                .iter()
+                                .filter(|d| state.drawings.is_selected(d.id))
+                                .map(|d| (d.id, d.geometry.clone()))
+                                .collect();
+                            state.drawings.active_multi_drag = multi;
+                        }
                         state.drawings.active_drag = Some(DrawingDragState {
                             id,
                             handle,
@@ -816,11 +848,19 @@ pub fn render_chart(
                     }
                     state.trade_drag = None;
                     state.alarm_drag = None;
+                } else if ctrl_held && state.drawings.active_tool == DrawingTool::Cursor {
+                    state.drag_mode = DragMode::SelectionBox;
+                    state.drawings.selection_box = Some((p, p));
+                    state.trade_drag = None;
+                    state.alarm_drag = None;
+                    state.drawings.active_drag = None;
+                    state.drawings.active_multi_drag.clear();
                 } else {
                     state.drag_mode = DragMode::Plot;
                     state.trade_drag = None;
                     state.alarm_drag = None;
                     state.drawings.active_drag = None;
+                    state.drawings.active_multi_drag.clear();
                 }
             } else {
                 state.drag_mode = DragMode::None;
@@ -851,6 +891,31 @@ pub fn render_chart(
                 out.move_alert = Some((ad.alert_id, p));
             }
         }
+        if state.drag_mode == DragMode::SelectionBox {
+            if let (Some((a, b)), Some(xf)) = (state.drawings.selection_box.take(), prev_xf.as_ref()) {
+                let box_rect = Rect::from_two_pos(a, b);
+                if box_rect.width() >= 4.0 || box_rect.height() >= 4.0 {
+                    let vis = state
+                        .drawings
+                        .visible_drawings_for_tf(params.symbol, params.timeframe);
+                    let mut hit_ids = Vec::new();
+                    for d in vis {
+                        if crate::drawings::drawing_intersects_rect(&d.geometry, xf, box_rect) {
+                            hit_ids.push(d.id);
+                        }
+                    }
+                    state.drawings.clear_selection();
+                    for id in hit_ids {
+                        state.drawings.selected_ids.insert(id);
+                        if state.drawings.selected_id.is_none() {
+                            state.drawings.selected_id = Some(id);
+                        }
+                    }
+                }
+            }
+            state.drag_mode = DragMode::None;
+        }
+        state.drawings.active_multi_drag.clear();
         if state.drag_mode == DragMode::Drawing {
             if let Some(xf) = prev_xf.as_ref() {
                 let mut completed_drawing: Option<ChartDrawing> = None;
@@ -983,6 +1048,7 @@ pub fn render_chart(
             | DragMode::TradeLine
             | DragMode::AlarmLine
             | DragMode::Drawing
+            | DragMode::SelectionBox
             | DragMode::None => {}
         }
     }
@@ -1001,6 +1067,14 @@ pub fn render_chart(
 
     if !chord && response.clicked() && hover_pos.is_some_and(|p| corner_rect.contains(p)) {
         state.auto_price_scale = !state.auto_price_scale;
+        if !state.auto_price_scale
+            && state.last_max_price > state.last_min_price
+            && state.last_min_price.is_finite()
+            && state.last_max_price.is_finite()
+        {
+            state.manual_min_price = state.last_min_price;
+            state.manual_max_price = state.last_max_price;
+        }
     }
 
     if let Some(pos) = hover_pos {
@@ -1287,9 +1361,14 @@ pub fn render_chart(
             || !state.manual_max_price.is_finite()
             || state.manual_max_price <= state.manual_min_price)
     {
-        state.auto_price_scale = true;
-        state.manual_min_price = auto_min_p;
-        state.manual_max_price = auto_max_p;
+        if auto_max_p > auto_min_p && auto_min_p.is_finite() && auto_max_p.is_finite() {
+            state.manual_min_price = auto_min_p;
+            state.manual_max_price = auto_max_p;
+        } else {
+            state.auto_price_scale = true;
+            state.manual_min_price = auto_min_p;
+            state.manual_max_price = auto_max_p;
+        }
     }
 
     let (min_p, max_p) = if state.auto_price_scale {
@@ -1346,6 +1425,11 @@ pub fn render_chart(
         );
         let pt = cur_xf.pos_to_chart_point_snapped(clamped, params.digits, magnet_mode);
 
+        if state.drag_mode == DragMode::SelectionBox && response.dragged() {
+            if let Some((start_pos, _)) = state.drawings.selection_box {
+                state.drawings.selection_box = Some((start_pos, clamped));
+            }
+        }
         if state.drag_mode == DragMode::Drawing && response.dragged() {
             if let Some(drag) = state.drawings.active_drag.as_ref() {
                 let drag_pt = if shift_held {
@@ -1388,7 +1472,21 @@ pub fn render_chart(
                     _ => drag_pt,
                 };
                 if let Some(list) = state.drawings.drawings_by_symbol.get_mut(params.symbol) {
-                    if let Some(item) = list.iter_mut().find(|d| d.id == drag.id) {
+                    if !state.drawings.active_multi_drag.is_empty()
+                        && drag.handle == crate::drawings::DrawingHandle::Body
+                    {
+                        for (did, orig) in &state.drawings.active_multi_drag {
+                            if let Some(item) = list.iter_mut().find(|d| d.id == *did) {
+                                apply_drawing_drag(
+                                    &mut item.geometry,
+                                    orig,
+                                    crate::drawings::DrawingHandle::Body,
+                                    drag.start_pointer,
+                                    drag_pt,
+                                );
+                            }
+                        }
+                    } else if let Some(item) = list.iter_mut().find(|d| d.id == drag.id) {
                         apply_drawing_drag(
                             &mut item.geometry,
                             &drag.original,
@@ -1532,8 +1630,6 @@ pub fn render_chart(
 
     draw::draw_ema_overlays(
         &plot_painter,
-        None,
-        None,
         state
             .indicator_cache
             .as_ref()
@@ -1542,7 +1638,6 @@ pub fn render_chart(
         end_idx,
         bar_x,
         price_to_y,
-        &pal,
     );
     if osc_total_h > 4.0 {
         painter.line_segment(
@@ -1618,6 +1713,21 @@ pub fn render_chart(
             server_offset: params.server_offset,
         }),
     );
+
+    if let Some((a, b)) = state.drawings.selection_box {
+        let sel_rect = Rect::from_two_pos(a, b);
+        plot_painter.rect_filled(
+            sel_rect,
+            2.0,
+            pal.accent.gamma_multiply(0.14),
+        );
+        plot_painter.rect_stroke(
+            sel_rect,
+            2.0,
+            Stroke::new(1.0, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     if magnet_mode
         && (state.drawings.active_tool != DrawingTool::Cursor || state.drag_mode == DragMode::Drawing)
@@ -1873,18 +1983,15 @@ pub fn render_chart(
                                 spec.live_profit,
                             );
                             let pnl_badge = format_pnl_badge(pnl, params.hide_sensitive_info);
-                            let r_prefix = if is_tp {
-                                compute_r_multiple(
-                                    spec.open_price,
-                                    spec.sl_price,
-                                    spec.is_buy,
-                                    td.preview_price,
-                                )
-                                .map(|r| format!("{r:+.2}R "))
-                                .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
+                            let r_prefix = compute_r_multiple_with_ref(
+                                spec.open_price,
+                                spec.sl_price,
+                                spec.ref_risk_dist,
+                                spec.is_buy,
+                                td.preview_price,
+                            )
+                            .map(|r| format!("{r:+.2}R "))
+                            .unwrap_or_default();
                             draw_tagged_line(
                                 td.preview_price,
                                 preview_color,
@@ -1956,10 +2063,23 @@ pub fn render_chart(
                 }
             };
 
+        let mut active_tickets = std::collections::HashSet::new();
         for pos in params.positions {
             if pos.symbol != params.symbol {
                 continue;
             }
+            active_tickets.insert(pos.ticket);
+            if pos.sl > 0.0 {
+                let d = (pos.open_price - pos.sl).abs();
+                if d > 1e-12 {
+                    state.initial_risk_by_ticket.entry(pos.ticket).or_insert(d);
+                }
+            }
+            let ref_risk_dist = params
+                .initial_risk_by_ticket
+                .get(&pos.ticket)
+                .copied()
+                .or_else(|| state.initial_risk_by_ticket.get(&pos.ticket).copied());
             let active_drag = state.trade_drag.filter(|td| !td.is_order && td.ticket == pos.ticket);
             let hovered = hovered_trade_line.filter(|td| !td.is_order && td.ticket == pos.ticket);
 
@@ -1968,6 +2088,7 @@ pub fn render_chart(
             let entry_thick = if trade_hovered { 2.0 } else { 1.0 };
             let pos_segments = format_position_line_segments(
                 pos,
+                ref_risk_dist,
                 params.hide_sensitive_info,
                 c,
                 pal.ok_fg,
@@ -1999,6 +2120,7 @@ pub fn render_chart(
             let spec = TradeLineSpec {
                 open_price: pos.open_price,
                 sl_price: pos.sl,
+                ref_risk_dist,
                 is_buy: pos.side.eq_ignore_ascii_case("BUY"),
                 volume: pos.volume,
                 tick_value: pos.tick_value,
@@ -2012,6 +2134,18 @@ pub fn render_chart(
             if ord.symbol != params.symbol {
                 continue;
             }
+            active_tickets.insert(ord.ticket);
+            if ord.sl > 0.0 {
+                let d = (ord.price - ord.sl).abs();
+                if d > 1e-12 {
+                    state.initial_risk_by_ticket.entry(ord.ticket).or_insert(d);
+                }
+            }
+            let ref_risk_dist = params
+                .initial_risk_by_ticket
+                .get(&ord.ticket)
+                .copied()
+                .or_else(|| state.initial_risk_by_ticket.get(&ord.ticket).copied());
             let active_drag = state.trade_drag.filter(|td| td.is_order && td.ticket == ord.ticket);
             let hovered = hovered_trade_line.filter(|td| td.is_order && td.ticket == ord.ticket);
             let trade_hovered = hovered.is_some();
@@ -2043,6 +2177,7 @@ pub fn render_chart(
             let spec = TradeLineSpec {
                 open_price: ord.price,
                 sl_price: ord.sl,
+                ref_risk_dist,
                 is_buy: ord.order_type.to_uppercase().contains("BUY"),
                 volume: ord.volume,
                 tick_value: ord.tick_value,
@@ -2052,6 +2187,7 @@ pub fn render_chart(
             };
             draw_stops_and_preview(ord.ticket, true, ord.sl, ord.tp, spec, active_drag, hovered, &mut next_pill_hits);
         }
+        state.initial_risk_by_ticket.retain(|t, _| active_tickets.contains(t));
     }
     state.trade_pill_hits = next_pill_hits;
 

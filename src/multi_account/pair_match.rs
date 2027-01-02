@@ -161,6 +161,61 @@ pub fn resolve_pair_match_for_accounts(
     }
 }
 
+/// Resolves `sym` onto `dst_exe` (`dst_login`) using `saved` pair matches.
+/// Prefers an explicit `(src_exe, src_login) -> (dst_exe, dst_login)` match when `src_exe`
+/// is known, and otherwise falls back to any verified match targeting `(dst_exe, dst_login)`
+/// whose other-broker symbol equals `sym` and whose target symbol exists in `dst_available`.
+pub fn resolve_pair_match_for_target(
+    saved: &[SavedPairMatch],
+    src_exe: Option<&str>,
+    src_login: i64,
+    dst_exe: &str,
+    dst_login: i64,
+    sym: &str,
+    dst_available: &[String],
+) -> Option<String> {
+    if let Some(se) = src_exe.filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(dst_exe)) {
+        if let Some(found) =
+            resolve_pair_match_for_accounts(saved, se, src_login, dst_exe, dst_login, sym, dst_available)
+        {
+            return Some(found);
+        }
+    }
+    if dst_exe.is_empty() {
+        return None;
+    }
+    let candidate = saved.iter().find_map(|m| {
+        if !m.verification_hash.is_empty()
+            && m.account_a > 0
+            && m.account_b > 0
+            && !is_pair_match_verified(m, m.account_a, m.account_b)
+        {
+            return None;
+        }
+        if m.exe_b.eq_ignore_ascii_case(dst_exe)
+            && (dst_login <= 0 || m.account_b <= 0 || m.account_b == dst_login)
+            && m.sym_a.eq_ignore_ascii_case(sym)
+        {
+            Some(m.sym_b.clone())
+        } else if m.exe_a.eq_ignore_ascii_case(dst_exe)
+            && (dst_login <= 0 || m.account_a <= 0 || m.account_a == dst_login)
+            && m.sym_b.eq_ignore_ascii_case(sym)
+        {
+            Some(m.sym_a.clone())
+        } else {
+            None
+        }
+    })?;
+    if dst_available.is_empty() {
+        Some(candidate)
+    } else {
+        dst_available
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(&candidate))
+            .cloned()
+    }
+}
+
 pub fn compute_bar_similarity(bars_a: &[BarItem], bars_b: &[BarItem]) -> Option<f32> {
     let map_b: HashMap<i64, f64> = bars_b
         .iter()

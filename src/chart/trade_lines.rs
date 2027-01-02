@@ -8,6 +8,7 @@ use super::geometry::fmt_price;
 pub(crate) struct TradeLineSpec {
     pub(crate) open_price: f64,
     pub(crate) sl_price: f64,
+    pub(crate) ref_risk_dist: Option<f64>,
     pub(crate) is_buy: bool,
     pub(crate) volume: f64,
     pub(crate) tick_value: f64,
@@ -16,16 +17,25 @@ pub(crate) struct TradeLineSpec {
     pub(crate) live_profit: Option<f64>,
 }
 
-pub(crate) fn compute_r_multiple(
+pub(crate) fn compute_r_multiple_with_ref(
     open_price: f64,
     sl_price: f64,
+    ref_risk_dist: Option<f64>,
     is_buy: bool,
     target_price: f64,
 ) -> Option<f64> {
-    if sl_price <= 0.0 || !sl_price.is_finite() || !open_price.is_finite() || !target_price.is_finite() {
+    if !open_price.is_finite() || !target_price.is_finite() {
         return None;
     }
-    let risk_dist = (open_price - sl_price).abs();
+    let risk_dist = match ref_risk_dist.filter(|&r| r > 1e-12 && r.is_finite()) {
+        Some(r) => r,
+        None => {
+            if sl_price <= 0.0 || !sl_price.is_finite() {
+                return None;
+            }
+            (open_price - sl_price).abs()
+        }
+    };
     if risk_dist <= 1e-12 {
         return None;
     }
@@ -36,6 +46,15 @@ pub(crate) fn compute_r_multiple(
     };
     let r = signed_move / risk_dist;
     r.is_finite().then_some(r)
+}
+
+pub(crate) fn compute_r_multiple(
+    open_price: f64,
+    sl_price: f64,
+    is_buy: bool,
+    target_price: f64,
+) -> Option<f64> {
+    compute_r_multiple_with_ref(open_price, sl_price, None, is_buy, target_price)
 }
 
 pub(crate) fn format_stop_line_label(
@@ -57,9 +76,15 @@ pub(crate) fn format_stop_line_label(
         spec.live_profit,
     );
     let badge = format_pnl_badge(pnl, hide_sensitive);
-    let r_prefix = compute_r_multiple(spec.open_price, spec.sl_price, spec.is_buy, target_price)
-        .map(|r| format!("{r:+.2}R "))
-        .unwrap_or_default();
+    let r_prefix = compute_r_multiple_with_ref(
+        spec.open_price,
+        spec.sl_price,
+        spec.ref_risk_dist,
+        spec.is_buy,
+        target_price,
+    )
+    .map(|r| format!("{r:+.2}R "))
+    .unwrap_or_default();
     if preview {
         format!("{r_prefix}{kind} -> {}{badge}", fmt_price(target_price, digits))
     } else {
@@ -69,15 +94,22 @@ pub(crate) fn format_stop_line_label(
 
 pub(crate) fn format_position_line_segments(
     pos: &PositionItem,
+    ref_risk_dist: Option<f64>,
     hide_sensitive: bool,
     side_col: Color32,
     profit_col: Color32,
     loss_col: Color32,
 ) -> Vec<(String, Color32)> {
     let is_buy = pos.side.eq_ignore_ascii_case("BUY");
-    let r_suffix = compute_r_multiple(pos.open_price, pos.sl, is_buy, pos.current_price)
-        .map(|r| format!(" | {r:+.2}R"))
-        .unwrap_or_default();
+    let r_suffix = compute_r_multiple_with_ref(
+        pos.open_price,
+        pos.sl,
+        ref_risk_dist,
+        is_buy,
+        pos.current_price,
+    )
+    .map(|r| format!(" | {r:+.2}R"))
+    .unwrap_or_default();
     if hide_sensitive {
         vec![
             (format!("{} •••• ", pos.side), side_col),

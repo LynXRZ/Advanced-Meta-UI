@@ -403,14 +403,11 @@ pub(crate) fn draw_price_series_micro<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
 
 pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
     plot_painter: &egui::Painter,
-    ema20: Option<&[Option<f64>]>,
-    ema50: Option<&[Option<f64>]>,
     custom: &[(Vec<Option<f64>>, Color32, f32)],
     start_idx: usize,
     end_idx: usize,
     bar_x: FX,
     price_to_y: FY,
-    pal: &ThemePalette,
 ) {
     let draw_line = |vals: &[Option<f64>], color: Color32, width: f32| {
         let slice = &vals[start_idx..end_idx];
@@ -438,12 +435,6 @@ pub(crate) fn draw_ema_overlays<FX: Fn(usize) -> f32, FY: Fn(f64) -> f32>(
             plot_painter.line(pts, Stroke::new(width, color));
         }
     };
-    if let Some(e20) = ema20 {
-        draw_line(e20, pal.ema20, 1.4);
-    }
-    if let Some(e50) = ema50 {
-        draw_line(e50, pal.ema50, 1.4);
-    }
     for (vals, color, width) in custom {
         draw_line(vals, *color, *width);
     }
@@ -565,7 +556,7 @@ pub(crate) fn draw_oscillator_panes<F: Fn(usize) -> f32>(
                 draw_poly(
                     &sub_painter,
                     &osc.secondary,
-                    pal.ema50,
+                    Color32::from_rgb(245, 158, 11),
                     (osc.line_width * 0.9).max(1.0),
                     &to_y,
                 );

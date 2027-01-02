@@ -838,6 +838,7 @@ impl AdvancedMetaApp {
             crate::multi_account::save_pair_matches(&self.saved_pair_matches);
             self.multi_bridge
                 .send(MultiCommand::SetPairMatches(self.saved_pair_matches.clone()));
+            self.worker.send(&crate::protocol::DriverCommand::ReloadPairMatches);
             self.pair_match_ui.saved_notice = Some(
                 lang.pick([
                     "Saved matches to pair_matches.json.",

@@ -284,7 +284,9 @@ pub fn sync_chart_dataset_state(
     // A symbol change needs a full reset (totally different price range), but a pure
     // timeframe change on the same symbol should not force the price axis back into
     // auto-scale mode if the user had set it manually.
-    let is_symbol_switch = state.last_dataset_symbol != symbol;
+    // Empty = first load of a pane restored from config, which must keep its saved view.
+    let is_symbol_switch =
+        !state.last_dataset_symbol.is_empty() && state.last_dataset_symbol != symbol;
     let default_shift = if state.chart_shift { -4.0 } else { 0.0 };
     if is_switch && bar_count > 0 {
         state.last_dataset_key = dataset_key;

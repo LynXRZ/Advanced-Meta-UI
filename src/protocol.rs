@@ -419,6 +419,7 @@ pub fn estimate_price_pnl(
 /// `risk_amount / n`). A single-entry setup is just this with a one-element slice.
 /// Returns `None` on invalid input (no entries, non-positive risk/tick_value/tick_size,
 /// or an entry sitting exactly on the stop price).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_split_entry_sizes(
     entry_prices: &[f64],
     sl_price: f64,
@@ -750,6 +751,7 @@ pub enum DriverCommand {
     SelectTerminal {
         path: String,
     },
+    ReloadPairMatches,
     SetBridgeMode {
         mode: BridgeMode,
     },

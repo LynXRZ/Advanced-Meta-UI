@@ -1313,9 +1313,17 @@ impl AdvancedMetaApp {
                 ui.monospace("••••");
             } else {
                 let mut val = self.guardian_config.daily_loss_mode.value();
-                if ui
-                    .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
-                    .changed()
+                if crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "guard_loss",
+                    &pal,
+                    &mut val,
+                    |v| egui::DragValue::new(v).speed(0.1).range(0.0..=1_000_000.0),
+                    0.5,
+                    0.0,
+                    1_000_000.0,
+                )
+                .changed()
                 {
                     let val = val.max(0.0);
                     self.guardian_config.daily_loss_mode = self.guardian_config.daily_loss_mode.with_value(val);
@@ -1357,9 +1365,17 @@ impl AdvancedMetaApp {
                 ui.monospace("••••");
             } else {
                 let mut val = self.guardian_config.daily_drawdown_mode.value();
-                if ui
-                    .add(egui::DragValue::new(&mut val).speed(0.1).range(0.0..=1_000_000.0))
-                    .changed()
+                if crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "guard_dd",
+                    &pal,
+                    &mut val,
+                    |v| egui::DragValue::new(v).speed(0.1).range(0.0..=1_000_000.0),
+                    0.5,
+                    0.0,
+                    1_000_000.0,
+                )
+                .changed()
                 {
                     let val = val.max(0.0);
                     self.guardian_config.daily_drawdown_mode =
@@ -1385,7 +1401,16 @@ impl AdvancedMetaApp {
         ui.checkbox(&mut self.guardian_config.cooldown_enabled, s.guardian.enabled_checkbox);
         ui.horizontal(|ui| {
             ui.label(s.guardian.minutes_label);
-            ui.add(egui::DragValue::new(&mut self.guardian_config.cooldown_minutes).range(1..=1440));
+            crate::ui_icons::drag_with_thumbwheel(
+                ui,
+                "guard_cooldown",
+                &pal,
+                &mut self.guardian_config.cooldown_minutes,
+                |v| egui::DragValue::new(v).range(1..=1440),
+                1.0,
+                1.0,
+                1440.0,
+            );
         });
         if let Some(until) = self.guardian_state.cooldown_until {
             let now = Instant::now();

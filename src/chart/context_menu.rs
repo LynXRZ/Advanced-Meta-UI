@@ -356,7 +356,6 @@ fn render_setup_editor(
             sl_price,
             tp_price,
             risk_mode,
-            split_entries,
             order_type,
             ..
         } = &mut d.geometry
@@ -495,12 +494,21 @@ fn render_setup_editor(
 
                             // Column 1: %
                             let fast_drag = ui.input(|i| i.pointer.velocity().x.abs() > 250.0);
-                            let resp_pct = ui.add(
-                                egui::DragValue::new(&mut pct_val)
-                                    .speed(if fast_drag { 0.1 } else { 0.01 })
-                                    .range(0.0..=100.0)
-                                    .fixed_decimals(2)
-                                    .suffix("%"),
+                            let resp_pct = crate::ui_icons::drag_with_thumbwheel(
+                                ui,
+                                "setup_pct",
+                                &pal,
+                                &mut pct_val,
+                                |v| {
+                                    egui::DragValue::new(v)
+                                        .speed(if fast_drag { 0.1 } else { 0.01 })
+                                        .range(0.0..=100.0)
+                                        .fixed_decimals(2)
+                                        .suffix("%")
+                                },
+                                0.01,
+                                0.0,
+                                100.0,
                             );
                             if resp_pct.hovered() {
                                 let (wy, fast_unit) = ui.input(|i| {
@@ -551,12 +559,21 @@ fn render_setup_editor(
                             if params.hide_sensitive_info {
                                 ui.label(RichText::new("$•••").color(pal.muted_fg));
                             } else {
-                                let resp_usd = ui.add(
-                                    egui::DragValue::new(&mut usd_val)
-                                        .speed(0.5)
-                                        .range(0.0..=1_000_000.0)
-                                        .max_decimals(2)
-                                        .prefix("$"),
+                                let resp_usd = crate::ui_icons::drag_with_thumbwheel(
+                                    ui,
+                                    "setup_usd",
+                                    &pal,
+                                    &mut usd_val,
+                                    |v| {
+                                        egui::DragValue::new(v)
+                                            .speed(0.5)
+                                            .range(0.0..=1_000_000.0)
+                                            .max_decimals(2)
+                                            .prefix("$")
+                                    },
+                                    1.0,
+                                    0.0,
+                                    1_000_000.0,
                                 );
                                 let dir_usd = wheel_delta(ui, &resp_usd);
                                 if dir_usd != 0.0 {
@@ -572,11 +589,20 @@ fn render_setup_editor(
                             if params.hide_sensitive_info {
                                 ui.label(RichText::new("•••").color(pal.muted_fg));
                             } else {
-                                let resp_lot = ui.add(
-                                    egui::DragValue::new(&mut lot_val)
-                                        .speed(0.01)
-                                        .range(min_lot..=1_000_000.0)
-                                        .fixed_decimals(2),
+                                let resp_lot = crate::ui_icons::drag_with_thumbwheel(
+                                    ui,
+                                    "setup_lot",
+                                    &pal,
+                                    &mut lot_val,
+                                    |v| {
+                                        egui::DragValue::new(v)
+                                            .speed(0.002)
+                                            .range(min_lot..=1_000_000.0)
+                                            .fixed_decimals(2)
+                                    },
+                                    0.01,
+                                    min_lot,
+                                    1_000_000.0,
                                 );
                                 let dir_lot = wheel_delta(ui, &resp_lot);
                                 if dir_lot != 0.0 {
@@ -599,15 +625,32 @@ fn render_setup_editor(
                 ui.label(m.entry_label);
                 let is_market_entry = *order_type == SetupOrderType::Market
                     || (*order_type == SetupOrderType::Auto && on_last_candle);
-                ui.add_enabled(
-                    !is_market_entry,
-                    egui::DragValue::new(entry_price).speed(step).fixed_decimals(digits),
-                );
+                ui.add_enabled_ui(!is_market_entry, |ui| {
+                    crate::ui_icons::drag_with_thumbwheel(
+                        ui,
+                        "setup_entry",
+                        &pal,
+                        entry_price,
+                        |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                        step,
+                        1e-8,
+                        f64::MAX,
+                    );
+                });
                 ui.end_row();
 
                 ui.label(m.sl_label);
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(sl_price).speed(step).fixed_decimals(digits));
+                    crate::ui_icons::drag_with_thumbwheel(
+                        ui,
+                        "setup_sl",
+                        &pal,
+                        sl_price,
+                        |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                        step,
+                        1e-8,
+                        f64::MAX,
+                    );
                     if let Some(s) = &before {
                         ui.colored_label(pal.err_fg, format!("-${:.2}", s.risk_amount));
                     }
@@ -616,15 +659,20 @@ fn render_setup_editor(
 
                 ui.label(m.tp_label);
                 ui.horizontal(|ui| {
-                    ui.add(egui::DragValue::new(tp_price).speed(step).fixed_decimals(digits));
+                    crate::ui_icons::drag_with_thumbwheel(
+                        ui,
+                        "setup_tp",
+                        &pal,
+                        tp_price,
+                        |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                        step,
+                        1e-8,
+                        f64::MAX,
+                    );
                     if let Some(s) = &before {
                         ui.colored_label(pal.ok_fg, format!("+${:.2}", s.reward_amount));
                     }
                 });
-                ui.end_row();
-
-                ui.label(m.split_entries_label);
-                ui.add(egui::DragValue::new(split_entries).range(1..=10));
                 ui.end_row();
             });
         ui.add_space(6.0);
@@ -664,37 +712,119 @@ fn render_setup_editor(
         let DrawingGeometry::TradeSetup {
             is_long,
             entry_price,
+            sl_price,
             tp_price,
             extra_tps,
+            extra_mode,
+            extra_entries,
             ..
         } = &mut d.geometry
         else {
             return false;
         };
-        ui.label(m.extra_tps_label);
-        let mut remove_idx = None;
-        for (i, (px, pct)) in extra_tps.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!("TP{}:", i + 2));
-                ui.add(egui::DragValue::new(px).speed(step).fixed_decimals(digits));
-                ui.add(egui::DragValue::new(pct).speed(1.0).range(0.0..=100.0).suffix("%"));
-                if ui.small_button("x").clicked() {
-                    remove_idx = Some(i);
+        let total_vol = summary.as_ref().map(|s| s.total_volume).unwrap_or(0.0);
+        let mut extra_on = *extra_mode != crate::drawings::SetupExtraMode::None;
+        if ui.checkbox(&mut extra_on, "Extra Options").changed() {
+            *extra_mode = if extra_on {
+                if !extra_tps.is_empty() && extra_entries.is_empty() {
+                    crate::drawings::SetupExtraMode::MultipleTps
+                } else {
+                    crate::drawings::SetupExtraMode::ClusterEntry
                 }
-            });
-        }
-        if let Some(i) = remove_idx {
-            extra_tps.remove(i);
-        }
-        if ui.button(m.add_tp_btn).clicked() {
-            let base = extra_tps.last().map(|(p, _)| *p).unwrap_or(*tp_price);
-            let offset = ((*tp_price - *entry_price).abs() * 0.25).max(step * 50.0);
-            let next_tp = if *is_long {
-                base + offset
             } else {
-                (base - offset).max(1e-8)
+                crate::drawings::SetupExtraMode::None
             };
-            extra_tps.push((next_tp, 25.0));
+        }
+        if extra_on {
+            egui::Frame::NONE
+                .fill(pal.extreme_bg)
+                .stroke(egui::Stroke::new(1.0, pal.chart_border))
+                .corner_radius(6)
+                .inner_margin(2)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let tab_w = ((ui.available_width() - 2.0) * 0.5).max(70.0);
+                        for (mode, label) in [
+                            (crate::drawings::SetupExtraMode::ClusterEntry, "Cluster Entry"),
+                            (crate::drawings::SetupExtraMode::MultipleTps, "Multiple TPs"),
+                        ] {
+                            let active = *extra_mode == mode;
+                            let mut btn = egui::Button::new(
+                                RichText::new(label)
+                                    .small()
+                                    .strong()
+                                    .color(if active {
+                                        pal.rail_btn_active_fg
+                                    } else {
+                                        pal.muted_fg
+                                    }),
+                            )
+                            .min_size(egui::vec2(tab_w, 22.0))
+                            .corner_radius(4);
+                            if active {
+                                btn = btn
+                                    .fill(pal.rail_btn_active_bg)
+                                    .stroke(egui::Stroke::new(1.0, pal.rail_btn_active_border));
+                            } else {
+                                btn = btn.fill(egui::Color32::TRANSPARENT).stroke(egui::Stroke::NONE);
+                            }
+                            if ui.add(btn).clicked() {
+                                *extra_mode = mode;
+                            }
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+            match *extra_mode {
+                crate::drawings::SetupExtraMode::ClusterEntry => {
+                    let lo = entry_price.min(*sl_price);
+                    let hi = entry_price.max(*sl_price);
+                    let base = extra_entries.last().map(|(p, _)| *p).unwrap_or(*entry_price);
+                    let step_to_sl = (*sl_price - *entry_price) * 0.25;
+                    let next_entry_px = (base + step_to_sl)
+                        .clamp(lo + step, (hi - step).max(lo))
+                        .max(1e-8);
+                    render_split_legs_editor(
+                        ui,
+                        &pal,
+                        "E",
+                        "+ Add Entry",
+                        entry_price,
+                        extra_entries,
+                        Some((lo, hi)),
+                        next_entry_px,
+                        step,
+                        digits,
+                        total_vol,
+                        min_lot,
+                    );
+                }
+                crate::drawings::SetupExtraMode::MultipleTps => {
+                    let base = extra_tps.last().map(|(p, _)| *p).unwrap_or(*tp_price);
+                    let offset = ((*tp_price - *entry_price).abs() * 0.25).max(step * 50.0);
+                    let next_tp_px = if *is_long {
+                        base + offset
+                    } else {
+                        (base - offset).max(1e-8)
+                    };
+                    render_split_legs_editor(
+                        ui,
+                        &pal,
+                        "TP",
+                        m.add_tp_btn,
+                        tp_price,
+                        extra_tps,
+                        None,
+                        next_tp_px,
+                        step,
+                        digits,
+                        total_vol,
+                        min_lot,
+                    );
+                }
+                crate::drawings::SetupExtraMode::None => {}
+            }
         }
 
         ui.separator();
@@ -778,6 +908,231 @@ fn render_setup_editor(
         return true;
     }
     false
+}
+
+/// Shared editor for Cluster Entry (`E1`, `E2`, ...) and Multiple TPs (`TP1`, `TP2`, ...).
+#[allow(clippy::too_many_arguments)]
+fn render_split_legs_editor(
+    ui: &mut egui::Ui,
+    pal: &crate::theme::ThemePalette,
+    prefix: &str,
+    add_label: &str,
+    primary_price: &mut f64,
+    extras: &mut Vec<(f64, f64)>,
+    price_clamp: Option<(f64, f64)>,
+    next_price: f64,
+    step: f64,
+    digits: usize,
+    total_vol: f64,
+    min_lot: f64,
+) {
+    let leg_count = 1 + extras.len();
+    let max_legs = if total_vol > 0.0 && min_lot > 0.0 {
+        ((total_vol / min_lot) + 1e-9).floor().max(1.0) as usize
+    } else {
+        usize::MAX
+    };
+    let min_leg_pct = if total_vol > 0.0 && min_lot > 0.0 && leg_count <= max_legs {
+        (min_lot / total_vol) * 100.0
+    } else {
+        0.0
+    };
+    let box_with_thumbwheel = |ui: &mut egui::Ui,
+                               id_salt: (&str, &str, usize),
+                               val: &mut f64,
+                               drag_speed: f64,
+                               wheel_step: f64,
+                               min_v: f64,
+                               max_v: f64,
+                               decimals: usize,
+                               suffix: &str|
+     -> bool {
+        let mut changed = false;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let mut dv = egui::DragValue::new(val)
+                .speed(drag_speed)
+                .range(min_v..=max_v)
+                .fixed_decimals(decimals);
+            if !suffix.is_empty() {
+                dv = dv.suffix(suffix);
+            }
+            let resp = ui.add(dv);
+            if resp.changed() {
+                changed = true;
+            }
+            if resp.hovered() && wheel_step > 0.0 {
+                let wy: f32 = ui.input(|i| {
+                    i.events
+                        .iter()
+                        .filter_map(|e| match e {
+                            egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                            _ => None,
+                        })
+                        .sum()
+                });
+                let dir = if wy > 0.1 { 1.0 } else if wy < -0.1 { -1.0 } else { 0.0 };
+                if dir != 0.0 {
+                    *val = (*val + dir * wheel_step).clamp(min_v, max_v);
+                    changed = true;
+                }
+            }
+            if crate::ui_icons::draw_thumbwheel(
+                ui,
+                resp.id.with(id_salt),
+                pal,
+                resp.rect.width(),
+                val,
+                wheel_step,
+                min_v,
+                max_v,
+            ) {
+                changed = true;
+            }
+        });
+        changed
+    };
+    if !extras.is_empty() {
+        let extra_sum: f64 = extras.iter().map(|(_, p)| p.max(0.0)).sum();
+        let leg1_pct = (100.0 - extra_sum).max(0.0);
+        let min_l1 = if leg_count <= max_legs { min_lot } else { 0.0 };
+        let max_l1 = if leg_count <= max_legs {
+            (total_vol - extras.len() as f64 * min_lot).max(min_l1)
+        } else {
+            total_vol
+        };
+        let mut lots1 = (total_vol * leg1_pct / 100.0 * 100.0).round() / 100.0;
+        let mut changed1 = false;
+        ui.horizontal(|ui| {
+            ui.add_sized([28.0, 18.0], egui::Label::new(format!("{prefix}1:")));
+            box_with_thumbwheel(
+                ui,
+                (prefix, "px", 0),
+                primary_price,
+                step,
+                step,
+                1e-8,
+                f64::MAX,
+                digits,
+                "",
+            );
+            if total_vol > 0.0
+                && box_with_thumbwheel(
+                    ui,
+                    (prefix, "lot", 0),
+                    &mut lots1,
+                    0.002,
+                    0.01,
+                    min_l1,
+                    max_l1,
+                    2,
+                    " lot",
+                )
+            {
+                lots1 = (lots1 * 100.0).round() / 100.0;
+                changed1 = true;
+            }
+            let updated_pct = (100.0 - extras.iter().map(|(_, p)| p.max(0.0)).sum::<f64>()).max(0.0);
+            ui.colored_label(pal.muted_fg, format!("{updated_pct:.0}%"));
+        });
+        if changed1 && total_vol > 0.0 {
+            let new_l1_pct = ((lots1 / total_vol) * 100.0).clamp(min_leg_pct, 100.0);
+            let new_extra_sum = 100.0 - new_l1_pct;
+            if extra_sum > 1e-6 {
+                let scale = new_extra_sum / extra_sum;
+                for (_, p) in extras.iter_mut() {
+                    *p = (*p * scale).clamp(min_leg_pct, 100.0);
+                }
+            } else {
+                let each = new_extra_sum / extras.len() as f64;
+                for (_, p) in extras.iter_mut() {
+                    *p = each;
+                }
+            }
+        }
+    }
+    let mut remove_idx = None;
+    let total_extra_pct: f64 = extras.iter().map(|(_, p)| p.max(0.0)).sum();
+    for (i, (px, pct)) in extras.iter_mut().enumerate() {
+        let other_pct = (total_extra_pct - pct.max(0.0)).max(0.0);
+        let max_pct = (100.0 - other_pct - min_leg_pct).max(min_leg_pct);
+        let min_i = if leg_count <= max_legs { min_lot } else { 0.0 };
+        let max_i = (total_vol * max_pct / 100.0).max(min_i);
+        let mut lots_i = (total_vol * (*pct) / 100.0 * 100.0).round() / 100.0;
+        let mut changed_i = false;
+        let (p_min, p_max) = price_clamp.unwrap_or((1e-8, f64::MAX));
+        ui.horizontal(|ui| {
+            ui.add_sized([28.0, 18.0], egui::Label::new(format!("{prefix}{}:", i + 2)));
+            box_with_thumbwheel(
+                ui,
+                (prefix, "px", i + 1),
+                px,
+                step,
+                step,
+                p_min.max(1e-8),
+                p_max,
+                digits,
+                "",
+            );
+            if total_vol > 0.0
+                && box_with_thumbwheel(
+                    ui,
+                    (prefix, "lot", i + 1),
+                    &mut lots_i,
+                    0.002,
+                    0.01,
+                    min_i,
+                    max_i,
+                    2,
+                    " lot",
+                )
+            {
+                lots_i = (lots_i * 100.0).round() / 100.0;
+                changed_i = true;
+            }
+            ui.colored_label(pal.muted_fg, format!("{pct:.0}%"));
+            if crate::ui_icons::small_icon_button(
+                ui,
+                crate::ui_icons::UiIcon::Close,
+                10.0,
+                pal.muted_fg,
+            )
+            .clicked()
+            {
+                remove_idx = Some(i);
+            }
+        });
+        if changed_i && total_vol > 0.0 {
+            *pct = ((lots_i / total_vol) * 100.0).clamp(min_leg_pct, max_pct);
+        }
+    }
+    if let Some(i) = remove_idx {
+        extras.remove(i);
+    }
+    let can_add = (1 + extras.len()) < max_legs;
+    let add_resp = ui.add_enabled(can_add, egui::Button::new(add_label));
+    if !can_add {
+        add_resp.on_disabled_hover_text(format!(
+            "Max {max_legs} legs for {total_vol:.2} lots (min {min_lot:.2}/order)"
+        ));
+    } else if add_resp.clicked() {
+        let px = next_price;
+        let extra_sum: f64 = extras.iter().map(|(_, p)| p.max(0.0)).sum();
+        let l1_avail = (100.0 - extra_sum).max(0.0);
+        if l1_avail >= 2.0 * min_leg_pct {
+            let new_pct = 25.0_f64
+                .max(min_leg_pct)
+                .min((l1_avail - min_leg_pct).max(min_leg_pct));
+            extras.push((px, new_pct));
+        } else {
+            let new_count = (2 + extras.len()) as f64;
+            let each = 100.0 / new_count;
+            for (_, p) in extras.iter_mut() {
+                *p = each;
+            }
+            extras.push((px, each));
+        }
+    }
 }
 
 fn delete_drawing(state: &mut ChartState, symbol: &str, draw_id: u64) {
@@ -1251,18 +1606,41 @@ fn render_drawing_inputs_tab(
         ("Цена", "Точка 1", "Точка 2", "Точка 3", "Смещение", "Текст"),
         ("قیمت", "پوائنٹ 1", "پوائنٹ 2", "پوائنٹ 3", "آفسیٹ", "متن"),
     ]);
+    let pal = &ThemePalette::for_theme(if ui.visuals().dark_mode {
+        crate::theme::AppTheme::Dark
+    } else {
+        crate::theme::AppTheme::Light
+    });
     egui::Grid::new("drawing_inputs_grid")
         .num_columns(2)
         .spacing([12.0, 8.0])
         .show(ui, |ui| match geom {
             DrawingGeometry::HorizontalLine { price } => {
                 ui.label(p_lbl);
-                ui.add(egui::DragValue::new(price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "hline_px",
+                    pal,
+                    price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
             }
             DrawingGeometry::HorizontalRay { p } | DrawingGeometry::CrossLine { p } => {
                 ui.label(p_lbl);
-                ui.add(egui::DragValue::new(&mut p.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "hray_px",
+                    pal,
+                    &mut p.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
             }
             DrawingGeometry::VerticalLine { time } => {
@@ -1286,7 +1664,16 @@ fn render_drawing_inputs_tab(
             }
             DrawingGeometry::TextNote { p, text } => {
                 ui.label(p_lbl);
-                ui.add(egui::DragValue::new(&mut p.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "note_px",
+                    pal,
+                    &mut p.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(txt_lbl);
                 ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
@@ -1294,10 +1681,28 @@ fn render_drawing_inputs_tab(
             }
             DrawingGeometry::Callout { p1, p2, text } => {
                 ui.label(p1_lbl);
-                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "call_p1",
+                    pal,
+                    &mut p1.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(p2_lbl);
-                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "call_p2",
+                    pal,
+                    &mut p2.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(txt_lbl);
                 ui.add(egui::TextEdit::singleline(text).desired_width(220.0));
@@ -1312,10 +1717,28 @@ fn render_drawing_inputs_tab(
             | DrawingGeometry::Ellipse { p1, p2 }
             | DrawingGeometry::ArrowLine { p1, p2 } => {
                 ui.label(p1_lbl);
-                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "2pt_p1",
+                    pal,
+                    &mut p1.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(p2_lbl);
-                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "2pt_p2",
+                    pal,
+                    &mut p2.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
             }
             DrawingGeometry::Channel {
@@ -1324,25 +1747,79 @@ fn render_drawing_inputs_tab(
                 price_offset,
             } => {
                 ui.label(p1_lbl);
-                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "ch_p1",
+                    pal,
+                    &mut p1.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(p2_lbl);
-                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "ch_p2",
+                    pal,
+                    &mut p2.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(off_lbl);
-                ui.add(egui::DragValue::new(price_offset).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "ch_off",
+                    pal,
+                    price_offset,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    -f64::MAX,
+                    f64::MAX,
+                );
                 ui.end_row();
             }
             DrawingGeometry::FibExtension { p1, p2, p3 }
             | DrawingGeometry::Triangle { p1, p2, p3 } => {
                 ui.label(p1_lbl);
-                ui.add(egui::DragValue::new(&mut p1.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "3pt_p1",
+                    pal,
+                    &mut p1.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(p2_lbl);
-                ui.add(egui::DragValue::new(&mut p2.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "3pt_p2",
+                    pal,
+                    &mut p2.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
                 ui.label(p3_lbl);
-                ui.add(egui::DragValue::new(&mut p3.price).speed(step).fixed_decimals(digits));
+                crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "3pt_p3",
+                    pal,
+                    &mut p3.price,
+                    |v| egui::DragValue::new(v).speed(step).fixed_decimals(digits),
+                    step,
+                    1e-8,
+                    f64::MAX,
+                );
                 ui.end_row();
             }
             DrawingGeometry::Brush { points } | DrawingGeometry::Highlighter { points } => {

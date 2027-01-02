@@ -93,6 +93,8 @@ impl AdvancedMetaApp {
             language: self.language,
             alarm_sound: self.alarm_sound,
             alarm_display: self.alarm_display,
+            notification_position: self.notification_position,
+            alarm_notification_position: self.alarm_notification_position,
             show_toolbar: self.show_toolbar,
             show_drawing_toolbar: self.show_drawing_toolbar,
             show_status_bar: self.show_status_bar,

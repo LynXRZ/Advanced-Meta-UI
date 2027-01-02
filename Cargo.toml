@@ -1,7 +1,9 @@
 [package]
 name = "advanced-meta-ui"
-version = "0.2.1-Beta"
+version = "0.2.2"
 edition = "2021"
+description = "Advanced Meta UI trading terminal for MetaTrader 5"
+license-file = "LICENSE"
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "clipboard", "glow", "wgpu", "links"] }

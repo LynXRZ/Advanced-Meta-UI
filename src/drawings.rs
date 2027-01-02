@@ -206,6 +206,15 @@ pub enum SetupOrderType {
     Stop,
 }
 
+/// Optional multi-leg mode for a `DrawingGeometry::TradeSetup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SetupExtraMode {
+    #[default]
+    None,
+    ClusterEntry,
+    MultipleTps,
+}
+
 /// Risk sizing mode for a `DrawingGeometry::TradeSetup`: either a percent of account
 /// equity, a fixed dollar amount, or a fixed total lot size.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -287,6 +296,13 @@ pub enum DrawingGeometry {
         /// Order type override (`Auto`, `Market`, `Limit`, or `Stop`).
         #[serde(default)]
         order_type: SetupOrderType,
+        /// Whether Extra Options are active (`None`, `ClusterEntry`, or `MultipleTps`).
+        #[serde(default)]
+        extra_mode: SetupExtraMode,
+        /// Additional entry levels between `entry_price` and `sl_price`, each `(price, share_pct)`
+        /// sharing the same `tp_price` and `sl_price`. Used when `extra_mode == ClusterEntry`.
+        #[serde(default)]
+        extra_entries: Vec<(f64, f64)>,
     },
     ExtendedLine { p1: ChartPoint, p2: ChartPoint },
     HorizontalRay { p: ChartPoint },
@@ -554,6 +570,7 @@ pub enum DrawingHandle {
     Point3,
     Point4,
     ExtraTp(usize),
+    ExtraEntry(usize),
     /// Rectangle dot: which point (1 or 2, 0 = neither) supplies its time and price.
     Box(u8, u8),
 }
@@ -623,8 +640,11 @@ pub struct DrawingManager {
     pub hidden_groups: HashMap<String, HashSet<String>>,
     pub collapsed_groups: HashMap<String, HashSet<String>>,
     pub selected_id: Option<u64>,
+    pub selected_ids: HashSet<u64>,
     pub pending: Option<PendingDrawing>,
     pub active_drag: Option<DrawingDragState>,
+    pub active_multi_drag: Vec<(u64, DrawingGeometry)>,
+    pub selection_box: Option<(Pos2, Pos2)>,
     pub measure: Option<MeasureOverlay>,
     /// Last-used tool of each `TOOL_GROUPS` entry, shown on its toolbar button.
     pub group_tools: [DrawingTool; TOOL_GROUPS.len()],
@@ -646,8 +666,11 @@ impl Default for DrawingManager {
             hidden_groups: HashMap::new(),
             collapsed_groups: HashMap::new(),
             selected_id: None,
+            selected_ids: HashSet::new(),
             pending: None,
             active_drag: None,
+            active_multi_drag: Vec::new(),
+            selection_box: None,
             measure: None,
             group_tools: TOOL_GROUPS.map(|tools| tools[0]),
             next_id: 1,
@@ -840,6 +863,8 @@ impl DrawingManager {
 
     pub fn add_drawing(&mut self, symbol: &str, drawing: ChartDrawing) {
         self.selected_id = Some(drawing.id);
+        self.selected_ids.clear();
+        self.selected_ids.insert(drawing.id);
         self.drawings_by_symbol
             .entry(symbol.to_string())
             .or_default()
@@ -861,15 +886,53 @@ impl DrawingManager {
         self.drawings_for(symbol).len()
     }
 
-    pub fn delete_selected_or_clear(&mut self, symbol: &str) {
-        if let Some(sel_id) = self.selected_id.take() {
-            if let Some(list) = self.drawings_by_symbol.get_mut(symbol) {
-                list.retain(|d| d.id != sel_id);
+    pub fn is_selected(&self, id: u64) -> bool {
+        self.selected_id == Some(id) || self.selected_ids.contains(&id)
+    }
+
+    pub fn set_single_selection(&mut self, id: Option<u64>) {
+        self.selected_id = id;
+        self.selected_ids.clear();
+        if let Some(id) = id {
+            self.selected_ids.insert(id);
+        }
+    }
+
+    pub fn toggle_selection(&mut self, id: u64) {
+        if self.selected_ids.contains(&id) {
+            self.selected_ids.remove(&id);
+            if self.selected_id == Some(id) {
+                self.selected_id = self.selected_ids.iter().copied().next();
             }
+        } else {
+            if let Some(prev) = self.selected_id {
+                self.selected_ids.insert(prev);
+            }
+            self.selected_ids.insert(id);
+            self.selected_id = Some(id);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_id = None;
+        self.selected_ids.clear();
+    }
+
+    pub fn delete_selected_or_clear(&mut self, symbol: &str) {
+        if self.selected_id.is_some() || !self.selected_ids.is_empty() {
+            let mut to_remove = self.selected_ids.clone();
+            if let Some(sel_id) = self.selected_id {
+                to_remove.insert(sel_id);
+            }
+            if let Some(list) = self.drawings_by_symbol.get_mut(symbol) {
+                list.retain(|d| !to_remove.contains(&d.id));
+            }
+            self.clear_selection();
         } else {
             self.clear_symbol(symbol);
         }
         self.active_drag = None;
+        self.active_multi_drag.clear();
     }
 
     pub fn clear_symbol(&mut self, symbol: &str) {
@@ -877,9 +940,11 @@ impl DrawingManager {
         self.groups_by_symbol.remove(symbol);
         self.hidden_groups.remove(symbol);
         self.collapsed_groups.remove(symbol);
-        self.selected_id = None;
+        self.clear_selection();
         self.pending = None;
         self.active_drag = None;
+        self.active_multi_drag.clear();
+        self.selection_box = None;
         self.measure = None;
     }
 
@@ -1077,7 +1142,7 @@ fn draw_tool_button(
     pal: &ThemePalette,
     icon: egui::ImageSource<'static>,
 ) -> egui::Response {
-    let size = Vec2::splat(34.0);
+    let size = Vec2::splat(30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let bg = if active {
@@ -1105,7 +1170,7 @@ fn draw_tool_button(
             egui::StrokeKind::Inside,
         );
     }
-    egui::Image::new(icon).tint(fg).paint_at(ui, rect.shrink(5.5));
+    egui::Image::new(icon).tint(fg).paint_at(ui, rect.shrink(2.5));
     resp
 }
 
@@ -1973,6 +2038,8 @@ pub fn hit_test_drawings(
             sl_price,
             tp_price,
             extra_tps,
+            extra_mode,
+            extra_entries,
             ..
         } = &d.geometry
         {
@@ -1995,18 +2062,29 @@ pub fn hit_test_drawings(
                 if (pos.y - y_tp).abs() <= SETUP_LINE_R {
                     return Some((d.id, DrawingHandle::Point3));
                 }
-                for (idx, (px, _)) in extra_tps.iter().enumerate() {
-                    if (pos.y - xf.price_to_y(*px)).abs() <= SETUP_LINE_R {
-                        return Some((d.id, DrawingHandle::ExtraTp(idx)));
+                if *extra_mode == SetupExtraMode::MultipleTps {
+                    for (idx, (px, _)) in extra_tps.iter().enumerate() {
+                        if (pos.y - xf.price_to_y(*px)).abs() <= SETUP_LINE_R {
+                            return Some((d.id, DrawingHandle::ExtraTp(idx)));
+                        }
+                    }
+                }
+                if *extra_mode == SetupExtraMode::ClusterEntry {
+                    for (idx, (px, _)) in extra_entries.iter().enumerate() {
+                        if (pos.y - xf.price_to_y(*px)).abs() <= SETUP_LINE_R {
+                            return Some((d.id, DrawingHandle::ExtraEntry(idx)));
+                        }
                     }
                 }
                 if pos.x <= x1 + LINE_R {
                     let mut y_min = y_e.min(y_sl).min(y_tp);
                     let mut y_max = y_e.max(y_sl).max(y_tp);
-                    for (px, _) in extra_tps {
-                        let yx = xf.price_to_y(*px);
-                        y_min = y_min.min(yx);
-                        y_max = y_max.max(yx);
+                    if *extra_mode == SetupExtraMode::MultipleTps {
+                        for (px, _) in extra_tps {
+                            let yx = xf.price_to_y(*px);
+                            y_min = y_min.min(yx);
+                            y_max = y_max.max(yx);
+                        }
                     }
                     if pos.y >= y_min - LINE_R && pos.y <= y_max + LINE_R {
                         return Some((d.id, DrawingHandle::Body));
@@ -2124,6 +2202,8 @@ fn drawing_handles(geom: &DrawingGeometry, xf: &ChartTransform<'_>) -> Vec<(Draw
             sl_price,
             tp_price,
             extra_tps,
+            extra_mode,
+            extra_entries,
             ..
         } => {
             let eff_end = trade_setup_end_time(*entry_time, *end_time, xf);
@@ -2157,14 +2237,27 @@ fn drawing_handles(geom: &DrawingGeometry, xf: &ChartTransform<'_>) -> Vec<(Draw
                     }),
                 ),
             ];
-            for (idx, (px, _)) in extra_tps.iter().enumerate() {
-                handles.push((
-                    DrawingHandle::ExtraTp(idx),
-                    xf.chart_point_to_pos(ChartPoint {
-                        time: *entry_time,
-                        price: *px,
-                    }),
-                ));
+            if *extra_mode == SetupExtraMode::MultipleTps {
+                for (idx, (px, _)) in extra_tps.iter().enumerate() {
+                    handles.push((
+                        DrawingHandle::ExtraTp(idx),
+                        xf.chart_point_to_pos(ChartPoint {
+                            time: *entry_time,
+                            price: *px,
+                        }),
+                    ));
+                }
+            }
+            if *extra_mode == SetupExtraMode::ClusterEntry {
+                for (idx, (px, _)) in extra_entries.iter().enumerate() {
+                    handles.push((
+                        DrawingHandle::ExtraEntry(idx),
+                        xf.chart_point_to_pos(ChartPoint {
+                            time: *entry_time,
+                            price: *px,
+                        }),
+                    ));
+                }
             }
             handles
         }
@@ -2309,6 +2402,7 @@ fn hits_drawing_body(
             sl_price,
             tp_price,
             extra_tps,
+            extra_mode,
             ..
         } => {
             let x0 = xf.time_to_x(*entry_time);
@@ -2320,10 +2414,12 @@ fn hits_drawing_body(
             let y_tp = xf.price_to_y(*tp_price);
             let mut y_min = y_e.min(y_sl).min(y_tp);
             let mut y_max = y_e.max(y_sl).max(y_tp);
-            for (px, _) in extra_tps {
-                let yx = xf.price_to_y(*px);
-                y_min = y_min.min(yx);
-                y_max = y_max.max(yx);
+            if *extra_mode == SetupExtraMode::MultipleTps {
+                for (px, _) in extra_tps {
+                    let yx = xf.price_to_y(*px);
+                    y_min = y_min.min(yx);
+                    y_max = y_max.max(yx);
+                }
             }
             pos.x >= x0 - tol && pos.x <= x1 + tol && pos.y >= y_min - tol && pos.y <= y_max + tol
         }
@@ -2400,7 +2496,7 @@ pub fn apply_drawing_drag(
             DrawingHandle::Point3 => {
                 *price_offset = *oo + dp;
             }
-            DrawingHandle::Point4 | DrawingHandle::ExtraTp(_) | DrawingHandle::Box(..) => {}
+            DrawingHandle::Point4 | DrawingHandle::ExtraTp(_) | DrawingHandle::ExtraEntry(_) | DrawingHandle::Box(..) => {}
         },
         (DrawingGeometry::HorizontalLine { price }, DrawingGeometry::HorizontalLine { price: op }) => {
             *price = (*op + dp).max(1e-8);
@@ -2426,6 +2522,7 @@ pub fn apply_drawing_drag(
                 tp_price,
                 extra_tps,
                 order_type,
+                extra_entries,
                 ..
             },
             DrawingGeometry::TradeSetup {
@@ -2435,6 +2532,7 @@ pub fn apply_drawing_drag(
                 sl_price: osl,
                 tp_price: otp,
                 extra_tps: oextra,
+                extra_entries: oentries,
                 ..
             },
         ) => match handle {
@@ -2449,6 +2547,9 @@ pub fn apply_drawing_drag(
                 *sl_price = (*osl + dp).max(1e-8);
                 *tp_price = (*otp + dp).max(1e-8);
                 for ((px, _), (opx, _)) in extra_tps.iter_mut().zip(oextra.iter()) {
+                    *px = (*opx + dp).max(1e-8);
+                }
+                for ((px, _), (opx, _)) in extra_entries.iter_mut().zip(oentries.iter()) {
                     *px = (*opx + dp).max(1e-8);
                 }
             }
@@ -2470,6 +2571,13 @@ pub fn apply_drawing_drag(
             DrawingHandle::ExtraTp(idx) => {
                 if let Some((px, _)) = extra_tps.get_mut(idx) {
                     *px = current.price.max(1e-8);
+                }
+            }
+            DrawingHandle::ExtraEntry(idx) => {
+                let lo = entry_price.min(*sl_price);
+                let hi = entry_price.max(*sl_price);
+                if let Some((px, _)) = extra_entries.get_mut(idx) {
+                    *px = current.price.clamp(lo, hi).max(1e-8);
                 }
             }
             DrawingHandle::Box(..) => {}
@@ -2772,6 +2880,72 @@ pub struct TradeSetupDisplaySpec {
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn drawing_intersects_rect(
+    geom: &DrawingGeometry,
+    xf: &ChartTransform<'_>,
+    rect: Rect,
+) -> bool {
+    match geom {
+        DrawingGeometry::HorizontalLine { price } => {
+            let y = xf.price_to_y(*price);
+            y >= rect.top() && y <= rect.bottom()
+        }
+        DrawingGeometry::VerticalLine { time } => {
+            let x = xf.time_to_x(*time);
+            x >= rect.left() && x <= rect.right()
+        }
+        DrawingGeometry::HorizontalRay { p } => {
+            let pos = xf.chart_point_to_pos(*p);
+            pos.y >= rect.top() && pos.y <= rect.bottom() && pos.x <= rect.right()
+        }
+        DrawingGeometry::CrossLine { p } => {
+            let pos = xf.chart_point_to_pos(*p);
+            (pos.y >= rect.top() && pos.y <= rect.bottom())
+                || (pos.x >= rect.left() && pos.x <= rect.right())
+        }
+        DrawingGeometry::TradeSetup {
+            entry_time,
+            end_time,
+            entry_price,
+            sl_price,
+            tp_price,
+            ..
+        } => {
+            let x0 = xf.time_to_x(*entry_time);
+            let x1 = xf
+                .time_to_x(trade_setup_end_time(*entry_time, *end_time, xf))
+                .max(x0 + 28.0);
+            let y_min = xf.price_to_y(*entry_price).min(xf.price_to_y(*sl_price)).min(xf.price_to_y(*tp_price));
+            let y_max = xf.price_to_y(*entry_price).max(xf.price_to_y(*sl_price)).max(xf.price_to_y(*tp_price));
+            Rect::from_min_max(Pos2::new(x0, y_min), Pos2::new(x1, y_max)).intersects(rect)
+        }
+        DrawingGeometry::Brush { points } | DrawingGeometry::Highlighter { points } => {
+            points.iter().any(|pt| rect.contains(xf.chart_point_to_pos(*pt)))
+        }
+        _ => {
+            let anchors = geom.anchors();
+            if anchors.is_empty() {
+                return false;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for pt in anchors {
+                let p = xf.chart_point_to_pos(pt);
+                if rect.contains(p) {
+                    return true;
+                }
+                min_x = min_x.min(p.x);
+                max_x = max_x.max(p.x);
+                min_y = min_y.min(p.y);
+                max_y = max_y.max(p.y);
+            }
+            Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y)).intersects(rect)
+        }
+    }
+}
+
 pub fn render_all_drawings(
     plot_painter: &egui::Painter,
     full_painter: &egui::Painter,
@@ -2859,7 +3033,7 @@ fn render_all_drawings_impl(
             if !mgr.is_drawing_visible(symbol, d) || !d.visibility.matches(xf.timeframe) {
                 continue;
             }
-            let selected = mgr.selected_id == Some(d.id);
+            let selected = mgr.is_selected(d.id);
             render_geometry(
                 plot_painter,
                 full_painter,
@@ -3300,6 +3474,8 @@ fn render_geometry(
             tp_price,
             extra_tps,
             risk_mode,
+            extra_mode,
+            extra_entries,
             ..
         } => {
             let x0 = xf.time_to_x(*entry_time);
@@ -3321,8 +3497,10 @@ fn render_geometry(
             };
             zone(y_entry, y_sl, sl_color);
             zone(y_entry, y_tp, tp_color);
-            for (px, _) in extra_tps {
-                zone(y_entry, xf.price_to_y(*px), tp_color);
+            if *extra_mode == SetupExtraMode::MultipleTps {
+                for (px, _) in extra_tps {
+                    zone(y_entry, xf.price_to_y(*px), tp_color);
+                }
             }
 
             let summary = match setup_spec {
@@ -3397,34 +3575,80 @@ fn render_geometry(
                 plot_painter.rect_filled(badge, CornerRadius::same(3), c);
                 plot_painter.text(badge.center(), Align2::CENTER_CENTER, lbl, font, fg);
             };
-            let tp1_lbl = if extra_tps.is_empty() {
-                if masked {
-                    format!("TP {tp_price:.digits$} (•••)")
-                } else if let Some(ref s) = summary {
-                    format!("TP {tp_price:.digits$} (+${:.2})", s.reward_amount)
+            let ref_1r = (*entry_price - *sl_price).abs();
+            let sl_r = -1.0_f64;
+            let tp_r_for = |target_tp: f64| -> String {
+                if ref_1r > 1e-12 {
+                    format!("+{:.2}R ", (target_tp - *entry_price).abs() / ref_1r)
                 } else {
-                    format!("TP {tp_price:.digits$}")
+                    String::new()
+                }
+            };
+            let multi_tps = *extra_mode == SetupExtraMode::MultipleTps && !extra_tps.is_empty();
+            let cluster = *extra_mode == SetupExtraMode::ClusterEntry && !extra_entries.is_empty();
+            let tp1_r = tp_r_for(*tp_price);
+            let tp1_pct = (100.0
+                - extra_tps
+                    .iter()
+                    .map(|(_, p)| p.max(0.0))
+                    .sum::<f64>())
+            .max(0.0);
+            let tp1_lbl = if !multi_tps {
+                if masked {
+                    format!("{tp1_r}TP {tp_price:.digits$} (•••)")
+                } else if let Some(ref s) = summary {
+                    format!("{tp1_r}TP {tp_price:.digits$} (+${:.2})", s.reward_amount)
+                } else {
+                    format!("{tp1_r}TP {tp_price:.digits$}")
                 }
             } else if masked {
-                format!("TP1 {tp_price:.digits$} (•••)")
+                format!("{tp1_r}TP1 {tp_price:.digits$} ({tp1_pct:.0}% •••)")
             } else if let Some(amt) = tp_dollar_for(*tp_price) {
-                format!("TP1 {tp_price:.digits$} (+${amt:.2})")
+                format!("{tp1_r}TP1 {tp_price:.digits$} ({tp1_pct:.0}% +${amt:.2})")
             } else {
-                format!("TP1 {tp_price:.digits$}")
+                format!("{tp1_r}TP1 {tp_price:.digits$} ({tp1_pct:.0}%)")
             };
             const SETUP_BADGE_FONT_SIZE: f32 = 14.0;
-            line_at(y_entry, color, format!("Entry {entry_price:.digits$}"), SETUP_BADGE_FONT_SIZE, true);
-            line_at(y_sl, sl_color, format!("SL {sl_price:.digits$}{sl_suffix}"), SETUP_BADGE_FONT_SIZE, true);
+            if cluster {
+                let e1_pct = (100.0
+                    - extra_entries
+                        .iter()
+                        .map(|(_, p)| p.max(0.0))
+                        .sum::<f64>())
+                .max(0.0);
+                line_at(
+                    y_entry,
+                    color,
+                    format!("E1 {entry_price:.digits$} ({e1_pct:.0}%)"),
+                    SETUP_BADGE_FONT_SIZE,
+                    true,
+                );
+                for (idx, (px, pct)) in extra_entries.iter().enumerate() {
+                    line_at(
+                        xf.price_to_y(*px),
+                        color,
+                        format!("E{} {px:.digits$} ({pct:.0}%)", idx + 2),
+                        SETUP_BADGE_FONT_SIZE,
+                        true,
+                    );
+                }
+            } else {
+                line_at(y_entry, color, format!("Entry {entry_price:.digits$}"), SETUP_BADGE_FONT_SIZE, true);
+            }
+            line_at(y_sl, sl_color, format!("{sl_r:+.2}R SL {sl_price:.digits$}{sl_suffix}"), SETUP_BADGE_FONT_SIZE, true);
             line_at(y_tp, tp_color, tp1_lbl, SETUP_BADGE_FONT_SIZE, true);
-            for (idx, (px, pct)) in extra_tps.iter().enumerate() {
-                let extra_lbl = if masked {
-                    format!("TP{} {px:.digits$} ({pct:.0}% •••)", idx + 2)
-                } else if let Some(amt) = tp_dollar_for(*px) {
-                    format!("TP{} {px:.digits$} ({pct:.0}% +${amt:.2})", idx + 2)
-                } else {
-                    format!("TP{} {px:.digits$} ({pct:.0}%)", idx + 2)
-                };
-                line_at(xf.price_to_y(*px), tp_color, extra_lbl, SETUP_BADGE_FONT_SIZE, true);
+            if multi_tps {
+                for (idx, (px, pct)) in extra_tps.iter().enumerate() {
+                    let extra_r = tp_r_for(*px);
+                    let extra_lbl = if masked {
+                        format!("{extra_r}TP{} {px:.digits$} ({pct:.0}% •••)", idx + 2)
+                    } else if let Some(amt) = tp_dollar_for(*px) {
+                        format!("{extra_r}TP{} {px:.digits$} ({pct:.0}% +${amt:.2})", idx + 2)
+                    } else {
+                        format!("{extra_r}TP{} {px:.digits$} ({pct:.0}%)", idx + 2)
+                    };
+                    line_at(xf.price_to_y(*px), tp_color, extra_lbl, SETUP_BADGE_FONT_SIZE, true);
+                }
             }
 
             let dir_lbl = if *is_long { "LONG" } else { "SHORT" };
@@ -3528,6 +3752,7 @@ pub struct TradeSetupSummary {
 /// Evenly spaces `split` entry prices between `ladder_from` (the market price at
 /// setup-creation time) and `geom_entry` (the chosen limit/stop entry); `split <= 1`
 /// is just the single entry price.
+#[allow(dead_code)]
 fn ladder_entry_prices(geom_entry: f64, ladder_from: f64, split: u32) -> Vec<f64> {
     let n = split.max(1);
     if n == 1 {
@@ -3559,8 +3784,8 @@ pub fn trade_setup_summary(
         tp_price,
         extra_tps,
         risk_mode,
-        split_entries,
-        ladder_from_price,
+        extra_mode,
+        extra_entries,
         ..
     } = geom
     else {
@@ -3574,56 +3799,100 @@ pub fn trade_setup_summary(
         || !sl_price.is_finite()
         || !tp_price.is_finite()
         || extra_tps.iter().any(|(p, pct)| !p.is_finite() || !pct.is_finite())
+        || extra_entries.iter().any(|(p, pct)| !p.is_finite() || !pct.is_finite())
     {
         return None;
     }
-    let entry_prices = ladder_entry_prices(*entry_price, *ladder_from_price, *split_entries);
-    let entry_sizes = match risk_mode.resolve_dollar(equity) {
-        // Percent of an equity we haven't received yet must not silently become min lot.
-        Some(_) if risk_mode.is_percent() && equity <= 0.0 => return None,
-        Some(risk) if !risk.is_finite() || risk <= 0.0 => return None,
-        Some(risk) => crate::protocol::compute_split_entry_sizes(
-            &entry_prices,
-            *sl_price,
-            risk,
-            tick_value,
-            tick_size,
-        )?,
-        None => {
-            let lots = risk_mode.value();
-            if !lots.is_finite() || entry_prices.iter().any(|p| p == sl_price) {
-                return None;
-            }
-            vec![lots / entry_prices.len() as f64; entry_prices.len()]
-        }
-    };
-
-    let mut tp_levels: Vec<(f64, f64)> = Vec::new();
-    let mut remaining = 100.0;
-    for &(tp, pct) in extra_tps {
-        if pct > 0.0 && remaining > 0.0 {
-            let take = pct.min(remaining);
-            tp_levels.push((tp, take));
-            remaining -= take;
-        }
-    }
-    if remaining > 0.0 {
-        tp_levels.insert(0, (*tp_price, remaining));
-    }
-
     let min = volume_min.max(0.01);
     let max = if volume_max > 0.0 { volume_max.max(min) } else { f64::MAX };
     let per_price = tick_value / tick_size;
     let mut legs = Vec::new();
     let (mut total_volume, mut risk_amount, mut reward_amount) = (0.0, 0.0, 0.0);
-    for (&entry, size) in entry_prices.iter().zip(entry_sizes) {
-        for &(tp, pct) in &tp_levels {
-            let vol = crate::mt5_pipe::normalize_lot(size * (pct / 100.0), min, max, volume_step)
+
+    if *extra_mode == SetupExtraMode::ClusterEntry && !extra_entries.is_empty() {
+        let mut entry_levels: Vec<(f64, f64)> = Vec::new();
+        let mut remaining = 100.0;
+        for &(ep, pct) in extra_entries {
+            if pct > 0.0 && remaining > 0.0 {
+                let take = pct.min(remaining);
+                entry_levels.push((ep, take));
+                remaining -= take;
+            }
+        }
+        if remaining > 0.0 {
+            entry_levels.insert(0, (*entry_price, remaining));
+        }
+        let total_size = match risk_mode.resolve_dollar(equity) {
+            Some(_) if risk_mode.is_percent() && equity <= 0.0 => return None,
+            Some(risk) if !risk.is_finite() || risk <= 0.0 => return None,
+            Some(risk) => {
+                let weighted_dist: f64 = entry_levels
+                    .iter()
+                    .map(|&(ep, pct)| (ep - *sl_price).abs() * (pct / 100.0))
+                    .sum();
+                if weighted_dist <= 0.0 {
+                    return None;
+                }
+                risk / (per_price * weighted_dist)
+            }
+            None => {
+                let lots = risk_mode.value();
+                if !lots.is_finite() || entry_levels.iter().any(|&(ep, _)| ep == *sl_price) {
+                    return None;
+                }
+                lots
+            }
+        };
+        for (ep, pct) in entry_levels {
+            let vol = crate::mt5_pipe::normalize_lot(total_size * (pct / 100.0), min, max, volume_step)
                 .max(min);
             total_volume += vol;
-            risk_amount += (entry - sl_price).abs() * per_price * vol;
-            reward_amount += (tp - entry).abs() * per_price * vol;
-            legs.push((entry, tp, vol));
+            risk_amount += (ep - *sl_price).abs() * per_price * vol;
+            reward_amount += (*tp_price - ep).abs() * per_price * vol;
+            legs.push((ep, *tp_price, vol));
+        }
+    } else {
+        let entry_size = match risk_mode.resolve_dollar(equity) {
+            Some(_) if risk_mode.is_percent() && equity <= 0.0 => return None,
+            Some(risk) if !risk.is_finite() || risk <= 0.0 => return None,
+            Some(risk) => {
+                let dist = (*entry_price - *sl_price).abs();
+                if dist <= 0.0 {
+                    return None;
+                }
+                risk / (per_price * dist)
+            }
+            None => {
+                let lots = risk_mode.value();
+                if !lots.is_finite() || *entry_price == *sl_price {
+                    return None;
+                }
+                lots
+            }
+        };
+        let mut tp_levels: Vec<(f64, f64)> = Vec::new();
+        if *extra_mode == SetupExtraMode::MultipleTps {
+            let mut remaining = 100.0;
+            for &(tp, pct) in extra_tps {
+                if pct > 0.0 && remaining > 0.0 {
+                    let take = pct.min(remaining);
+                    tp_levels.push((tp, take));
+                    remaining -= take;
+                }
+            }
+            if remaining > 0.0 {
+                tp_levels.insert(0, (*tp_price, remaining));
+            }
+        } else {
+            tp_levels.push((*tp_price, 100.0));
+        }
+        for (tp, pct) in tp_levels {
+            let vol = crate::mt5_pipe::normalize_lot(entry_size * (pct / 100.0), min, max, volume_step)
+                .max(min);
+            total_volume += vol;
+            risk_amount += (*entry_price - *sl_price).abs() * per_price * vol;
+            reward_amount += (tp - *entry_price).abs() * per_price * vol;
+            legs.push((*entry_price, tp, vol));
         }
     }
     Some(TradeSetupSummary {
@@ -3878,6 +4147,8 @@ mod tests {
             split_entries: 1,
             ladder_from_price: 1.1000,
             order_type: SetupOrderType::Limit,
+            extra_mode: SetupExtraMode::MultipleTps,
+            extra_entries: vec![],
         };
         let drawings = vec![ChartDrawing::new(7, Color32::GREEN, geom.clone())];
 
@@ -4239,6 +4510,8 @@ mod tests {
             split_entries: 1,
             ladder_from_price: 1.1000,
             order_type: SetupOrderType::Limit,
+            extra_mode: SetupExtraMode::None,
+            extra_entries: vec![],
         }
     }
 
@@ -4267,24 +4540,40 @@ mod tests {
         assert!((s.risk_amount - 25.0).abs() < 1e-6); // 500 ticks * $1 * 0.05
         assert!((s.reward_amount - 50.0).abs() < 1e-6);
 
-        // Split entries (1.0980 + 1.1000) and an extra TP: four 0.01 legs.
+        // Multiple TPs (1.1100 + 1.1200) on 0.04 lots: two 0.02 legs.
         if let DrawingGeometry::TradeSetup {
+            extra_mode,
             extra_tps,
             risk_mode,
-            split_entries,
-            ladder_from_price,
+            extra_entries,
             ..
         } = &mut geom
         {
+            *extra_mode = SetupExtraMode::MultipleTps;
             *extra_tps = vec![(1.1200, 50.0)];
             *risk_mode = RiskMode::Lots(0.04);
-            *split_entries = 2;
-            *ladder_from_price = 1.0980;
+            // Cluster Entry test: two entries (1.1000 + 1.0980) sharing 1.1100 TP.
+            let _ = extra_entries;
         }
         let s = summary(&geom);
-        assert_eq!(s.legs.len(), 4);
+        assert_eq!(s.legs.len(), 2);
+        assert!((s.total_volume - 0.04).abs() < 1e-9);
+
+        if let DrawingGeometry::TradeSetup {
+            extra_mode,
+            extra_entries,
+            ..
+        } = &mut geom
+        {
+            *extra_mode = SetupExtraMode::ClusterEntry;
+            *extra_entries = vec![(1.0980, 50.0)];
+        }
+        let s = summary(&geom);
+        assert_eq!(s.legs.len(), 2);
+        assert!((s.legs[0].1 - 1.1100).abs() < 1e-9);
+        assert!((s.legs[1].1 - 1.1100).abs() < 1e-9);
         assert!((s.risk_amount - 16.0).abs() < 1e-6, "{}", s.risk_amount);
-        assert!((s.reward_amount - 64.0).abs() < 1e-6, "{}", s.reward_amount);
+        assert!((s.reward_amount - 44.0).abs() < 1e-6, "{}", s.reward_amount);
     }
 
     #[test]

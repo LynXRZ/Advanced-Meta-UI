@@ -339,7 +339,45 @@ impl AdvancedMetaApp {
         let mut actions = Vec::new();
         let mut toolbox_panel_act = ToolboxPanelAction::None;
 
-        if self.show_toolbox {
+        let avail_rect = ui.available_rect_before_wrap();
+        let bottom_edge_y = avail_rect.max.y;
+        let max_toolbox_h = (avail_rect.height() - 100.0).max(140.0);
+        let splitter_id = ui.scope_id().with("toolbox_splitter");
+
+        let dragging_splitter = self.show_toolbox
+            && !self.toolbox_minimized
+            && ui.ctx().is_being_dragged(splitter_id)
+            && ui.input(|i| i.pointer.primary_down());
+        if self.show_toolbox && !self.toolbox_minimized {
+            if dragging_splitter {
+                if let Some(pos) = ui.ctx().pointer_latest_pos() {
+                    self.toolbox_height = (bottom_edge_y - pos.y).clamp(90.0, max_toolbox_h);
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.toolbox_height = self.toolbox_height.clamp(90.0, max_toolbox_h);
+            }
+        }
+
+        let target_h = if !self.show_toolbox {
+            0.0
+        } else if self.toolbox_minimized {
+            28.0
+        } else {
+            self.toolbox_height.clamp(90.0, max_toolbox_h)
+        };
+        let anim_id = egui::Id::unique("toolbox_height_anim");
+        let anim_h = ui.ctx().animate_value_with_time(
+            anim_id,
+            target_h,
+            if dragging_splitter { 0.0 } else { 0.18 },
+        );
+        let animating = !dragging_splitter && (anim_h - target_h).abs() > 0.5;
+        if animating {
+            ui.ctx().request_repaint();
+        }
+
+        if anim_h > 0.5 {
             let toolbox_data = ToolboxData {
                 account: self.account.as_ref(),
                 positions: &self.positions,
@@ -365,9 +403,10 @@ impl AdvancedMetaApp {
                 lang: self.language,
             };
 
-            if self.toolbox_minimized {
+            if !animating && self.show_toolbox && self.toolbox_minimized {
                 egui::Panel::bottom("toolbox")
                     .resizable(false)
+                    .min_size(0.0)
                     .exact_size(28.0)
                     .show_separator_line(true)
                     .show(ui, |ui| {
@@ -381,26 +420,11 @@ impl AdvancedMetaApp {
                         actions = acts;
                         toolbox_panel_act = pact;
                     });
-            } else {
-                let avail_rect = ui.available_rect_before_wrap();
-                let bottom_edge_y = avail_rect.max.y;
-                let max_toolbox_h = (avail_rect.height() - 100.0).max(140.0);
-                let splitter_id = ui.scope_id().with("toolbox_splitter");
-
-                if ui.ctx().is_being_dragged(splitter_id)
-                    && ui.input(|i| i.pointer.primary_down())
-                {
-                    if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                        self.toolbox_height = (bottom_edge_y - pos.y).clamp(90.0, max_toolbox_h);
-                    }
-                    ui.ctx().request_repaint();
-                } else {
-                    self.toolbox_height = self.toolbox_height.clamp(90.0, max_toolbox_h);
-                }
-
+            } else if !animating && self.show_toolbox && !self.toolbox_minimized {
                 let panel_resp = egui::Panel::bottom("toolbox")
                     .resizable(false)
-                    .exact_size(self.toolbox_height)
+                    .min_size(0.0)
+                    .exact_size(target_h)
                     .show_separator_line(true)
                     .show(ui, |ui| {
                         let (acts, pact) = render_toolbox(
@@ -442,17 +466,62 @@ impl AdvancedMetaApp {
                 }
                 if split_resp.dragged() {
                     if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                        self.toolbox_height = (bottom_edge_y - pos.y).clamp(90.0, max_toolbox_h);
+                        let new_h = (bottom_edge_y - pos.y).clamp(90.0, max_toolbox_h);
+                        self.toolbox_height = new_h;
+                        ui.ctx().animate_value_with_time(anim_id, new_h, 0.0);
                     }
                     ui.ctx().request_repaint();
                 } else if split_resp.double_clicked() {
                     self.toolbox_height = 240.0;
+                    ui.ctx().animate_value_with_time(anim_id, 240.0, 0.0);
                 }
+            } else {
+                let layout_h = self.toolbox_height.clamp(90.0, max_toolbox_h);
+                let spacer_resp = egui::Panel::bottom("toolbox")
+                    .resizable(false)
+                    .min_size(0.0)
+                    .exact_size(anim_h)
+                    .frame(egui::Frame::NONE.fill(pal.panel_fill))
+                    .show_separator_line(true)
+                    .show(ui, |_| {});
+                let slide_rect = spacer_resp.response.rect;
+                egui::Area::new(egui::Id::unique("toolbox_slide_anim"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(slide_rect.min)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_clip_rect(slide_rect);
+                        ui.painter().rect_filled(slide_rect, 0.0, pal.panel_fill);
+                        egui::Frame::side_top_panel(ui.style())
+                            .fill(pal.panel_fill)
+                            .show(ui, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(
+                                        (slide_rect.width() - ui.style().spacing.window_margin.sum().x)
+                                            .max(120.0),
+                                        (layout_h - ui.style().spacing.window_margin.sum().y)
+                                            .max(20.0),
+                                    ),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        let (acts, pact) = render_toolbox(
+                                            ui,
+                                            &mut self.toolbox_state,
+                                            toolbox_data,
+                                            &mut tab_changed,
+                                            false,
+                                        );
+                                        actions = acts;
+                                        toolbox_panel_act = pact;
+                                    },
+                                );
+                            });
+                    });
             }
         }
 
         if tab_changed.is_some() && self.toolbox_minimized {
             self.toolbox_minimized = false;
+            ui.ctx().request_repaint();
         }
         if tab_changed == Some(ToolboxTab::Notifications) {
             self.notifications.mark_all_read();
@@ -461,10 +530,12 @@ impl AdvancedMetaApp {
             ToolboxPanelAction::None => {}
             ToolboxPanelAction::ToggleMinimize => {
                 self.toolbox_minimized = !self.toolbox_minimized;
+                ui.ctx().request_repaint();
             }
             ToolboxPanelAction::Hide => {
                 self.show_toolbox = false;
                 self.toolbox_minimized = false;
+                ui.ctx().request_repaint();
             }
         }
 

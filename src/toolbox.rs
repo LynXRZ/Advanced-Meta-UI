@@ -804,7 +804,10 @@ fn render_bordered_table(
             ui.painter()
                 .line_segment([header_rect.left_top(), header_rect.right_top()], border_stroke);
             ui.painter().line_segment(
-                [header_rect.left_bottom(), header_rect.right_bottom()],
+                [
+                    egui::Pos2::new(header_rect.min.x, header_rect.max.y - 0.5),
+                    egui::Pos2::new(header_rect.max.x, header_rect.max.y - 0.5),
+                ],
                 border_stroke,
             );
             ui.painter()
@@ -929,14 +932,23 @@ fn render_bordered_table(
                     if row_i % 2 == 1 {
                         ui.painter().rect_filled(row_rect, 0.0, zebra_fill);
                     }
-                    ui.painter().line_segment(
-                        [row_rect.left_top(), row_rect.right_top()],
-                        border_stroke,
-                    );
-                    ui.painter().line_segment(
-                        [row_rect.left_bottom(), row_rect.right_bottom()],
-                        border_stroke,
-                    );
+                    // Draw the divider above this row *after* any zebra fill so anti-aliasing
+                    // on odd rows never paints over the previous row's border.
+                    if row_i > 0 {
+                        ui.painter().line_segment(
+                            [row_rect.left_top(), row_rect.right_top()],
+                            border_stroke,
+                        );
+                    }
+                    if row_i + 1 == row_count {
+                        ui.painter().line_segment(
+                            [
+                                egui::Pos2::new(row_rect.min.x, row_rect.max.y - 0.5),
+                                egui::Pos2::new(row_rect.max.x, row_rect.max.y - 0.5),
+                            ],
+                            border_stroke,
+                        );
+                    }
                     ui.painter().line_segment(
                         [row_rect.left_top(), row_rect.left_bottom()],
                         border_stroke,

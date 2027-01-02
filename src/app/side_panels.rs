@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
 
 use crate::drawings::{DrawingGeometry, DrawingTool};
 use crate::i18n::{
-    alarm_hits_line, drawing_tool_label, remove_from_watchlist_hover,
+    drawing_tool_label, remove_from_watchlist_hover,
     remove_symbol_item, watchlist_row_hover, Language,
 };
 use crate::indicators::infer_digits;
@@ -1022,270 +1022,118 @@ impl AdvancedMetaApp {
         }
     }
 
-    pub(super) fn render_right_alarms(&mut self, ui: &mut egui::Ui, all_symbols: &[String]) -> Vec<ToolboxAction> {
+    pub(super) fn render_right_alarms(&mut self, ui: &mut egui::Ui, _all_symbols: &[String]) -> Vec<ToolboxAction> {
         let pal = ThemePalette::for_theme(self.theme);
         let lang = self.language;
         let s = self.s();
         let mut actions = Vec::new();
-        if self.toolbox_state.alert_symbol.is_empty() {
-            self.toolbox_state.alert_symbol = self.active_symbol().to_string();
-        }
 
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            egui::ComboBox::from_id_salt("right_alert_sym")
-                .selected_text(&self.toolbox_state.alert_symbol)
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for s in all_symbols {
-                        ui.selectable_value(&mut self.toolbox_state.alert_symbol, s.clone(), s);
-                    }
-                });
-
-            ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 48.0).max(20.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.toolbox_state.alert_value)
-                        .hint_text(s.alarms.price_value_hint)
-                        .desired_width(input_w),
-                );
-                if ui
-                    .small_button(s.alarms.now_btn)
-                    .on_hover_text(s.alarms.now_hover)
-                    .clicked()
-                {
-                    if let Some(tk) = self.ticks.get(&self.toolbox_state.alert_symbol) {
-                        let d = infer_digits(&self.toolbox_state.alert_symbol, None);
-                        self.toolbox_state.alert_value = format!("{:.d$}", tk.bid);
-                    }
-                }
-            });
-
-            ui.add(
-                egui::TextEdit::singleline(&mut self.toolbox_state.alert_note)
-                    .hint_text(s.alarms.note_hint)
-                    .desired_width(f32::INFINITY),
-            );
-
-            let priority_roman = |p: u8| match p {
-                1 => "I",
-                2 => "II",
-                3 => "III",
-                _ => "II",
-            };
-            let priority_color = |p: u8| match p {
-                1 => pal.err_fg,
-                2 => Color32::from_rgb(245, 140, 30),
-                _ => Color32::from_rgb(230, 200, 60),
-            };
-            ui.horizontal(|ui| {
-                ui.small(lang.pick([
-                    "Priority:",
-                    "Öncelik:",
-                    "Priorität:",
-                    "Priorité :",
-                    "Prioridad:",
-                    "Priorità:",
-                    "Prioridade:",
-                    "प्राथमिकता:",
-                    "Приоритет:",
-                    "ترجیح:",
-                ]));
-                for p in [1u8, 2, 3] {
-                    let selected = self.toolbox_state.alert_priority == p;
-                    let lbl = RichText::new(priority_roman(p)).strong().color(priority_color(p));
-                    if ui.selectable_label(selected, lbl).clicked() {
-                        self.toolbox_state.alert_priority = p;
-                        self.toolbox_state.alert_sound =
-                            crate::sound::AlarmSoundKind::default_for_priority(p);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.small(lang.pick([
-                    "Sound:",
-                    "Ses:",
-                    "Ton:",
-                    "Son :",
-                    "Sonido:",
-                    "Suono:",
-                    "Som:",
-                    "ध्वनि:",
-                    "Звук:",
-                    "آواز:",
-                ]));
-                egui::ComboBox::from_id_salt("right_alert_new_sound")
-                    .selected_text(self.toolbox_state.alert_sound.label(lang))
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for kind in crate::sound::AlarmSoundKind::ALL {
-                            ui.selectable_value(
-                                &mut self.toolbox_state.alert_sound,
-                                kind,
-                                kind.label(lang),
-                            );
-                        }
-                    });
-                if crate::ui_icons::small_icon_button(
-                    ui,
-                    crate::ui_icons::UiIcon::Play,
-                    11.0,
-                    ui.visuals().text_color(),
-                )
-                .on_hover_text(s.alarms.test_sound_hover)
-                .clicked()
-                {
-                    crate::sound::play_alarm_sound_kind(self.toolbox_state.alert_sound);
-                }
-            });
-            ui.horizontal(|ui| {
-                use crate::toolbox::AlarmRepeatMode;
-                ui.small(lang.pick([
-                    "Repeat:",
-                    "Tekrar:",
-                    "Wiederholen:",
-                    "Répéter :",
-                    "Repetir:",
-                    "Ripeti:",
-                    "Repetir:",
-                    "दोहराएँ:",
-                    "Повтор:",
-                    "دہرائیں:",
-                ]));
-                let is_once = matches!(self.toolbox_state.alert_repeat_mode, AlarmRepeatMode::Once);
-                let mut times = self.toolbox_state.alert_repeat_times.max(1);
-                let (nx_clicked, nx_changed) = repeat_nx_chip(ui, is_once, &mut times, lang);
-                if nx_clicked || nx_changed {
-                    self.toolbox_state.alert_repeat_times = times;
-                    self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::Once;
-                }
-                let is_mins = matches!(
-                    self.toolbox_state.alert_repeat_mode,
-                    AlarmRepeatMode::EveryMinutes(_)
-                );
-                let mut mins = self.toolbox_state.alert_repeat_minutes.max(1);
-                let (m_clicked, m_changed) = repeat_mins_chip(ui, is_mins, &mut mins, lang);
-                if m_clicked || m_changed {
-                    self.toolbox_state.alert_repeat_minutes = mins;
-                    self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::EveryMinutes(mins);
-                }
-                if ui
-                    .selectable_label(
-                        matches!(self.toolbox_state.alert_repeat_mode, AlarmRepeatMode::Constant),
+        let avail_w = ui.available_width();
+        let right_box_w = 112.0;
+        let left_box_max_w = (avail_w - right_box_w - 8.0).max(160.0);
+        ui.horizontal_top(|ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(left_box_max_w);
+                    ui.spacing_mut().slider_width = 72.0;
+                    let d = &mut self.alarm_display;
+                    ui.checkbox(&mut d.hide_triggered, s.alarms.hide_triggered);
+                    ui.checkbox(&mut d.show_line, s.alarms.show_line);
+                    ui.checkbox(
+                        &mut self.toolbox_state.alert_focus_chart,
                         lang.pick([
-                            "Const",
-                            "Sürekli",
-                            "Dauernd",
-                            "Continu",
-                            "Continuo",
-                            "Continuo",
-                            "Contínuo",
-                            "लगातार",
-                            "Постоянно",
-                            "مسلسل",
+                            "Bring to front",
+                            "Öne Getir",
+                            "In den Vordergrund",
+                            "Mettre au premier plan",
+                            "Traer al frente",
+                            "Porta in primo piano",
+                            "Trazer para frente",
+                            "सामने लाएँ",
+                            "На передний план",
+                            "سامنے لائیں",
                         ]),
-                    )
-                    .clicked()
-                {
-                    self.toolbox_state.alert_repeat_mode = AlarmRepeatMode::Constant;
-                }
-            });
-            ui.checkbox(
-                &mut self.toolbox_state.alert_focus_chart,
-                lang.pick([
-                    "Bring to front",
-                    "Öne Getir",
-                    "In den Vordergrund",
-                    "Mettre au premier plan",
-                    "Traer al frente",
-                    "Porta in primo piano",
-                    "Trazer para frente",
-                    "सामने लाएँ",
-                    "На передний план",
-                    "سامنے لائیں",
-                ]),
-            );
-
-            if ui
-                .add(egui::Button::new(s.alarms.create_alarm_btn).min_size(Vec2::new(ui.available_width(), 24.0)))
-                .clicked()
-            {
-                if let Ok(val) = self.toolbox_state.alert_value.trim().parse::<f64>() {
-                    if val > 0.0 {
-                        actions.push(ToolboxAction::AddAlert {
-                            symbol: self.toolbox_state.alert_symbol.clone(),
-                            value: val,
-                            note: self.toolbox_state.alert_note.trim().to_string(),
-                        });
-                        self.toolbox_state.alert_value.clear();
-                        self.toolbox_state.alert_note.clear();
-                    }
-                }
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let lbl = if self.alarm_sound { s.alarms.sound_on } else { s.alarms.sound_muted };
-                let col = if self.alarm_sound { pal.ok_fg } else { pal.muted_fg };
-                if ui
-                    .small_button(RichText::new(lbl).color(col))
-                    .on_hover_text(s.alarms.sound_toggle_hover)
-                    .clicked()
-                {
-                    self.alarm_sound = !self.alarm_sound;
-                    self.worker.sync_alarms(&self.alerts, self.alarm_sound);
-                }
-                if ui
-                    .small_button(s.alarms.test_sound_btn)
-                    .on_hover_text(s.alarms.test_sound_hover)
-                    .clicked()
-                {
-                    crate::sound::play_alarm_sound_kind(self.toolbox_state.alert_sound);
-                }
-                if self.worker.has_ringing_alarms()
-                    && crate::ui_icons::small_icon_text_button(
-                        ui,
-                        crate::ui_icons::UiIcon::Stop,
-                        11.0,
-                        pal.err_fg,
-                        RichText::new("Stop").color(pal.err_fg),
-                    )
-                    .clicked()
-                {
-                    self.worker.clear_ringing_alarms();
-                }
-            });
-        });
-
-        ui.add_space(4.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            let d = &mut self.alarm_display;
-            ui.checkbox(&mut d.hide_triggered, s.alarms.hide_triggered);
-            ui.checkbox(&mut d.show_line, s.alarms.show_line);
-            ui.horizontal(|ui| {
-                ui.label(s.alarms.line_style);
-                let style_name = |st: Option<crate::theme::LineStyle>| {
-                    st.map_or(s.alarms.theme_default, |st| super::shell::line_style_label(st, lang))
-                };
-                egui::ComboBox::from_id_salt("alarm_line_style")
-                    .selected_text(style_name(d.line_style))
-                    .show_ui(ui, |ui| {
-                        let styles = crate::theme::LineStyle::ALL.map(Some);
-                        for st in std::iter::once(None).chain(styles) {
-                            ui.selectable_value(&mut d.line_style, st, style_name(st));
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(s.alarms.line_style);
+                        let style_name = |st: Option<crate::theme::LineStyle>| {
+                            st.map_or(s.alarms.theme_default, |st| super::shell::line_style_label(st, lang))
+                        };
+                        egui::ComboBox::from_id_salt("alarm_line_style")
+                            .selected_text(style_name(d.line_style))
+                            .show_ui(ui, |ui| {
+                                let styles = crate::theme::LineStyle::ALL.map(Some);
+                                for st in std::iter::once(None).chain(styles) {
+                                    ui.selectable_value(&mut d.line_style, st, style_name(st));
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(s.alarms.line_width);
+                        ui.add(egui::Slider::new(&mut d.line_width, 0.5..=5.0));
+                    });
+                    ui.horizontal(|ui| {
+                        let mut custom = d.line_color.is_some();
+                        if ui.checkbox(&mut custom, s.alarms.line_color).changed() {
+                            d.line_color = custom.then(|| pal.alarm_line.to_array());
+                        }
+                        if let Some(c) = &mut d.line_color {
+                            ui.color_edit_button_srgba_unmultiplied(c);
+                        }
+                        let lbl = if self.alarm_sound { s.alarms.sound_on } else { s.alarms.sound_muted };
+                        let col = if self.alarm_sound { pal.ok_fg } else { pal.muted_fg };
+                        if ui
+                            .small_button(RichText::new(lbl).color(col))
+                            .on_hover_text(s.alarms.sound_toggle_hover)
+                            .clicked()
+                        {
+                            self.alarm_sound = !self.alarm_sound;
+                            self.worker.sync_alarms(&self.alerts, self.alarm_sound);
+                        }
+                        if self.worker.has_ringing_alarms()
+                            && crate::ui_icons::small_icon_text_button(
+                                ui,
+                                crate::ui_icons::UiIcon::Stop,
+                                11.0,
+                                pal.err_fg,
+                                RichText::new("Stop").color(pal.err_fg),
+                            )
+                            .clicked()
+                        {
+                            self.worker.clear_ringing_alarms();
                         }
                     });
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label(s.alarms.line_width);
-                ui.add(egui::Slider::new(&mut d.line_width, 0.5..=5.0));
-            });
-            ui.horizontal(|ui| {
-                let mut custom = d.line_color.is_some();
-                if ui.checkbox(&mut custom, s.alarms.line_color).changed() {
-                    d.line_color = custom.then(|| pal.alarm_line.to_array());
-                }
-                if let Some(c) = &mut d.line_color {
-                    ui.color_edit_button_srgba_unmultiplied(c);
-                }
+
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(98.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(lang.pick([
+                            "Notification",
+                            "Bildirim",
+                            "Benachrichtigung",
+                            "Notification",
+                            "Notificación",
+                            "Notifica",
+                            "Notificação",
+                            "सूचना",
+                            "Уведомление",
+                            "اطلاع",
+                        ]))
+                        .strong()
+                        .size(11.5),
+                    );
+                    ui.add_space(4.0);
+                    super::notifications::render_notification_placement_picker(
+                        ui,
+                        "alarm_notif_placement",
+                        &mut self.alarm_notification_position,
+                        &pal,
+                        lang,
+                    );
+                });
             });
         });
 
@@ -1317,12 +1165,68 @@ impl AdvancedMetaApp {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    priority_color(a.priority),
-                                    RichText::new(priority_roman(a.priority)).strong(),
+                                let p_col = priority_color(a.priority);
+                                let (p_rect, p_resp) = ui.allocate_exact_size(
+                                    egui::vec2(22.0, 18.0),
+                                    egui::Sense::click(),
                                 );
+                                let p_bg = if p_resp.hovered() {
+                                    p_col.gamma_multiply(0.22)
+                                } else {
+                                    pal.extreme_bg
+                                };
+                                let p_border = if p_resp.hovered() {
+                                    p_col
+                                } else {
+                                    p_col.gamma_multiply(0.55)
+                                };
+                                ui.painter().rect_filled(p_rect, 4.0, p_bg);
+                                ui.painter().rect_stroke(
+                                    p_rect,
+                                    4.0,
+                                    egui::Stroke::new(1.0, p_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    p_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    priority_roman(a.priority),
+                                    egui::FontId::proportional(11.5),
+                                    p_col,
+                                );
+                                if p_resp.clicked() {
+                                    a.priority = match a.priority {
+                                        1 => 2,
+                                        2 => 3,
+                                        _ => 1,
+                                    };
+                                    a.sound = crate::sound::AlarmSoundKind::default_for_priority(
+                                        a.priority,
+                                    );
+                                    alerts_modified = true;
+                                }
                                 ui.strong(&a.symbol);
                                 ui.monospace(format!("{} {}", a.condition.label(lang), a.value));
+                                egui::ComboBox::from_id_salt(("alarm_snd", a.id))
+                                    .selected_text(a.sound.label(lang))
+                                    .width(64.0)
+                                    .show_ui(ui, |ui| {
+                                        for kind in crate::sound::AlarmSoundKind::ALL {
+                                            if ui.selectable_value(&mut a.sound, kind, kind.label(lang)).changed() {
+                                                alerts_modified = true;
+                                            }
+                                        }
+                                    });
+                                if crate::ui_icons::small_icon_button(
+                                    ui,
+                                    crate::ui_icons::UiIcon::Play,
+                                    11.0,
+                                    ui.visuals().text_color(),
+                                )
+                                .clicked()
+                                {
+                                    crate::sound::play_alarm_sound_kind(a.sound);
+                                }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if crate::ui_icons::small_icon_button(
                                         ui,
@@ -1347,39 +1251,6 @@ impl AdvancedMetaApp {
                                         actions.push(ToolboxAction::ToggleAlert(a.id));
                                     }
                                 });
-                            });
-                            ui.horizontal(|ui| {
-                                for p in [1u8, 2, 3] {
-                                    let lbl = RichText::new(priority_roman(p))
-                                        .strong()
-                                        .color(priority_color(p));
-                                    if ui.selectable_label(a.priority == p, lbl).clicked()
-                                        && a.priority != p
-                                    {
-                                        a.priority = p;
-                                        alerts_modified = true;
-                                    }
-                                }
-                                egui::ComboBox::from_id_salt(("alarm_snd", a.id))
-                                    .selected_text(a.sound.label(lang))
-                                    .width(72.0)
-                                    .show_ui(ui, |ui| {
-                                        for kind in crate::sound::AlarmSoundKind::ALL {
-                                            if ui.selectable_value(&mut a.sound, kind, kind.label(lang)).changed() {
-                                                alerts_modified = true;
-                                            }
-                                        }
-                                    });
-                                if crate::ui_icons::small_icon_button(
-                                    ui,
-                                    crate::ui_icons::UiIcon::Play,
-                                    11.0,
-                                    ui.visuals().text_color(),
-                                )
-                                .clicked()
-                                {
-                                    crate::sound::play_alarm_sound_kind(a.sound);
-                                }
                             });
                             ui.horizontal(|ui| {
                                 use crate::toolbox::AlarmRepeatMode;
@@ -1442,21 +1313,18 @@ impl AdvancedMetaApp {
                                 {
                                     alerts_modified = true;
                                 }
+                                let note_w = ui.available_width().max(48.0);
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut a.note)
+                                            .hint_text(s.alarms.note_hint)
+                                            .desired_width(note_w),
+                                    )
+                                    .changed()
+                                {
+                                    alerts_modified = true;
+                                }
                             });
-                            if !a.note.is_empty() || a.hits > 0 {
-                                ui.horizontal(|ui| {
-                                    if a.hits > 0 {
-                                        ui.small(alarm_hits_line(
-                                            lang,
-                                            a.hits,
-                                            if a.last_triggered.is_empty() { "—" } else { &a.last_triggered },
-                                        ));
-                                    }
-                                    if !a.note.is_empty() {
-                                        ui.small(&a.note);
-                                    }
-                                });
-                            }
                         });
                     if card.response.hovered() || ui.rect_contains_pointer(card.response.rect) {
                         self.hovered_alarm_id = Some(a.id);
@@ -1625,10 +1493,12 @@ impl AdvancedMetaApp {
                                 crate::indicators::IndicatorKind::Rsi => {
                                     egui::Color32::from_rgb(168, 85, 247)
                                 }
-                                crate::indicators::IndicatorKind::Macd => pal.ema20,
+                                crate::indicators::IndicatorKind::Macd => {
+                                    egui::Color32::from_rgb(56, 189, 248)
+                                }
                                 _ => match count_same % 3 {
-                                    0 => pal.ema20,
-                                    1 => pal.ema50,
+                                    0 => egui::Color32::from_rgb(56, 189, 248),
+                                    1 => egui::Color32::from_rgb(245, 158, 11),
                                     _ => pal.accent,
                                 },
                             };
@@ -1757,8 +1627,15 @@ impl AdvancedMetaApp {
                                         ])
                                     });
                                     let mut p = target.period as u32;
-                                    let p_resp = ui.add(
-                                        egui::DragValue::new(&mut p).range(1..=1000).speed(1.0),
+                                    let p_resp = crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "ind_period",
+                                        &pal,
+                                        &mut p,
+                                        |v| egui::DragValue::new(v).range(1..=1000).speed(1.0),
+                                        1.0,
+                                        1.0,
+                                        1000.0,
                                     );
                                     if p_resp.changed() {
                                         target.period = p as usize;
@@ -1769,8 +1646,15 @@ impl AdvancedMetaApp {
                                     if target.kind == crate::indicators::IndicatorKind::Macd {
                                         ui.label("Slow");
                                         let mut sp = target.slow_period as u32;
-                                        let sp_resp = ui.add(
-                                            egui::DragValue::new(&mut sp).range(2..=1000).speed(1.0),
+                                        let sp_resp = crate::ui_icons::drag_with_thumbwheel(
+                                            ui,
+                                            "ind_slow",
+                                            &pal,
+                                            &mut sp,
+                                            |v| egui::DragValue::new(v).range(2..=1000).speed(1.0),
+                                            1.0,
+                                            2.0,
+                                            1000.0,
                                         );
                                         if sp_resp.changed() {
                                             target.slow_period = sp as usize;
@@ -1780,8 +1664,15 @@ impl AdvancedMetaApp {
 
                                         ui.label("Signal");
                                         let mut sg = target.signal_period as u32;
-                                        let sg_resp = ui.add(
-                                            egui::DragValue::new(&mut sg).range(1..=200).speed(1.0),
+                                        let sg_resp = crate::ui_icons::drag_with_thumbwheel(
+                                            ui,
+                                            "ind_signal",
+                                            &pal,
+                                            &mut sg,
+                                            |v| egui::DragValue::new(v).range(1..=200).speed(1.0),
+                                            1.0,
+                                            1.0,
+                                            200.0,
                                         );
                                         if sg_resp.changed() {
                                             target.signal_period = sg as usize;
@@ -1827,11 +1718,20 @@ impl AdvancedMetaApp {
                                         "Толщина",
                                         "موٹائی",
                                     ]));
-                                    let w_resp = ui.add(
-                                        egui::DragValue::new(&mut target.line_width)
-                                            .range(0.5..=8.0)
-                                            .speed(0.1)
-                                            .fixed_decimals(1),
+                                    let w_resp = crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "ind_width",
+                                        &pal,
+                                        &mut target.line_width,
+                                        |v| {
+                                            egui::DragValue::new(v)
+                                                .range(0.5..=8.0)
+                                                .speed(0.1)
+                                                .fixed_decimals(1)
+                                        },
+                                        0.1,
+                                        0.5,
+                                        8.0,
                                     );
                                     any_editing |= w_resp.dragged() || w_resp.has_focus();
                                     ui.end_row();
@@ -1850,11 +1750,20 @@ impl AdvancedMetaApp {
                                             "Отклонения",
                                             "انحراف",
                                         ]));
-                                        let d_resp = ui.add(
-                                            egui::DragValue::new(&mut target.deviations)
-                                                .range(0.1..=10.0)
-                                                .speed(0.1)
-                                                .fixed_decimals(1),
+                                        let d_resp = crate::ui_icons::drag_with_thumbwheel(
+                                            ui,
+                                            "ind_dev",
+                                            &pal,
+                                            &mut target.deviations,
+                                            |v| {
+                                                egui::DragValue::new(v)
+                                                    .range(0.1..=10.0)
+                                                    .speed(0.1)
+                                                    .fixed_decimals(1)
+                                            },
+                                            0.1,
+                                            0.1,
+                                            10.0,
                                         );
                                         any_editing |= d_resp.dragged() || d_resp.has_focus();
                                         ui.end_row();

@@ -21,7 +21,7 @@ mod types;
 pub use pair_match::{
     compute_account_pair_hash, has_verified_matches_for_accounts, is_pair_match_verified,
     load_pair_matches, replace_matches_for_pair, resolve_pair_match_for_accounts,
-    save_pair_matches,
+    resolve_pair_match_for_target, save_pair_matches,
 };
 #[allow(unused_imports)] // part of the public path; only tests use them today
 pub use pair_match::{compute_bar_similarity, resolve_pair_match};
@@ -102,7 +102,7 @@ fn format_trade_msg(action: &str, symbol: &str, vol: Option<f64>, res: &PipeTrad
     } else if !res.error.is_empty() {
         format!("{action}{vol_s} {symbol} FAILED: {}", res.error)
     } else {
-        format!("{action}{vol_s} {symbol} REJECTED ({}: {})", res.retcode, res.ret_comment)
+        format!("{action}{vol_s} {symbol} REJECTED ({})", res.ret_comment)
     }
 }
 
@@ -1805,6 +1805,25 @@ mod tests {
         assert_eq!(
             resolve_pair_match_for_accounts(
                 &saved, exe_a, 99999999, exe_b, 25410650, "NAS100", &avail_b
+            ),
+            None
+        );
+        // Target-only resolution works both with prev_exe and when prev_exe is unknown.
+        assert_eq!(
+            resolve_pair_match_for_target(
+                &saved, Some(exe_a), 26880967, exe_b, 25410650, "NAS100", &avail_b
+            ),
+            Some("USTEC".into())
+        );
+        assert_eq!(
+            resolve_pair_match_for_target(
+                &saved, None, 0, exe_b, 25410650, "NAS100", &avail_b
+            ),
+            Some("USTEC".into())
+        );
+        assert_eq!(
+            resolve_pair_match_for_target(
+                &saved, None, 0, exe_b, 99999999, "NAS100", &avail_b
             ),
             None
         );

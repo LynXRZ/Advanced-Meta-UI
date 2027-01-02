@@ -72,7 +72,7 @@ impl From<String> for NewsSource {
 }
 
 /// Current release version string used to detect first launch of a new version.
-pub const APP_VERSION: &str = "v0.2.1-Beta";
+pub const APP_VERSION: &str = "v0.2.2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NewsImpact {
@@ -311,6 +311,7 @@ impl Default for ChartTabConfig {
 pub enum FontPreset {
     #[serde(alias = "SharpClassic")]
     Tahoma,
+    #[default]
     #[serde(alias = "ModernUi")]
     SegoeUi,
     #[serde(alias = "ArialClean")]
@@ -318,7 +319,6 @@ pub enum FontPreset {
     Consolas,
     #[serde(alias = "PixelTerminal")]
     LucidaConsole,
-    #[default]
     Roboto,
     NirmalaUi,
     EguiDefault,
@@ -352,8 +352,7 @@ impl FontPreset {
     pub fn preferred_for_language(lang: crate::i18n::Language) -> Self {
         match lang {
             crate::i18n::Language::Hindi => Self::NirmalaUi,
-            crate::i18n::Language::Urdu => Self::SegoeUi,
-            _ => Self::Roboto,
+            _ => Self::SegoeUi,
         }
     }
 
@@ -399,6 +398,106 @@ pub fn normalize_timeframes(list: &mut Vec<Timeframe>) {
     list.dedup();
     if list.is_empty() {
         *list = Timeframe::ALL.to_vec();
+    }
+}
+
+/// Screen placement for toast notifications and alarm popups (4 corners + 2 centers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum NotificationPosition {
+    TopLeft,
+    #[default]
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl NotificationPosition {
+    pub const ALL: [Self; 6] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn label(self, lang: crate::i18n::Language) -> &'static str {
+        match self {
+            Self::TopLeft => lang.pick([
+                "Top Left",
+                "Üst Sol",
+                "Oben links",
+                "Haut gauche",
+                "Arriba izquierda",
+                "In alto a sinistra",
+                "Superior esquerdo",
+                "ऊपर बाएँ",
+                "Сверху слева",
+                "اوپر بائیں",
+            ]),
+            Self::TopCenter => lang.pick([
+                "Top Center",
+                "Üst Orta",
+                "Oben Mitte",
+                "Haut centre",
+                "Arriba centro",
+                "In alto al centro",
+                "Superior centro",
+                "ऊपर बीच",
+                "Сверху по центру",
+                "اوپر درمیان",
+            ]),
+            Self::TopRight => lang.pick([
+                "Top Right",
+                "Üst Sağ",
+                "Oben rechts",
+                "Haut droite",
+                "Arriba derecha",
+                "In alto a destra",
+                "Superior direito",
+                "ऊपर दाएँ",
+                "Сверху справа",
+                "اوپر دائیں",
+            ]),
+            Self::BottomLeft => lang.pick([
+                "Bottom Left",
+                "Alt Sol",
+                "Unten links",
+                "Bas gauche",
+                "Abajo izquierda",
+                "In basso a sinistra",
+                "Inferior esquerdo",
+                "नीचे बाएँ",
+                "Снизу слева",
+                "نیچے بائیں",
+            ]),
+            Self::BottomCenter => lang.pick([
+                "Bottom Center",
+                "Alt Orta",
+                "Unten Mitte",
+                "Bas centre",
+                "Abajo centro",
+                "In basso al centro",
+                "Inferior centro",
+                "नीचे बीच",
+                "Снизу по центру",
+                "نیچے درمیان",
+            ]),
+            Self::BottomRight => lang.pick([
+                "Bottom Right",
+                "Alt Sağ",
+                "Unten rechts",
+                "Bas droite",
+                "Abajo derecha",
+                "In basso a destra",
+                "Inferior direito",
+                "नीचे दाएँ",
+                "Снизу справа",
+                "نیچے دائیں",
+            ]),
+        }
     }
 }
 
@@ -491,6 +590,10 @@ pub struct WorkspaceConfig {
     pub language: crate::i18n::Language,
     pub alarm_sound: bool,
     pub alarm_display: crate::toolbox::AlarmDisplay,
+    #[serde(default)]
+    pub notification_position: NotificationPosition,
+    #[serde(default)]
+    pub alarm_notification_position: NotificationPosition,
     pub show_toolbar: bool,
     pub show_drawing_toolbar: bool,
     pub show_status_bar: bool,
@@ -634,6 +737,8 @@ impl Default for WorkspaceConfig {
             language: crate::i18n::Language::detect_system(),
             alarm_sound: true,
             alarm_display: Default::default(),
+            notification_position: NotificationPosition::TopCenter,
+            alarm_notification_position: NotificationPosition::TopCenter,
             show_toolbar: true,
             show_drawing_toolbar: true,
             show_status_bar: true,
@@ -822,9 +927,11 @@ fn sanitize_pane_config(pane: &mut PaneConfig) {
     }
     if !pane.manual_min_price.is_finite()
         || !pane.manual_max_price.is_finite()
-        || pane.manual_max_price <= pane.manual_min_price
     {
         pane.auto_price_scale = true;
+        pane.manual_min_price = 0.0;
+        pane.manual_max_price = 0.0;
+    } else if pane.manual_max_price <= pane.manual_min_price {
         pane.manual_min_price = 0.0;
         pane.manual_max_price = 0.0;
     }
@@ -1436,6 +1543,8 @@ mod tests {
                 line_width: 2.5,
                 hide_triggered: true,
             },
+            notification_position: NotificationPosition::TopRight,
+            alarm_notification_position: NotificationPosition::BottomLeft,
             show_toolbar: false,
             show_drawing_toolbar: false,
             show_status_bar: true,
@@ -1623,11 +1732,11 @@ mod tests {
             assert_eq!(serde_json::from_str::<FontPreset>(&json).unwrap(), preset);
         }
         let old: WorkspaceConfig = serde_json::from_str(r#"{"show_grid":false}"#).unwrap();
-        assert_eq!(old.font_preset, FontPreset::Roboto);
+        assert_eq!(old.font_preset, FontPreset::SegoeUi);
         assert_eq!(old.font_size, 13.0);
         assert!(!old.show_grid);
         let new = WorkspaceConfig::default();
-        assert_eq!((new.font_preset, new.font_size), (FontPreset::Roboto, 13.0));
+        assert_eq!((new.font_preset, new.font_size), (FontPreset::SegoeUi, 13.0));
         for size in [10.5, 12.5, 13.0, 17.5] {
             let mut cfg = WorkspaceConfig { font_size: size, ..Default::default() };
             cfg.sanitize();

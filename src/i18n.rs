@@ -1355,23 +1355,18 @@ const WELCOME_EN: WelcomeStrings = WelcomeStrings {
     changed_heading: "Changed",
     fixed_heading: "Fixed",
     added_items: &[
-        "RSI & MACD Oscillators: RSI and MACD (12, 26, 9) in resizable sub-panes above the time bar, with customizable periods, colors, and line widths.",
-        "Multi-Language Support: 8 new languages, automatic Windows UI language detection on first launch, and per-language font filtering and auto-switching.",
-        "Renderer Benchmark & Performance Tab: wgpu (DirectX 12 / Vulkan) alongside OpenGL with a one-time benchmark, a new Settings -> Performance tab, and a Dynamic Indicator Calculation toggle.",
-        "Update Checker: Startup release-date check against GitHub Releases and a Check for Updates button in the Information drawer.",
-        "Timezone & FX Sessions: Auto/manual UTC offset selection in Settings and hourly markers on the FX Sessions timeline above News.",
-        "Chart Trade Actions & Partial Close: SL/TP on hover, right/middle-click close/cancel on trade lines, and Partial Close in Toolbox Trades with Multi-Account copy.",
+        "Setup Tool Extra Options: Tabbed Multiple TPs (TP1–TP5 with adjustable lots and 3D thumbwheels) and Cluster Entry, wired to Multi Accounts and Guardian.",
+        "Notification & Alarm Placement: 6-position placement picker (4 corners + 2 centers, default Top Center) in the Alarms drawer and Settings -> General.",
+        "Ctrl+Drag Multi-Drawing Selection & Alarm Notes: Box-select, move, or delete multiple drawings at once (including Brush), plus inline notes on alarm cards.",
+        "Bottom-Bar Clock & Windows Installers: Clickable clock/timezone selector with DST support, plus Inno Setup (.exe) and WiX (.msi) build scripts.",
     ],
     changed_items: &[
-        "Split Config Files: workspace.json split into workspace.json, drawings.json, accounts.json, and guardian.json.",
-        "Alarms, Toolbar & Right Rail: Alarms standardized on Crosses with Active/Passive toggles, Volume moved to Indicators, News toggle on the top bar, Calendar tab removed, Multi Accounts and Guardian placed between Information and Settings.",
-        "Windowed Top Bar & Dragging: Timeframes collapse into a drop-down when windowed, the top bar no longer wraps over window controls, and the window can be dragged from anywhere on it.",
-        "Restricted Mode Defaults: Multi Accounts and Guardian now default to off when Restricted Mode is disabled.",
+        "UI, Theme & Animations: Segoe UI 13 px default font, smooth Dark/Light switch in Settings -> Themes, larger rail icons, smooth right-drawer and Toolbox animations, and compact 2-line Alarm cards with priority-synced sounds.",
+        "Setup Tool R-Multiple & Tabs: Post-execution SL moves recalculate SL R without shifting TP R; '+' tab search, multi-chart symbol duplication, broker symbol auto-switching, and persistent chart auto-scale.",
+        "FX Sessions & News: Sessions gray out when markets are closed, with TradingView and FXStreet future-news supplements.",
     ],
     fixed_items: &[
-        "CPU & Rendering Performance: Removed idle drawings.json serialization, capped background repaints, added indicator caching and line decimation, and fixed the closed-market candle refetch loop.",
-        "Candle History & Pipe Stability: Per-call timeouts for MT5 pipe I/O, candle caching with 2,000-candle preloading, and no more disconnects on tab switches or unavailable symbols.",
-        "Setup Tool, Toolbox & Oscillators: Auto mode on the last candle defaults to a market order; fixed Toolbox tab hover cursor, Multi-Account partial-close sync, and crosshair time badge bounds.",
+        "UX, Tray & Layout: Hidden raw MT5 retcodes from notifications, foregrounded tray Exit dialog, fixed Toolbox grid lines, right drawer animation/Alarms layout, and moved hit counts to Toolbox Alarms only.",
     ],
 };
 
@@ -1391,23 +1386,18 @@ const WELCOME_TR: WelcomeStrings = WelcomeStrings {
     changed_heading: "Değiştirilenler",
     fixed_heading: "Düzeltilenler",
     added_items: &[
-        "RSI ve MACD Osilatörleri: Zaman çubuğunun üstünde boyutlandırılabilir alt panellerde RSI ve MACD (12, 26, 9); periyot, renk ve çizgi kalınlığı ayarlanabilir.",
-        "Çoklu Dil Desteği: 8 yeni dil, ilk açılışta Windows arayüz dilinin otomatik algılanması ve dile göre yazı tipi filtreleme ile otomatik geçiş.",
-        "Grafik Motoru Testi ve Performans Sekmesi: OpenGL'in yanında wgpu (DirectX 12 / Vulkan) ve tek seferlik hız testi, yeni Ayarlar -> Performans sekmesi ve Dinamik Gösterge Hesaplama seçeneği.",
-        "Güncelleme Denetleyicisi: Açılışta GitHub Releases üzerinden sürüm tarihi kontrolü ve Bilgi panelinde Güncellemeleri Kontrol Et butonu.",
-        "Saat Dilimi ve FX Seansları: Ayarlar'da otomatik/manuel UTC farkı seçimi ve Haberler üzerindeki FX Seansları çizelgesinde saat işaretleri.",
-        "Grafikten İşlem ve Kısmi Kapatma: Üzerine gelince SL/TP görünümü, işlem çizgilerinde sağ/orta tıkla kapatma/iptal ve Araç Kutusu İşlemler'de Çok Hesap kopyalamalı Kısmi Kapatma.",
+        "Setup Aracı Ekstra Seçenekler: Çoklu TP (TP1–TP5 ayarlanabilir lot ve 3D ayar tekerlekleri) ve Kademeli Giriş (Cluster Entry) sekmeleri; Çoklu Hesap ve Guardian ile tam uyumlu.",
+        "Bildirim ve Alarm Konumu: Alarmlar paneli ve Ayarlar -> Genel sekmesinde 6 konumlu (4 köşe + 2 orta, varsayılan Üst Orta) bildirim yerleşim seçicisi.",
+        "Ctrl+Sürükle Çoklu Çizim Seçimi ve Alarm Notları: Fırça dahil birden fazla çizimi kutuyla seçip taşıma/silme ve alarm kartlarında satır içi not alanı.",
+        "Alt Çubuk Saati ve Windows Kurulumu: DST destekli tıklanabilir saat/saat dilimi seçici ile Inno Setup (.exe) ve WiX (.msi) kurulum betikleri.",
     ],
     changed_items: &[
-        "Ayrılmış Yapılandırma Dosyaları: workspace.json; workspace.json, drawings.json, accounts.json ve guardian.json olarak ayrıldı.",
-        "Alarmlar, Araç Çubuğu ve Sağ Şerit: Alarmlar Aktif/Pasif düğmeli Crosses'ta standartlaştı, Hacim Göstergeler'e ve Haberler düğmesi üst çubuğa taşındı, Takvim sekmesi kaldırıldı, Çoklu Hesaplar ve Guardian, Bilgi ile Ayarlar arasına alındı.",
-        "Pencereli Üst Çubuk ve Sürükleme: Pencere modunda zaman dilimleri açılır listede toplanır, üst çubuk pencere düğmelerinin üstüne taşmaz ve pencere üst çubuğun her yerinden sürüklenebilir.",
-        "Kısıtlı Mod Varsayılanları: Kısıtlı Mod kapalıyken Çoklu Hesaplar ve Guardian artık varsayılan olarak kapalı.",
+        "Arayüz, Tema ve Animasyonlar: Varsayılan Segoe UI 13 px yazı tipi, Ayarlar -> Temalar altında akıcı Açık/Koyu geçişi, daha büyük şerit simgeleri, akıcı sağ çekmece ve Araç Kutusu animasyonları, öncelikle eşleşen sesli 2 satırlı kompakt Alarm kartları.",
+        "Setup R Değeri ve Sekmeler: İşlem açıldıktan sonra SL değişimi TP R değerini bozmadan SL R'yi günceller; '+' sekme araması, çoklu grafikte sembol çoğaltma, aracı kurum değişiminde otomatik sembol eşleme ve kalıcı Oto ölçek ayarı.",
+        "FX Seansları ve Haberler: Piyasa kapalıyken seanslar grileşir; gelecek haberler için TradingView ve FXStreet desteği eklendi.",
     ],
     fixed_items: &[
-        "CPU ve Çizim Performansı: Boştayken drawings.json yazımı kaldırıldı, arka plan yenilemeleri sınırlandı, gösterge önbelleği ve çizgi seyreltme eklendi, kapalı piyasada mum yeniden çekme döngüsü düzeltildi.",
-        "Mum Geçmişi ve Bağlantı Kararlılığı: MT5 pipe işlemlerine zaman aşımı, 2.000 mumluk ön yüklemeli önbellek; sekme değiştirirken ve mevcut olmayan sembollerde bağlantı artık kopmuyor.",
-        "Setup Aracı, Araç Kutusu ve Osilatörler: Son mumda Otomatik mod artık piyasa emri açar; Araç Kutusu sekme imleci, Çok Hesap kısmi kapatma eşitlemesi ve artı imleç saat etiketinin sınırları düzeltildi.",
+        "Kullanılabilirlik ve Düzen: Bildirimlerdeki ham MT5 dönüş kodları gizlendi, sistem tepsisi Çıkış onayı öne getirildi, Araç Kutusu ızgara çizgileri ve sağ çekmece/Alarmlar düzeni düzeltildi, tetiklenme sayısı yalnızca Araç Kutusu Alarmlar'da bırakıldı.",
     ],
 };
 
@@ -1916,6 +1906,7 @@ pub fn add_symbol_btn(lang: Language, sym: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct AlarmsStrings {
     pub price_value_hint: &'static str,
     pub now_btn: &'static str,
@@ -1984,14 +1975,6 @@ const ALARMS_TR: AlarmsStrings = AlarmsStrings {
     armed_label: "Aktif",
     paused_label: "Pasif",
 };
-
-/// "Hits: {n} ({last_triggered})" alarm history line.
-pub fn alarm_hits_line(lang: Language, hits: u32, last_triggered: &str) -> String {
-    match lang {
-        Language::English | Language::Turkish => format!("Hits: {hits} ({last_triggered})"),
-        lang => foreign!(lang, alarm_hits_line, hits, last_triggered),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Guardian panel (src/app/guardian.rs)
@@ -2833,15 +2816,11 @@ pub fn connected_account_mail_body(
     }
 }
 
-/// "Order #{ticket}: {comment} (retcode={retcode}, price={price})".
+/// "Order #{ticket}: {comment} (price={price})".
 pub fn order_result_msg(lang: Language, ticket: u64, comment: &str, retcode: u32, price: f64) -> String {
     match lang {
-        Language::English => format!(
-            "Order #{ticket}: {comment} (retcode={retcode}, price={price})"
-        ),
-        Language::Turkish => format!(
-            "Emir #{ticket}: {comment} (retcode={retcode}, fiyat={price})"
-        ),
+        Language::English => format!("Order #{ticket}: {comment} (price={price})"),
+        Language::Turkish => format!("Emir #{ticket}: {comment} (fiyat={price})"),
         lang => foreign!(lang, order_result_msg, ticket, comment, retcode, price),
     }
 }
@@ -2855,11 +2834,11 @@ pub fn order_executed_subject(lang: Language, ticket: u64) -> String {
     }
 }
 
-/// "Order Rejected ({retcode})" mail subject.
+/// "Order Rejected" mail subject.
 pub fn order_rejected_subject(lang: Language, retcode: u32) -> String {
     match lang {
-        Language::English => format!("Order Rejected ({retcode})"),
-        Language::Turkish => format!("Emir Reddedildi ({retcode})"),
+        Language::English => "Order Rejected".to_string(),
+        Language::Turkish => "Emir Reddedildi".to_string(),
         lang => foreign!(lang, order_rejected_subject, retcode),
     }
 }
@@ -2947,7 +2926,9 @@ pub struct SetupMenuStrings {
     pub entry_label: &'static str,
     pub sl_label: &'static str,
     pub tp_label: &'static str,
+    #[allow(dead_code)]
     pub split_entries_label: &'static str,
+    #[allow(dead_code)]
     pub extra_tps_label: &'static str,
     pub add_tp_btn: &'static str,
     pub place_orders_btn: &'static str,

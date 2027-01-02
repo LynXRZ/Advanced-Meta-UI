@@ -1,4 +1,7 @@
 target/
+dist/
+*.wixobj
+*.wixpdb
 python/__pycache__/
 mql5/*.log
 mql5/*.ex5
@@ -12,3 +15,6 @@ desktop.ini
 *.snk
 TODO.txt
 build-release.bat
+build-setup.bat
+wix/
+installer/

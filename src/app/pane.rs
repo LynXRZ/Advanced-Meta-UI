@@ -9,7 +9,6 @@ use crate::drawings::ChartDrawing;
 use crate::indicators::{infer_digits, needs_latest_bar_refresh};
 use crate::protocol::{BarItem, DriverCommand, Timeframe};
 
-use super::side_panels::DEFAULT_WATCHLIST;
 use super::AdvancedMetaApp;
 
 pub(super) const MAX_EMPTY_RETRIES: u32 = 15;
@@ -646,24 +645,11 @@ impl AdvancedMetaApp {
         }
 
         if self.panes.len() < target {
-            let mut candidates: Vec<String> = self.watchlist.clone();
-            if let Some(h) = &self.hello {
-                for s in &h.symbols {
-                    if !candidates.contains(s) {
-                        candidates.push(s.clone());
-                    }
-                }
-            }
-            for fallback in DEFAULT_WATCHLIST {
-                let s = fallback.to_string();
-                if !candidates.contains(&s) {
-                    candidates.push(s);
-                }
-            }
-            if candidates.is_empty() {
-                candidates.push("EURUSD".into());
-            }
-
+            let sym = self
+                .panes
+                .first()
+                .map(|p| p.symbol.clone())
+                .unwrap_or_else(|| self.active_symbol().to_string());
             let active_tf = self.active_timeframe();
             let tool = self.active_pane().chart_state.drawings.active_tool;
             let lock = self.active_pane().chart_state.drawings.lock_tool;
@@ -671,14 +657,9 @@ impl AdvancedMetaApp {
 
             let start_len = self.panes.len();
             while self.panes.len() < target {
-                let sym = candidates
-                    .iter()
-                    .find(|c| !self.panes.iter().any(|p| p.symbol == **c))
-                    .cloned()
-                    .unwrap_or_else(|| candidates[self.panes.len() % candidates.len()].clone());
                 let id = self.next_id;
                 self.next_id += 1;
-                let mut pane = ChartPane::new(id, sym, active_tf);
+                let mut pane = ChartPane::new(id, sym.clone(), active_tf);
                 pane.chart_state.drawings.select_tool(tool);
                 pane.chart_state.drawings.lock_tool = lock;
                 pane.chart_state.drawings.show_drawings = show_drawings;
@@ -748,11 +729,6 @@ impl AdvancedMetaApp {
         self.sync_subscriptions();
         self.request_all_pane_bars();
         self.refresh_stale_magnifiers();
-    }
-
-    pub(super) fn add_chart_tab(&mut self) {
-        let sym = self.active_symbol().to_string();
-        self.add_chart_tab_with_symbol(&sym);
     }
 
     pub(super) fn add_chart_tab_with_symbol(&mut self, sym: &str) {

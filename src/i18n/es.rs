@@ -398,23 +398,18 @@ const WELCOME: WelcomeStrings = WelcomeStrings {
     changed_heading: "Cambiado",
     fixed_heading: "Corregido",
     added_items: &[
-        "Osciladores RSI y MACD: RSI y MACD (12, 26, 9) en subpaneles redimensionables sobre la barra de tiempo, con periodos, colores y grosores personalizables.",
-        "Soporte multiidioma: 8 idiomas nuevos, detección automática del idioma de Windows en el primer inicio y filtrado y cambio automático de fuente por idioma.",
-        "Benchmark gráfico y pestaña Rendimiento: wgpu (DirectX 12 / Vulkan) junto a OpenGL con una prueba única, nueva pestaña Configuración -> Rendimiento y opción de cálculo dinámico de indicadores.",
-        "Comprobador de actualizaciones: comprobación al inicio de la fecha de versión en GitHub Releases y botón Buscar actualizaciones en el panel de Información.",
-        "Zona horaria y sesiones FX: desfase UTC automático o manual en Configuración y marcas horarias en la línea de sesiones FX sobre Noticias.",
-        "Operaciones en el gráfico y cierre parcial: SL/TP al pasar el cursor, cerrar/cancelar con clic derecho o central en las líneas y cierre parcial en Operaciones de la Caja de herramientas con copia multicuenta.",
+        "Opciones extra de la herramienta Setup: pestañas de TP múltiples (TP1–TP5 con lotes ajustables y ruedas 3D) y Cluster Entry, conectadas con Multicuentas y Guardian.",
+        "Ubicación de notificaciones y alarmas: selector de 6 posiciones (4 esquinas + 2 centrales, arriba al centro por defecto) en el panel de Alarmas y en Configuración -> General.",
+        "Selección múltiple de dibujos con Ctrl+arrastrar y notas de alarma: seleccione por recuadro, mueva o elimine varios dibujos a la vez (incluido el Pincel), además de notas integradas en las tarjetas de alarma.",
+        "Reloj en la barra inferior e instaladores de Windows: selector de reloj/zona horaria con un clic y horario de verano, más scripts de compilación para Inno Setup (.exe) y WiX (.msi).",
     ],
     changed_items: &[
-        "Configuración dividida: workspace.json se separa en workspace.json, drawings.json, accounts.json y guardian.json.",
-        "Alarmas, barra y panel derecho: alarmas unificadas en «Crosses» con interruptores Activa/Pasiva, Volumen pasa a Indicadores y el botón Noticias a la barra superior, se elimina la pestaña Calendario y Multicuentas y Guardian se sitúan entre Información y Configuración.",
-        "Barra superior en ventana: las temporalidades se agrupan en un desplegable, la barra ya no invade los controles de ventana y se puede arrastrar la ventana desde cualquier punto de ella.",
-        "Valores del modo restringido: Multicuentas y Guardian quedan desactivados por defecto cuando el modo restringido está desactivado.",
+        "Interfaz, tema y animaciones: fuente predeterminada Segoe UI 13 px, cambio suave entre Oscuro y Claro en Configuración -> Temas, iconos laterales más grandes, animaciones fluidas del panel derecho y de la Caja de herramientas y tarjetas de alarma compactas de 2 líneas con sonidos según la prioridad.",
+        "Múltiplo R y pestañas en la herramienta Setup: mover el SL tras la ejecución recalcula la R del SL sin desplazar la R del TP; búsqueda en la pestaña «+», duplicación de símbolo en varios gráficos, cambio automático al símbolo del bróker y autoescala persistente del gráfico.",
+        "Sesiones FX y noticias: las sesiones se muestran en gris con los mercados cerrados, y TradingView y FXStreet complementan las noticias futuras.",
     ],
     fixed_items: &[
-        "CPU y rendimiento gráfico: eliminada la serialización de drawings.json en reposo, repintados en segundo plano limitados, caché de indicadores y simplificación de líneas, y corregido el bucle de recarga de velas con mercado cerrado.",
-        "Historial de velas y estabilidad de la conexión: límites de tiempo en las llamadas al pipe de MT5, caché con precarga de 2.000 velas y sin desconexiones al cambiar de pestaña o con símbolos no disponibles.",
-        "Herramienta Setup, herramientas y osciladores: el modo Auto en la última vela usa orden a mercado; corregidos el cursor de las pestañas, la sincronización de cierres parciales multicuenta y los límites de la etiqueta horaria del cursor en cruz.",
+        "Experiencia de uso, bandeja y diseño: ocultados los retcodes de MT5 en las notificaciones, el diálogo Salir de la bandeja aparece en primer plano, corregidas las líneas de la cuadrícula de la Caja de herramientas y la animación y el diseño de Alarmas del panel derecho, y los contadores de activaciones pasan solo a Alarmas de la Caja de herramientas.",
     ],
 };
 
@@ -835,10 +830,6 @@ pub(super) fn add_symbol_btn(sym: &str) -> String {
     format!("+ {sym}")
 }
 
-pub(super) fn alarm_hits_line(hits: u32, last_triggered: &str) -> String {
-    format!("Activaciones: {hits} ({last_triggered})")
-}
-
 pub(super) fn daily_loss_breach_desc(current: f64, limit: f64) -> String {
     format!("límite de pérdida diaria alcanzado (${current:.2} / límite ${limit:.2})")
 }
@@ -1016,16 +1007,16 @@ pub(super) fn connected_account_mail_body(
     )
 }
 
-pub(super) fn order_result_msg(ticket: u64, comment: &str, retcode: u32, price: f64) -> String {
-    format!("Orden #{ticket}: {comment} (retcode={retcode}, precio={price})")
+pub(super) fn order_result_msg(ticket: u64, comment: &str, _retcode: u32, price: f64) -> String {
+    format!("Orden #{ticket}: {comment} (precio={price})")
 }
 
 pub(super) fn order_executed_subject(ticket: u64) -> String {
     format!("Orden ejecutada #{ticket}")
 }
 
-pub(super) fn order_rejected_subject(retcode: u32) -> String {
-    format!("Orden rechazada ({retcode})")
+pub(super) fn order_rejected_subject(_retcode: u32) -> String {
+    "Orden rechazada".to_string()
 }
 
 pub(super) fn multi_log_tag(label: &str) -> String {

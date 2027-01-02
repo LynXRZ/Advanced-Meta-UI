@@ -19,12 +19,20 @@ pub(super) struct SymbolSearch {
     selected: usize,
     cursor_placed: bool,
     pub(super) add_to_watchlist: bool,
+    pub(super) open_in_new_tab: bool,
 }
 
 impl SymbolSearch {
     pub(super) fn for_watchlist() -> Self {
         Self {
             add_to_watchlist: true,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn for_new_tab() -> Self {
+        Self {
+            open_in_new_tab: true,
             ..Default::default()
         }
     }
@@ -381,11 +389,15 @@ impl AdvancedMetaApp {
             });
 
         if let Some(symbol) = picked {
-            if state.add_to_watchlist {
-                self.add_watchlist_symbol(symbol.clone());
-            }
-            if let Some(tf) = self.panes.get(self.active_pane).map(|p| p.timeframe) {
-                self.switch_symbol_or_tf(symbol, tf);
+            if state.open_in_new_tab {
+                self.add_chart_tab_with_symbol(&symbol);
+            } else {
+                if state.add_to_watchlist {
+                    self.add_watchlist_symbol(symbol.clone());
+                }
+                if let Some(tf) = self.panes.get(self.active_pane).map(|p| p.timeframe) {
+                    self.switch_symbol_or_tf(symbol, tf);
+                }
             }
         } else if !modal.should_close() {
             self.symbol_search = Some(state);

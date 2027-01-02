@@ -183,6 +183,7 @@ pub enum DragMode {
     TradeLine,
     AlarmLine,
     Drawing,
+    SelectionBox,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -309,6 +310,7 @@ pub struct ChartState {
     pub prev_bar_count: usize,
     pub osc_height: f32,
     pub indicator_cache: Option<IndicatorCache>,
+    pub initial_risk_by_ticket: std::collections::HashMap<u64, f64>,
     /// Whether this pane's magnifier (lower-timeframe detail lens, shown near the
     /// cursor while hovering) is turned on. Per-pane, transient -- not persisted.
     pub magnifier_enabled: bool,
@@ -387,6 +389,7 @@ impl Default for ChartState {
             prev_bar_count: 0,
             osc_height: 140.0,
             indicator_cache: None,
+            initial_risk_by_ticket: std::collections::HashMap::new(),
             magnifier_enabled: false,
             magnifier_diameter: DEFAULT_MAGNIFIER_DIAMETER,
             magnifier_chord_active: false,
@@ -410,6 +413,7 @@ pub struct ChartParams<'a> {
     pub server_offset: i64,
     pub positions: &'a [PositionItem],
     pub orders: &'a [OrderItem],
+    pub initial_risk_by_ticket: &'a std::collections::HashMap<u64, f64>,
     pub history_deals: &'a [HistoryDealItem],
     pub alerts: &'a [PriceAlert],
     pub hovered_alarm_id: Option<u64>,

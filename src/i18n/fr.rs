@@ -361,23 +361,18 @@ const WELCOME: WelcomeStrings = WelcomeStrings {
     changed_heading: "Modifications",
     fixed_heading: "Corrections",
     added_items: &[
-        "Oscillateurs RSI et MACD : RSI et MACD (12, 26, 9) dans des sous-panneaux redimensionnables au-dessus de la barre de temps, avec périodes, couleurs et épaisseurs personnalisables.",
-        "Prise en charge multilingue : 8 nouvelles langues, détection automatique de la langue de Windows au premier lancement, filtrage et changement automatique de police par langue.",
-        "Benchmark graphique et onglet Performance : wgpu (DirectX 12 / Vulkan) en plus d'OpenGL avec un test unique, nouvel onglet Paramètres -> Performance et option de calcul dynamique des indicateurs.",
-        "Vérification des mises à jour : contrôle de la date de version sur GitHub Releases au démarrage et bouton Rechercher des mises à jour dans le panneau Informations.",
-        "Fuseau horaire et sessions FX : décalage UTC automatique ou manuel dans les Paramètres et repères horaires sur la frise des sessions FX au-dessus des Actualités.",
-        "Actions sur graphique et clôture partielle : SL/TP au survol, clôture/annulation par clic droit ou central sur les lignes, et clôture partielle dans les trades de la boîte à outils avec copie multi-comptes.",
+        "Options supplémentaires de l'outil Setup : onglets TP multiples (TP1–TP5 avec lots réglables et molettes 3D) et Cluster Entry, reliés à Multi-comptes et Guardian.",
+        "Placement des notifications et alarmes : choix parmi 6 positions (4 coins + 2 centres, en haut au centre par défaut) dans le volet Alarmes et dans Paramètres -> Général.",
+        "Sélection multiple de dessins par Ctrl+glisser et notes d'alarme : sélectionnez par cadre, déplacez ou supprimez plusieurs dessins à la fois (Pinceau compris), avec des notes directement sur les cartes d'alarme.",
+        "Horloge de la barre inférieure et installateurs Windows : sélecteur d'horloge/fuseau horaire cliquable avec gestion de l'heure d'été, et scripts de génération Inno Setup (.exe) et WiX (.msi).",
     ],
     changed_items: &[
-        "Configuration répartie : workspace.json est scindé en workspace.json, drawings.json, accounts.json et guardian.json.",
-        "Alarmes, barre d'outils et barre droite : alarmes uniformisées sur « Crosses » avec boutons Active/Passive, Volume déplacé dans les Indicateurs et Actualités dans la barre supérieure, onglet Calendrier supprimé, Multi-comptes et Guardian placés entre Informations et Paramètres.",
-        "Barre supérieure en mode fenêtré : les unités de temps sont regroupées dans une liste, la barre ne recouvre plus les boutons de fenêtre et permet de déplacer la fenêtre depuis n'importe quel point.",
-        "Valeurs par défaut du mode restreint : Multi-comptes et Guardian sont désormais désactivés par défaut quand le mode restreint est désactivé.",
+        "Interface, thème et animations : police par défaut Segoe UI 13 px, transition fluide Sombre/Clair dans Paramètres -> Thèmes, icônes latérales agrandies, animations fluides du volet droit et de la boîte à outils, et cartes d'alarme compactes sur 2 lignes avec sons selon la priorité.",
+        "Multiple R et onglets de l'outil Setup : déplacer le SL après exécution recalcule le R du SL sans décaler le R du TP ; recherche via l'onglet « + », duplication du symbole en multi-graphiques, bascule automatique vers le symbole du courtier et échelle automatique du graphique conservée.",
+        "Sessions FX et actualités : les sessions sont grisées quand les marchés sont fermés, et TradingView et FXStreet complètent les actualités à venir.",
     ],
     fixed_items: &[
-        "Performances CPU et affichage : suppression de la sérialisation de drawings.json au repos, limitation des rafraîchissements, cache d'indicateurs et simplification des courbes, correction de la boucle de rechargement des bougies marché fermé.",
-        "Historique des bougies et stabilité : délais limites sur les appels au pipe MT5, cache avec préchargement de 2 000 bougies, plus de déconnexions au changement d'onglet ou avec un symbole indisponible.",
-        "Outil Setup, boîte à outils et oscillateurs : le mode Auto sur la dernière bougie passe un ordre au marché ; correction du curseur des onglets, de la synchronisation des clôtures partielles et des limites de l'étiquette horaire du réticule.",
+        "Ergonomie, zone de notification et disposition : retcodes MT5 bruts masqués dans les notifications, boîte de dialogue Quitter de la zone de notification affichée au premier plan, correction du quadrillage de la boîte à outils ainsi que de l'animation et de la disposition des Alarmes du volet droit, et compteurs de déclenchements réservés aux Alarmes de la boîte à outils.",
     ],
 };
 
@@ -832,10 +827,6 @@ pub(super) fn add_symbol_btn(sym: &str) -> String {
     format!("+ {sym}")
 }
 
-pub(super) fn alarm_hits_line(hits: u32, last_triggered: &str) -> String {
-    format!("Déclenchements : {hits} ({last_triggered})")
-}
-
 pub(super) fn daily_loss_breach_desc(current: f64, limit: f64) -> String {
     format!("limite de perte journalière atteinte (${current:.2} / limite ${limit:.2})")
 }
@@ -1000,16 +991,16 @@ pub(super) fn connected_account_mail_body(
     )
 }
 
-pub(super) fn order_result_msg(ticket: u64, comment: &str, retcode: u32, price: f64) -> String {
-    format!("Ordre #{ticket} : {comment} (retcode={retcode}, prix={price})")
+pub(super) fn order_result_msg(ticket: u64, comment: &str, _retcode: u32, price: f64) -> String {
+    format!("Ordre #{ticket} : {comment} (prix={price})")
 }
 
 pub(super) fn order_executed_subject(ticket: u64) -> String {
     format!("Ordre exécuté #{ticket}")
 }
 
-pub(super) fn order_rejected_subject(retcode: u32) -> String {
-    format!("Ordre rejeté ({retcode})")
+pub(super) fn order_rejected_subject(_retcode: u32) -> String {
+    "Ordre rejeté".to_string()
 }
 
 pub(super) fn multi_log_tag(label: &str) -> String {

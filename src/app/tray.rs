@@ -212,8 +212,12 @@ fn restore_window(
     {
         if hwnd != 0 {
             unsafe {
+                use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+                    BringWindowToTop, GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId,
+                    IsIconic, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+                    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                    SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED, WS_EX_TOPMOST,
                 };
                 if want_max {
                     ShowWindow(hwnd as _, SW_SHOWMAXIMIZED);
@@ -222,7 +226,31 @@ fn restore_window(
                 } else {
                     ShowWindow(hwnd as _, SW_SHOW);
                 }
-                SetForegroundWindow(hwnd as _);
+                BringWindowToTop(hwnd as _);
+                if SetForegroundWindow(hwnd as _) == 0 {
+                    let fg = GetForegroundWindow();
+                    let fg_tid = if !fg.is_null() {
+                        GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                    } else {
+                        0
+                    };
+                    let cur_tid = GetCurrentThreadId();
+                    if fg_tid != 0 && fg_tid != cur_tid {
+                        AttachThreadInput(cur_tid, fg_tid, 1);
+                        BringWindowToTop(hwnd as _);
+                        SetForegroundWindow(hwnd as _);
+                        AttachThreadInput(cur_tid, fg_tid, 0);
+                    }
+                    if SetForegroundWindow(hwnd as _) == 0 {
+                        let was_topmost = (GetWindowLongW(hwnd as _, GWL_EXSTYLE) & WS_EX_TOPMOST as i32) != 0;
+                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                        SetWindowPos(hwnd as _, HWND_TOPMOST, 0, 0, 0, 0, flags);
+                        if !was_topmost {
+                            SetWindowPos(hwnd as _, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+                        }
+                        SetForegroundWindow(hwnd as _);
+                    }
+                }
             }
         }
     }

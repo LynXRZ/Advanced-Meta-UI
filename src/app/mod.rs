@@ -103,6 +103,7 @@ pub struct AdvancedMetaApp {
     terminals: Vec<Mt5TerminalInfo>,
     selected_terminal: String,
     primary_terminal: String,
+    prev_terminal_for_remap: Option<(String, i64)>,
     bridge_mode: BridgeMode,
     active_primary_bridge: ActiveBridge,
     multi_slots: Vec<AccountSlotState>,
@@ -175,6 +176,7 @@ pub struct AdvancedMetaApp {
     history_loading: bool,
     history_fetched_once: bool,
     last_positions_count: usize,
+    initial_risk_by_account_ticket: HashMap<(String, u64), f64>,
 
     news: Vec<NewsItem>,
     news_error: String,
@@ -233,6 +235,8 @@ pub struct AdvancedMetaApp {
     language: Language,
     alarm_sound: bool,
     alarm_display: crate::toolbox::AlarmDisplay,
+    notification_position: crate::config::NotificationPosition,
+    alarm_notification_position: crate::config::NotificationPosition,
     notifications: NotificationCenter,
     pending_focus_alarm_symbol: Option<String>,
     show_order_window: bool,
@@ -305,6 +309,8 @@ pub struct AdvancedMetaApp {
     last_applied_font_size: f32,
     prev_click_through_hotkey: bool,
     native_theme_sync_frames: u8,
+    theme_blend: f32,
+    theme_anim: Option<(Instant, f32, f32)>,
     last_saved_split: crate::config::SplitWorkspaceJsons,
     last_config_save_at: Instant,
     last_drawings_save_at: Instant,
@@ -511,6 +517,7 @@ impl AdvancedMetaApp {
             terminals,
             selected_terminal: cfg.selected_terminal,
             primary_terminal: cfg.primary_terminal,
+            prev_terminal_for_remap: None,
             bridge_mode: cfg.bridge_mode,
             active_primary_bridge: ActiveBridge::None,
             multi_slots: Vec::new(),
@@ -573,6 +580,7 @@ impl AdvancedMetaApp {
             history_loading: false,
             history_fetched_once: false,
             last_positions_count: 0,
+            initial_risk_by_account_ticket: HashMap::new(),
             news: Vec::new(),
             news_error: String::new(),
             news_loading: false,
@@ -628,6 +636,8 @@ impl AdvancedMetaApp {
             language: cfg.language,
             alarm_sound: cfg.alarm_sound,
             alarm_display: cfg.alarm_display,
+            notification_position: cfg.notification_position,
+            alarm_notification_position: cfg.alarm_notification_position,
             notifications: NotificationCenter::default(),
             pending_focus_alarm_symbol: None,
             show_order_window: false,
@@ -697,6 +707,8 @@ impl AdvancedMetaApp {
             last_applied_font_size: cfg.font_size,
             prev_click_through_hotkey: false,
             native_theme_sync_frames: 4,
+            theme_blend: if theme.is_dark() { 0.0 } else { 1.0 },
+            theme_anim: None,
             last_saved_split: initial_split,
             last_config_save_at: Instant::now(),
             last_drawings_save_at: Instant::now(),
@@ -750,7 +762,13 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn palette(&self) -> ThemePalette {
-        ThemePalette::for_theme_with_custom(self.theme, &self.custom_theme)
+        if self.theme_anim.is_some() {
+            let dark = ThemePalette::for_theme_with_custom(AppTheme::Dark, &self.custom_theme);
+            let light = ThemePalette::for_theme_with_custom(AppTheme::Light, &self.custom_theme);
+            ThemePalette::lerp(&dark, &light, self.theme_blend)
+        } else {
+            ThemePalette::for_theme_with_custom(self.theme, &self.custom_theme)
+        }
     }
 
     pub(super) fn s(&self) -> &'static Strings {

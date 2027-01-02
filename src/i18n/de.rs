@@ -398,23 +398,18 @@ const WELCOME: WelcomeStrings = WelcomeStrings {
     changed_heading: "Geändert",
     fixed_heading: "Behoben",
     added_items: &[
-        "RSI- und MACD-Oszillatoren: RSI und MACD (12, 26, 9) in größenveränderbaren Unterfenstern über der Zeitleiste, mit einstellbaren Perioden, Farben und Linienstärken.",
-        "Mehrsprachigkeit: 8 neue Sprachen, automatische Erkennung der Windows-Anzeigesprache beim ersten Start sowie Schriftartfilter und automatischer Wechsel je Sprache.",
-        "Renderer-Benchmark & Performance-Tab: wgpu (DirectX 12 / Vulkan) neben OpenGL mit einmaligem Benchmark, neuer Tab Einstellungen -> Performance und Schalter für dynamische Indikatorberechnung.",
-        "Update-Prüfung: Prüfung des Release-Datums bei GitHub Releases beim Start und Schaltfläche „Nach Updates suchen“ im Informationsbereich.",
-        "Zeitzone & FX-Sitzungen: Automatischer oder manueller UTC-Versatz in den Einstellungen und Stundenmarken auf der FX-Sitzungs-Zeitleiste über den Nachrichten.",
-        "Handelsaktionen im Chart & Teilschließung: SL/TP bei Mouseover, Schließen/Löschen per Rechts- oder Mittelklick auf Handelslinien und Teilschließung unter Handel im Werkzeugkasten mit Multi-Konto-Kopie.",
+        "Zusatzoptionen im Setup-Werkzeug: Tabs für mehrere TPs (TP1–TP5 mit anpassbaren Lots und 3D-Rändelrädern) und Cluster Entry, verbunden mit Multi-Konten und Guardian.",
+        "Platzierung von Benachrichtigungen & Alarmen: Auswahl aus 6 Positionen (4 Ecken + 2 mittige, Standard: oben Mitte) in der Alarm-Seitenleiste und unter Einstellungen -> Allgemein.",
+        "Mehrfachauswahl von Zeichnungen per Strg+Ziehen & Alarmnotizen: mehrere Zeichnungen (auch Pinsel) per Rahmen auswählen, verschieben oder löschen, dazu direkt eingebbare Notizen auf Alarmkarten.",
+        "Uhr in der unteren Leiste & Windows-Installer: anklickbare Uhr-/Zeitzonenauswahl mit Sommerzeit-Unterstützung sowie Build-Skripte für Inno Setup (.exe) und WiX (.msi).",
     ],
     changed_items: &[
-        "Getrennte Konfigurationsdateien: workspace.json wurde in workspace.json, drawings.json, accounts.json und guardian.json aufgeteilt.",
-        "Alarme, Symbolleiste & rechte Leiste: Alarme einheitlich auf „Crosses“ mit Aktiv/Passiv-Schaltern, Volumen zu den Indikatoren und Nachrichten-Schalter in die obere Leiste verschoben, Kalender-Tab entfernt, Multi-Konten und Guardian zwischen Information und Einstellungen.",
-        "Obere Leiste im Fenstermodus: Zeiteinheiten werden zu einer Auswahlliste, die Leiste überlappt die Fenstersteuerung nicht mehr, und das Fenster lässt sich überall daran ziehen.",
-        "Standards im eingeschränkten Modus: Multi-Konten und Guardian sind bei deaktiviertem eingeschränktem Modus nun standardmäßig aus.",
+        "Oberfläche, Design & Animationen: Segoe UI 13 px als Standardschrift, sanfter Dunkel/Hell-Wechsel unter Einstellungen -> Designs, größere Leistensymbole, flüssige Animationen der rechten Seitenleiste und des Werkzeugkastens sowie kompakte zweizeilige Alarmkarten mit nach Priorität abgestimmten Tönen.",
+        "R-Multiple & Tabs im Setup-Werkzeug: SL-Verschiebungen nach der Ausführung berechnen das SL-R neu, ohne das TP-R zu verändern; Tab-Suche über „+“, Symbolduplizierung im Multi-Chart, automatischer Wechsel zum Broker-Symbol und dauerhafte automatische Chart-Skalierung.",
+        "FX-Sitzungen & Nachrichten: Sitzungen werden bei geschlossenen Märkten ausgegraut, künftige Nachrichten werden durch TradingView und FXStreet ergänzt.",
     ],
     fixed_items: &[
-        "CPU- & Rendering-Leistung: drawings.json-Serialisierung im Leerlauf entfernt, Hintergrund-Neuzeichnungen begrenzt, Indikator-Cache und Linienausdünnung ergänzt, Kerzen-Nachladeschleife bei geschlossenem Markt behoben.",
-        "Kerzenverlauf & Pipe-Stabilität: Timeouts für MT5-Pipe-Aufrufe, Kerzen-Cache mit Vorladen von 2.000 Kerzen, keine Abbrüche mehr beim Tabwechsel oder bei nicht verfügbaren Symbolen.",
-        "Setup-Werkzeug, Werkzeugkasten & Oszillatoren: Der Auto-Modus auf der letzten Kerze wählt nun eine Market-Order; Mauszeiger über Tabs, Teilschließungs-Abgleich bei Multi-Konten und Grenzen der Fadenkreuz-Zeitmarke behoben.",
+        "UX, Infobereich & Layout: rohe MT5-Retcodes in Benachrichtigungen ausgeblendet, Beenden-Dialog des Infobereichs in den Vordergrund geholt, Rasterlinien im Werkzeugkasten sowie Animation und Alarm-Layout der rechten Seitenleiste korrigiert und Trefferzähler nur noch unter Werkzeugkasten-Alarme.",
     ],
 };
 
@@ -832,10 +827,6 @@ pub(super) fn add_symbol_btn(sym: &str) -> String {
     format!("+ {sym}")
 }
 
-pub(super) fn alarm_hits_line(hits: u32, last_triggered: &str) -> String {
-    format!("Treffer: {hits} ({last_triggered})")
-}
-
 pub(super) fn daily_loss_breach_desc(current: f64, limit: f64) -> String {
     format!("tägliches Verlustlimit erreicht (${current:.2} / ${limit:.2} Limit)")
 }
@@ -998,16 +989,16 @@ pub(super) fn connected_account_mail_body(
     format!("Server: {server}\nWährung: {currency}\nHebel: 1:{leverage}\nTerminal: {terminal_path}")
 }
 
-pub(super) fn order_result_msg(ticket: u64, comment: &str, retcode: u32, price: f64) -> String {
-    format!("Order #{ticket}: {comment} (retcode={retcode}, Preis={price})")
+pub(super) fn order_result_msg(ticket: u64, comment: &str, _retcode: u32, price: f64) -> String {
+    format!("Order #{ticket}: {comment} (Preis={price})")
 }
 
 pub(super) fn order_executed_subject(ticket: u64) -> String {
     format!("Order ausgeführt #{ticket}")
 }
 
-pub(super) fn order_rejected_subject(retcode: u32) -> String {
-    format!("Order abgelehnt ({retcode})")
+pub(super) fn order_rejected_subject(_retcode: u32) -> String {
+    "Order abgelehnt".to_string()
 }
 
 pub(super) fn multi_log_tag(label: &str) -> String {

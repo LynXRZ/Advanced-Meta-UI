@@ -970,9 +970,64 @@ fn symbol_set_contains(set: &std::collections::HashSet<String>, sym: &str) -> bo
     set.contains(&key)
 }
 
+struct WorkerSymbolCtx {
+    saved_matches: Vec<crate::multi_account::SavedPairMatch>,
+    prev_exe: String,
+    prev_login: i64,
+    active_exe: String,
+    active_login: i64,
+}
+
+impl WorkerSymbolCtx {
+    fn load() -> Self {
+        Self {
+            saved_matches: crate::multi_account::load_pair_matches(),
+            prev_exe: String::new(),
+            prev_login: 0,
+            active_exe: String::new(),
+            active_login: 0,
+        }
+    }
+
+    fn reload_matches(&mut self) {
+        self.saved_matches = crate::multi_account::load_pair_matches();
+    }
+
+    fn on_connected(&mut self, connected_exe: &str, login: i64) {
+        self.reload_matches();
+        if !self.active_exe.is_empty()
+            && (!self.active_exe.eq_ignore_ascii_case(connected_exe)
+                || (login > 0 && self.active_login > 0 && self.active_login != login))
+        {
+            self.prev_exe = self.active_exe.clone();
+            self.prev_login = self.active_login;
+        }
+        self.active_exe = connected_exe.to_string();
+        self.active_login = login;
+    }
+
+    fn resolve(&self, req_symbol: &str, rust_symbols: &[String]) -> String {
+        let direct = resolve_symbol_for_account(req_symbol, rust_symbols);
+        if rust_symbols.is_empty() || symbol_in_broker_list(&direct, rust_symbols) {
+            return direct;
+        }
+        crate::multi_account::resolve_pair_match_for_target(
+            &self.saved_matches,
+            (!self.prev_exe.is_empty()).then_some(self.prev_exe.as_str()),
+            self.prev_login,
+            &self.active_exe,
+            self.active_login,
+            req_symbol,
+            rust_symbols,
+        )
+        .unwrap_or(direct)
+    }
+}
+
 fn fetch_bars_via_rust(
     client: &mut DirectMt5Client,
     rust_symbols: &mut Vec<String>,
+    sym_ctx: &WorkerSymbolCtx,
     timed_out_symbols: &std::collections::HashSet<String>,
     agg_cursors: &mut AggCursors,
     request_id: &str,
@@ -981,12 +1036,12 @@ fn fetch_bars_via_rust(
     count_in: u32,
     start_pos: u32,
 ) -> Result<(Vec<BarItem>, i32, bool), String> {
-    let mut resolved = resolve_symbol_for_account(req_symbol, rust_symbols);
+    let mut resolved = sym_ctx.resolve(req_symbol, rust_symbols);
     if rust_symbols.is_empty() {
         if let Ok(fresh) = client.list_symbols() {
             if !fresh.is_empty() {
                 *rust_symbols = fresh;
-                resolved = resolve_symbol_for_account(req_symbol, rust_symbols);
+                resolved = sym_ctx.resolve(req_symbol, rust_symbols);
             }
         }
     }
@@ -1310,6 +1365,7 @@ impl WorkerBridge {
             let mut last_rust_probe = Instant::now() - Duration::from_secs(30);
             let mut last_rust_state_sync = Instant::now() - Duration::from_secs(10);
             let mut fast_sync_until = Instant::now();
+            let mut sym_ctx = WorkerSymbolCtx::load();
 
             let activate_bridge = |target_exe: &str,
                                    rust_c: &mut Option<DirectMt5Client>,
@@ -1320,7 +1376,8 @@ impl WorkerBridge {
                                    rust_specs: &mut HashMap<String, (f64, f64)>,
                                    agg_cur: &mut AggCursors,
                                    pending_bars: &mut Vec<PendingRustBarTask>,
-                                   ticks_cache: &mut HashMap<String, (f64, f64, i64)>|
+                                   ticks_cache: &mut HashMap<String, (f64, f64, i64)>,
+                                   sym_ctx: &mut WorkerSymbolCtx|
              -> ActiveBridge {
                 *rust_c = None;
                 data_path_out.clear();
@@ -1333,6 +1390,7 @@ impl WorkerBridge {
                     Ok((mut c, connected_exe, dpath, hello, all_syms)) => {
                         *data_path_out = dpath;
                         *rust_syms = all_syms;
+                        sym_ctx.on_connected(&connected_exe, hello.account);
                         let _ = event_tx.send(DriverEvent::IpcStatus {
                             connected: true,
                             terminal_path: connected_exe,
@@ -1403,6 +1461,7 @@ impl WorkerBridge {
                 &mut rust_agg_cursors,
                 &mut pending_rust_bars,
                 &mut last_ticks,
+                &mut sym_ctx,
             );
 
             while !shutdown_flag.load(Ordering::Relaxed) {
@@ -1420,6 +1479,7 @@ impl WorkerBridge {
                         &mut rust_agg_cursors,
                         &mut pending_rust_bars,
                         &mut last_ticks,
+                        &mut sym_ctx,
                     );
                 }
 
@@ -1450,6 +1510,7 @@ impl WorkerBridge {
                             &mut rust_agg_cursors,
                             &mut pending_rust_bars,
                             &mut last_ticks,
+                            &mut sym_ctx,
                         );
                     }
                 }
@@ -1473,6 +1534,7 @@ impl WorkerBridge {
                                     &mut rust_agg_cursors,
                                     &mut pending_rust_bars,
                                     &mut last_ticks,
+                                    &mut sym_ctx,
                                 );
                             }
                         }
@@ -1491,7 +1553,12 @@ impl WorkerBridge {
                                 &mut rust_agg_cursors,
                                 &mut pending_rust_bars,
                                 &mut last_ticks,
+                                &mut sym_ctx,
                             );
+                        }
+                        DriverCommand::ReloadPairMatches => {
+                            sym_ctx.reload_matches();
+                            timed_out_symbols.clear();
                         }
                         DriverCommand::Subscribe { symbols } => {
                             subscribed_symbols = symbols;
@@ -1552,6 +1619,7 @@ impl WorkerBridge {
                             match fetch_bars_via_rust(
                                 c,
                                 &mut rust_symbols,
+                                &sym_ctx,
                                 &timed_out_symbols,
                                 &mut rust_agg_cursors,
                                 &request_id,
@@ -1759,7 +1827,7 @@ impl WorkerBridge {
                             if rust_client.is_some() =>
                         {
                             let c = rust_client.as_mut().unwrap();
-                            let resolved = resolve_symbol_for_account(&symbol, &rust_symbols);
+                            let resolved = sym_ctx.resolve(&symbol, &rust_symbols);
                             if !symbol_in_broker_list(&resolved, &rust_symbols)
                                 || symbol_set_contains(&timed_out_symbols, &symbol)
                                 || symbol_set_contains(&timed_out_symbols, &resolved)
@@ -1874,7 +1942,7 @@ impl WorkerBridge {
                             comment,
                         } if rust_client.is_some() => {
                             let c = rust_client.as_mut().unwrap();
-                            let resolved = resolve_symbol_for_account(&symbol, &rust_symbols);
+                            let resolved = sym_ctx.resolve(&symbol, &rust_symbols);
                             let is_buy = side.eq_ignore_ascii_case("BUY");
                             let res = if order_kind.eq_ignore_ascii_case("MARKET") {
                                 c.open_market(
@@ -2135,6 +2203,7 @@ impl WorkerBridge {
                         match fetch_bars_via_rust(
                             c,
                             &mut rust_symbols,
+                            &sym_ctx,
                             &timed_out_symbols,
                             &mut rust_agg_cursors,
                             &task.request_id,
@@ -2220,7 +2289,7 @@ impl WorkerBridge {
                 if let Some(c) = rust_client.as_mut() {
                     if trigger_pipe_err.is_none() {
                         for req_sym in &subscribed_symbols {
-                            let resolved = resolve_symbol_for_account(req_sym, &rust_symbols);
+                            let resolved = sym_ctx.resolve(req_sym, &rust_symbols);
                             if !symbol_in_broker_list(&resolved, &rust_symbols)
                                 || symbol_set_contains(&timed_out_symbols, req_sym)
                                 || symbol_set_contains(&timed_out_symbols, &resolved)
@@ -2266,7 +2335,7 @@ impl WorkerBridge {
                         })
                     };
                     if let Some(req_sym) = next.filter(|_| trigger_pipe_err.is_none()) {
-                        let resolved = resolve_symbol_for_account(req_sym, &rust_symbols);
+                        let resolved = sym_ctx.resolve(req_sym, &rust_symbols);
                         if !symbol_in_broker_list(&resolved, &rust_symbols)
                             || symbol_set_contains(&timed_out_symbols, req_sym)
                             || symbol_set_contains(&timed_out_symbols, &resolved)

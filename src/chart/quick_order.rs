@@ -183,15 +183,23 @@ pub(super) fn show(
             let pad_y = (field.height() - lot_ui.text_style_height(&egui::TextStyle::Button)) / 2.0;
             lot_ui.spacing_mut().button_padding = Vec2::new(4.0, pad_y);
             lot_ui.spacing_mut().interact_size = LOT_FIELD_SIZE;
-            let edit = lot_ui
-                .add(
-                    egui::DragValue::new(&mut state.lots)
+            let edit = crate::ui_icons::drag_with_thumbwheel(
+                &mut lot_ui,
+                "quick_lots",
+                &pal,
+                &mut state.lots,
+                |v| {
+                    egui::DragValue::new(v)
                         .range(min..=max)
                         .speed(step * 0.2)
                         .custom_formatter(|n, _| fmt_lots(n))
-                        .custom_parser(|s| s.trim().replace(',', ".").parse().ok()),
-                )
-                .on_hover_text(i18n::quick_order_lots_hover(lang));
+                        .custom_parser(|s| s.trim().replace(',', ".").parse().ok())
+                },
+                step,
+                min,
+                max,
+            )
+            .on_hover_text(i18n::quick_order_lots_hover(lang));
             if edit.changed() {
                 state.lots = spec.clamp(state.lots);
             }

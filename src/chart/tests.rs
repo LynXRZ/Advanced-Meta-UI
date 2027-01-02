@@ -449,6 +449,7 @@ fn privacy_mode_masks_chart_trade_line_labels() {
     let spec = TradeLineSpec {
         open_price: 1.08453,
         sl_price: 1.08656,
+        ref_risk_dist: None,
         is_buy: false,
         volume: 0.10,
         tick_value: 1.0,
@@ -490,6 +491,22 @@ fn new_candles_preserve_manual_price_scale_and_offset() {
     assert_eq!(st.bar_spacing, 14.0);
     assert_eq!(st.manual_min_price, 1.0700);
     assert_eq!(st.manual_max_price, 1.0950);
+}
+
+#[test]
+fn first_bar_load_keeps_restored_view() {
+    let mut st = ChartState {
+        auto_price_scale: false,
+        manual_min_price: 1.07,
+        manual_max_price: 1.095,
+        right_offset_bars: 24.0,
+        bar_spacing: 12.5,
+        ..ChartState::default()
+    };
+    sync_chart_dataset_state(&mut st, "EURUSD", Timeframe::M15, 500);
+    assert!(!st.auto_price_scale);
+    assert_eq!((st.manual_min_price, st.manual_max_price), (1.07, 1.095));
+    assert_eq!((st.right_offset_bars, st.bar_spacing), (24.0, 12.5));
 }
 
 #[test]

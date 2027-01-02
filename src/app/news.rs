@@ -312,19 +312,33 @@ mod tests {
 
     #[test]
     fn fx_sessions_handle_wraparound_and_weekends() {
-        // Tuesday 14:00 UTC -> London (08-17) & New York (13-22) open; Sydney & Tokyo closed.
+        // Winter (Dec 29): London 08-17 UTC, NY 13-22 UTC (16:00-01:00 at UTC+3), Sydney 21-06 UTC (AEDT).
         let tue_14 = Utc.with_ymd_and_hms(2026, 12, 29, 14, 0, 0).unwrap();
         assert!(is_fx_market_open_utc(tue_14));
-        assert!(!is_session_open_now(22 * 60, 7 * 60, tue_14));
-        assert!(!is_session_open_now(0, 9 * 60, tue_14));
-        assert!(is_session_open_now(8 * 60, 17 * 60, tue_14));
-        assert!(is_session_open_now(13 * 60, 22 * 60, tue_14));
+        assert_eq!(session_utc_bounds(SessionRegion::London, tue_14), (8 * 60, 17 * 60));
+        assert_eq!(session_utc_bounds(SessionRegion::NewYork, tue_14), (13 * 60, 22 * 60));
+        assert_eq!(session_utc_bounds(SessionRegion::Sydney, tue_14), (21 * 60, 6 * 60));
+        assert!(!is_session_open_now(SessionRegion::Sydney, tue_14));
+        assert!(!is_session_open_now(SessionRegion::Tokyo, tue_14));
+        assert!(is_session_open_now(SessionRegion::London, tue_14));
+        assert!(is_session_open_now(SessionRegion::NewYork, tue_14));
+
+        // Summer (Jul 15): London 07-16 UTC (BST), NY 12-21 UTC (EDT = 15:00-00:00 at UTC+3), Sydney 22-07 UTC (AEST).
+        let jul_15 = Utc.with_ymd_and_hms(2026, 7, 15, 21, 30, 0).unwrap();
+        assert_eq!(session_utc_bounds(SessionRegion::London, jul_15), (7 * 60, 16 * 60));
+        assert_eq!(session_utc_bounds(SessionRegion::NewYork, jul_15), (12 * 60, 21 * 60));
+        assert_eq!(session_utc_bounds(SessionRegion::Sydney, jul_15), (22 * 60, 7 * 60));
+        assert!(!is_session_open_now(SessionRegion::NewYork, jul_15));
+
+        // Summer Friday 21:00 UTC (00:00 UTC+3) -> FX week closes 1 hour earlier than winter.
+        let fri_21_jul = Utc.with_ymd_and_hms(2026, 7, 17, 21, 0, 0).unwrap();
+        assert!(!is_fx_market_open_utc(fri_21_jul));
 
         // Saturday 12:00 UTC -> weekend closed.
         let sat_12 = Utc.with_ymd_and_hms(2026, 12, 26, 12, 0, 0).unwrap();
         assert!(!is_fx_market_open_utc(sat_12));
 
-        // Sunday 22:00 UTC -> market reopens (Sydney).
+        // Sunday 22:00 UTC -> market reopens.
         let sun_22 = Utc.with_ymd_and_hms(2026, 12, 27, 22, 0, 0).unwrap();
         assert!(is_fx_market_open_utc(sun_22));
 
@@ -336,18 +350,72 @@ mod tests {
         assert!((segs[1].0 - 0.0).abs() < 1e-4);
         assert!((segs[1].1 - 7.0 / 24.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn fx_sessions_dst_transitions_at_utc_plus_3() {
+        let utc3_min = 3 * 60;
+        let fmt_utc3 = |region, dt| {
+            let (open, close) = session_utc_bounds(region, dt);
+            (fmt_hhmm(open + utc3_min), fmt_hhmm(close + utc3_min))
+        };
+
+        // US DST starts Sunday 2026-03-08 07:00 UTC:
+        // Friday 2026-03-06 (EST): NY is 16:00–01:00 at UTC+3, still open at 21:30 UTC (00:30 UTC+3).
+        let fri_before_us_dst = Utc.with_ymd_and_hms(2026, 3, 6, 21, 30, 0).unwrap();
+        assert_eq!(fmt_utc3(SessionRegion::NewYork, fri_before_us_dst), ("16:00".into(), "01:00".into()));
+        assert!(is_fx_market_open_utc(fri_before_us_dst));
+
+        // Monday 2026-03-09 (EDT): NY shifts to 15:00–00:00 at UTC+3; Friday 2026-03-13 21:00 UTC is closed.
+        let mon_after_us_dst = Utc.with_ymd_and_hms(2026, 3, 9, 14, 0, 0).unwrap();
+        let fri_after_us_dst = Utc.with_ymd_and_hms(2026, 3, 13, 21, 0, 0).unwrap();
+        assert_eq!(fmt_utc3(SessionRegion::NewYork, mon_after_us_dst), ("15:00".into(), "00:00".into()));
+        assert!(!is_fx_market_open_utc(fri_after_us_dst));
+
+        // UK DST starts Sunday 2026-03-29 01:00 UTC (GMT 11:00–20:00 -> BST 10:00–19:00 at UTC+3).
+        let before_uk_dst = Utc.with_ymd_and_hms(2026, 3, 27, 12, 0, 0).unwrap();
+        let after_uk_dst = Utc.with_ymd_and_hms(2026, 3, 30, 12, 0, 0).unwrap();
+        assert_eq!(fmt_utc3(SessionRegion::London, before_uk_dst), ("11:00".into(), "20:00".into()));
+        assert_eq!(fmt_utc3(SessionRegion::London, after_uk_dst), ("10:00".into(), "19:00".into()));
+
+        // US DST ends Sunday 2026-11-01 06:00 UTC (EDT 15:00–00:00 -> EST 16:00–01:00 at UTC+3).
+        let before_us_fall = Utc.with_ymd_and_hms(2026, 10, 30, 15, 0, 0).unwrap();
+        let after_us_fall = Utc.with_ymd_and_hms(2026, 11, 2, 15, 0, 0).unwrap();
+        assert_eq!(fmt_utc3(SessionRegion::NewYork, before_us_fall), ("15:00".into(), "00:00".into()));
+        assert_eq!(fmt_utc3(SessionRegion::NewYork, after_us_fall), ("16:00".into(), "01:00".into()));
+
+        // Australia DST ends Sunday 2026-04-05 (AEDT 00:00–09:00 -> AEST 01:00–10:00 at UTC+3)
+        // and starts Sunday 2026-10-04.
+        let au_summer = Utc.with_ymd_and_hms(2026, 4, 3, 12, 0, 0).unwrap();
+        let au_winter = Utc.with_ymd_and_hms(2026, 4, 6, 12, 0, 0).unwrap();
+        let au_spring = Utc.with_ymd_and_hms(2026, 10, 5, 12, 0, 0).unwrap();
+        assert_eq!(fmt_utc3(SessionRegion::Sydney, au_summer), ("00:00".into(), "09:00".into()));
+        assert_eq!(fmt_utc3(SessionRegion::Sydney, au_winter), ("01:00".into(), "10:00".into()));
+        assert_eq!(fmt_utc3(SessionRegion::Sydney, au_spring), ("00:00".into(), "09:00".into()));
+
+        // Tokyo never observes DST (03:00–12:00 at UTC+3 year-round).
+        assert_eq!(fmt_utc3(SessionRegion::Tokyo, au_summer), ("03:00".into(), "12:00".into()));
+        assert_eq!(fmt_utc3(SessionRegion::Tokyo, au_winter), ("03:00".into(), "12:00".into()));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionRegion {
+    Sydney,
+    Tokyo,
+    London,
+    NewYork,
 }
 
 struct FxSessionDef {
+    region: SessionRegion,
     /// Ordered as [`crate::i18n::Language::pick`].
     names: [&'static str; 10],
-    open_utc_min: i64,
-    close_utc_min: i64,
     color: Color32,
 }
 
 const FX_SESSIONS: [FxSessionDef; 4] = [
     FxSessionDef {
+        region: SessionRegion::Sydney,
         names: [
             "Sydney",
             "Sidney",
@@ -360,11 +428,10 @@ const FX_SESSIONS: [FxSessionDef; 4] = [
             "Сидней",
             "سڈنی",
         ],
-        open_utc_min: 22 * 60,
-        close_utc_min: 7 * 60,
         color: Color32::from_rgb(55, 145, 225),
     },
     FxSessionDef {
+        region: SessionRegion::Tokyo,
         names: [
             "Tokyo",
             "Tokyo",
@@ -377,11 +444,10 @@ const FX_SESSIONS: [FxSessionDef; 4] = [
             "Токио",
             "ٹوکیو",
         ],
-        open_utc_min: 0,
-        close_utc_min: 9 * 60,
         color: Color32::from_rgb(235, 145, 45),
     },
     FxSessionDef {
+        region: SessionRegion::London,
         names: [
             "London",
             "Londra",
@@ -394,11 +460,10 @@ const FX_SESSIONS: [FxSessionDef; 4] = [
             "Лондон",
             "لندن",
         ],
-        open_utc_min: 8 * 60,
-        close_utc_min: 17 * 60,
         color: Color32::from_rgb(45, 180, 110),
     },
     FxSessionDef {
+        region: SessionRegion::NewYork,
         names: [
             "New York",
             "New York",
@@ -411,26 +476,99 @@ const FX_SESSIONS: [FxSessionDef; 4] = [
             "Нью-Йорк",
             "نیویارک",
         ],
-        open_utc_min: 13 * 60,
-        close_utc_min: 22 * 60,
         color: Color32::from_rgb(225, 85, 85),
     },
 ];
 
+fn nth_sunday_of_month(year: i32, month: u32, nth: u32) -> chrono::NaiveDate {
+    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let offset = (7 - first.weekday().num_days_from_sunday()) % 7;
+    first + chrono::Duration::days(i64::from(offset) + i64::from(nth - 1) * 7)
+}
+
+fn last_sunday_of_month(year: i32, month: u32) -> chrono::NaiveDate {
+    let next_first = if month == 12 {
+        chrono::NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap()
+    } else {
+        chrono::NaiveDate::from_ymd_opt(year, month + 1, 1).unwrap()
+    };
+    let last = next_first - chrono::Duration::days(1);
+    let back = last.weekday().num_days_from_sunday();
+    last - chrono::Duration::days(i64::from(back))
+}
+
+fn is_us_edt(utc_dt: chrono::DateTime<Utc>) -> bool {
+    let y = utc_dt.year();
+    let start = nth_sunday_of_month(y, 3, 2).and_hms_opt(7, 0, 0).unwrap();
+    let end = nth_sunday_of_month(y, 11, 1).and_hms_opt(6, 0, 0).unwrap();
+    let naive = utc_dt.naive_utc();
+    naive >= start && naive < end
+}
+
+fn is_uk_bst(utc_dt: chrono::DateTime<Utc>) -> bool {
+    let y = utc_dt.year();
+    let start = last_sunday_of_month(y, 3).and_hms_opt(1, 0, 0).unwrap();
+    let end = last_sunday_of_month(y, 10).and_hms_opt(1, 0, 0).unwrap();
+    let naive = utc_dt.naive_utc();
+    naive >= start && naive < end
+}
+
+fn is_au_aedt(utc_dt: chrono::DateTime<Utc>) -> bool {
+    let y = utc_dt.year();
+    let apr_end = (nth_sunday_of_month(y, 4, 1) - chrono::Duration::days(1))
+        .and_hms_opt(16, 0, 0)
+        .unwrap();
+    let oct_start = (nth_sunday_of_month(y, 10, 1) - chrono::Duration::days(1))
+        .and_hms_opt(16, 0, 0)
+        .unwrap();
+    let naive = utc_dt.naive_utc();
+    naive < apr_end || naive >= oct_start
+}
+
+/// Returns `(open_utc_min, close_utc_min)` for `region` at `utc_dt`, adjusting for DST.
+fn session_utc_bounds(region: SessionRegion, utc_dt: chrono::DateTime<Utc>) -> (i64, i64) {
+    match region {
+        SessionRegion::Sydney => {
+            if is_au_aedt(utc_dt) {
+                (21 * 60, 6 * 60)
+            } else {
+                (22 * 60, 7 * 60)
+            }
+        }
+        SessionRegion::Tokyo => (0, 9 * 60),
+        SessionRegion::London => {
+            if is_uk_bst(utc_dt) {
+                (7 * 60, 16 * 60)
+            } else {
+                (8 * 60, 17 * 60)
+            }
+        }
+        SessionRegion::NewYork => {
+            if is_us_edt(utc_dt) {
+                (12 * 60, 21 * 60)
+            } else {
+                (13 * 60, 22 * 60)
+            }
+        }
+    }
+}
+
 fn is_fx_market_open_utc(utc_dt: chrono::DateTime<Utc>) -> bool {
+    let (_, ny_close_utc) = session_utc_bounds(SessionRegion::NewYork, utc_dt);
     let mins = utc_dt.hour() as i64 * 60 + utc_dt.minute() as i64;
     match utc_dt.weekday() {
         Weekday::Sat => false,
-        Weekday::Sun => mins >= 22 * 60,
-        Weekday::Fri => mins < 22 * 60,
+        Weekday::Sun => mins >= ny_close_utc,
+        Weekday::Fri => mins < ny_close_utc,
         _ => true,
     }
 }
 
-fn is_session_open_now(open_utc_min: i64, close_utc_min: i64, utc_dt: chrono::DateTime<Utc>) -> bool {
+fn is_session_open_now(region: SessionRegion, utc_dt: chrono::DateTime<Utc>) -> bool {
     if !is_fx_market_open_utc(utc_dt) {
         return false;
     }
+    let (open_utc_min, close_utc_min) = session_utc_bounds(region, utc_dt);
     let now_min = utc_dt.hour() as i64 * 60 + utc_dt.minute() as i64;
     if open_utc_min < close_utc_min {
         now_min >= open_utc_min && now_min < close_utc_min
@@ -455,19 +593,81 @@ fn fmt_hhmm(min_of_day: i64) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::Language) {
+fn fx_tick_market_closed(ticks: &std::collections::HashMap<String, crate::protocol::TickItem>, server_now_sec: i64) -> bool {
+    let mut saw_fx = false;
+    for (sym, tick) in ticks {
+        let up = sym.to_ascii_uppercase();
+        if up.contains("BTC") || up.contains("ETH") || up.contains("SOL") || up.contains("XRP") || up.contains("DOGE") {
+            continue;
+        }
+        if up.contains("USD")
+            || up.contains("EUR")
+            || up.contains("GBP")
+            || up.contains("JPY")
+            || up.contains("AUD")
+            || up.contains("NZD")
+            || up.contains("CAD")
+            || up.contains("CHF")
+        {
+            saw_fx = true;
+            if !crate::protocol::is_market_closed(tick.time_msc, server_now_sec) {
+                return false;
+            }
+        }
+    }
+    saw_fx
+}
+
+fn session_holidays_today(items: &[crate::news::NewsItem], utc_now: chrono::DateTime<Utc>) -> [bool; 4] {
+    let today_utc = utc_now.date_naive();
+    let mut out = [false; 4];
+    for item in items {
+        let Some(dt) = chrono::DateTime::from_timestamp(item.time, 0) else {
+            continue;
+        };
+        if dt.date_naive() != today_utc {
+            continue;
+        }
+        let title_lc = item.title.to_ascii_lowercase();
+        if !title_lc.contains("bank holiday") && !title_lc.contains("holiday") {
+            continue;
+        }
+        match item.currency.to_ascii_uppercase().as_str() {
+            "AUD" => out[0] = true,
+            "JPY" => out[1] = true,
+            "GBP" => out[2] = true,
+            "USD" => out[3] = true,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn render_fx_sessions(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    lang: crate::i18n::Language,
+    mt5_fx_closed: bool,
+    holiday_currencies: [bool; 4],
+) {
     let utc_now = Utc::now();
     let local_now = crate::config::now_in_app_tz();
     let offset_sec = local_now.offset().local_minus_utc() as i64;
     let offset_min = offset_sec / 60;
     let now_local_frac =
         ((local_now.hour() as f32 * 60.0) + local_now.minute() as f32) / 1440.0;
-    let market_open = is_fx_market_open_utc(utc_now);
+    let weekend_closed = !is_fx_market_open_utc(utc_now);
+    let market_open = !weekend_closed && !mt5_fx_closed;
 
     let active_names: Vec<&str> = FX_SESSIONS
         .iter()
-        .filter(|s| is_session_open_now(s.open_utc_min, s.close_utc_min, utc_now))
-        .map(|s| lang.pick(s.names))
+        .enumerate()
+        .filter(|(idx, s)| {
+            market_open
+                && !holiday_currencies[*idx]
+                && is_session_open_now(s.region, utc_now)
+        })
+        .map(|(_, s)| lang.pick(s.names))
         .collect();
 
     egui::Frame::NONE
@@ -501,7 +701,7 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::
                             .monospace()
                             .color(pal.muted_fg),
                     );
-                    if !market_open {
+                    if weekend_closed {
                         ui.label(
                             RichText::new(lang.pick([
                                 "Weekend",
@@ -514,6 +714,23 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::
                                 "सप्ताहांत",
                                 "Выходные",
                                 "ویک اینڈ",
+                            ]))
+                                .small()
+                                .color(pal.muted_fg),
+                        );
+                    } else if !market_open {
+                        ui.label(
+                            RichText::new(lang.pick([
+                                "Market Closed",
+                                "Piyasa Kapalı",
+                                "Markt geschlossen",
+                                "Marché fermé",
+                                "Mercado cerrado",
+                                "Mercato chiuso",
+                                "Mercado fechado",
+                                "बाज़ार बंद",
+                                "Рынок закрыт",
+                                "مارکیٹ بند",
                             ]))
                                 .small()
                                 .color(pal.muted_fg),
@@ -572,8 +789,12 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::
             let mut track_x0: f32 = ruler_x0;
             let mut track_x1: f32 = ruler_x0 + track_w;
 
-            for sess in &FX_SESSIONS {
-                let is_open = is_session_open_now(sess.open_utc_min, sess.close_utc_min, utc_now);
+            for (sess_idx, sess) in FX_SESSIONS.iter().enumerate() {
+                let (open_utc_min, close_utc_min) = session_utc_bounds(sess.region, utc_now);
+                let is_holiday = holiday_currencies[sess_idx];
+                let is_open = market_open
+                    && !is_holiday
+                    && is_session_open_now(sess.region, utc_now);
                 let (rect, resp) =
                     ui.allocate_exact_size(egui::vec2(row_w, 16.0), egui::Sense::hover());
                 let t_rect = egui::Rect::from_min_max(
@@ -627,10 +848,12 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::
                 }
                 let bar_col = if is_open {
                     sess.color
+                } else if !market_open || is_holiday {
+                    pal.muted_fg.gamma_multiply(0.28)
                 } else {
                     sess.color.gamma_multiply(0.28)
                 };
-                for (a, b) in session_local_segments(sess.open_utc_min, sess.close_utc_min, offset_sec)
+                for (a, b) in session_local_segments(open_utc_min, close_utc_min, offset_sec)
                 {
                     let seg_rect = egui::Rect::from_min_max(
                         egui::pos2(t_rect.left() + t_rect.width() * a, t_rect.top()),
@@ -640,9 +863,9 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::
                         .rect_filled(seg_rect, egui::CornerRadius::same(3), bar_col);
                 }
 
-                let open_local = fmt_hhmm(sess.open_utc_min + offset_min);
-                let close_local = fmt_hhmm(sess.close_utc_min + offset_min);
-                let status = if !market_open {
+                let open_local = fmt_hhmm(open_utc_min + offset_min);
+                let close_local = fmt_hhmm(close_utc_min + offset_min);
+                let status = if weekend_closed {
                     lang.pick([
                         "Closed (Weekend)",
                         "Kapalı (Hafta Sonu)",
@@ -654,6 +877,19 @@ fn render_fx_sessions(ui: &mut egui::Ui, pal: &ThemePalette, lang: crate::i18n::
                         "बंद (सप्ताहांत)",
                         "Закрыто (выходные)",
                         "بند (ویک اینڈ)",
+                    ])
+                } else if !market_open || is_holiday {
+                    lang.pick([
+                        "Closed (Holiday / Halted)",
+                        "Kapalı (Tatil / Durdu)",
+                        "Geschlossen (Feiertag)",
+                        "Fermé (jour férié)",
+                        "Cerrado (festivo)",
+                        "Chiuso (festività)",
+                        "Fechado (feriado)",
+                        "बंद (अवकाश)",
+                        "Закрыто (выходной)",
+                        "بند (تعطیل)",
                     ])
                 } else if is_open {
                     lang.pick([
@@ -751,8 +987,11 @@ impl AdvancedMetaApp {
         let lang = self.language;
         let symbol = self.panes.get(self.active_pane).map(|p| p.symbol.clone()).unwrap_or_default();
         let now = Utc::now().timestamp();
+        let mt5_fx_closed =
+            self.mt5_connected && fx_tick_market_closed(&self.ticks, self.current_server_now_sec());
+        let holidays_today = session_holidays_today(&self.news_state.items, Utc::now());
         let ctx = ui.ctx().clone();
-        render_fx_sessions(ui, &pal, lang);
+        render_fx_sessions(ui, &pal, lang, mt5_fx_closed, holidays_today);
         ui.add_space(4.0);
         let news = &mut self.news_state;
 

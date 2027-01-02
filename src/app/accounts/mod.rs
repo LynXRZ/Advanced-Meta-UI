@@ -397,6 +397,12 @@ impl AdvancedMetaApp {
     }
 
     fn switch_viewed_terminal(&mut self, path: String) {
+        if let Some(h) = &self.hello {
+            let cur_exe = self.active_terminal_exe();
+            if !cur_exe.is_empty() && !cur_exe.eq_ignore_ascii_case(&path) {
+                self.prev_terminal_for_remap = Some((cur_exe, h.account));
+            }
+        }
         self.selected_terminal = path.clone();
         self.mt5_connected = false;
         self.terminal_switching = true;

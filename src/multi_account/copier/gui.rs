@@ -414,16 +414,25 @@ impl CopyTraderPanel {
                     }
                 });
         });
+        let copier_pal = crate::theme::ThemePalette::for_theme(if ui.visuals().dark_mode {
+            crate::theme::AppTheme::Dark
+        } else {
+            crate::theme::AppTheme::Light
+        });
         if self.cfg.lot_mode == LotMode::Multiplier {
             ui.horizontal(|ui| {
                 ui.small(s.risk_mult);
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.cfg.risk_multiplier)
-                            .speed(0.05)
-                            .range(0.01..=100.0),
-                    )
-                    .changed()
+                if crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "copier_risk_mult_compact",
+                    &copier_pal,
+                    &mut self.cfg.risk_multiplier,
+                    |v| egui::DragValue::new(v).speed(0.05).range(0.01..=100.0),
+                    0.05,
+                    0.01,
+                    100.0,
+                )
+                .changed()
                 {
                     changed = true;
                 }
@@ -431,13 +440,17 @@ impl CopyTraderPanel {
         } else if self.cfg.lot_mode == LotMode::Fixed {
             ui.horizontal(|ui| {
                 ui.small(s.fixed_lot);
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut self.cfg.fixed_lot)
-                            .speed(0.01)
-                            .range(0.01..=100.0),
-                    )
-                    .changed()
+                if crate::ui_icons::drag_with_thumbwheel(
+                    ui,
+                    "copier_fixed_lot_compact",
+                    &copier_pal,
+                    &mut self.cfg.fixed_lot,
+                    |v| egui::DragValue::new(v).speed(0.01).range(0.01..=100.0),
+                    0.01,
+                    0.01,
+                    100.0,
+                )
+                .changed()
                 {
                     changed = true;
                 }
@@ -1103,12 +1116,44 @@ impl CopyTraderPanel {
                                                 );
                                             }
                                         });
+                                    let copier_pal = crate::theme::ThemePalette::for_theme(if ui.visuals().dark_mode {
+                                        crate::theme::AppTheme::Dark
+                                    } else {
+                                        crate::theme::AppTheme::Light
+                                    });
                                     ui.label(s.risk_mult);
-                                    ui.add(egui::DragValue::new(&mut self.cfg.risk_multiplier).speed(0.05).range(0.01..=100.0));
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "copier_risk_mult",
+                                        &copier_pal,
+                                        &mut self.cfg.risk_multiplier,
+                                        |v| egui::DragValue::new(v).speed(0.05).range(0.01..=100.0),
+                                        0.05,
+                                        0.01,
+                                        100.0,
+                                    );
                                     ui.label(s.fx_scale);
-                                    ui.add(egui::DragValue::new(&mut self.cfg.master_to_copier_fx).speed(0.01).range(0.01..=100.0));
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "copier_fx_scale",
+                                        &copier_pal,
+                                        &mut self.cfg.master_to_copier_fx,
+                                        |v| egui::DragValue::new(v).speed(0.01).range(0.01..=100.0),
+                                        0.01,
+                                        0.01,
+                                        100.0,
+                                    );
                                     ui.label(s.fixed_lot);
-                                    ui.add(egui::DragValue::new(&mut self.cfg.fixed_lot).speed(0.01).range(0.01..=100.0));
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "copier_fixed_lot",
+                                        &copier_pal,
+                                        &mut self.cfg.fixed_lot,
+                                        |v| egui::DragValue::new(v).speed(0.01).range(0.01..=100.0),
+                                        0.01,
+                                        0.01,
+                                        100.0,
+                                    );
                                 });
                                 ui.end_row();
 
@@ -1140,12 +1185,44 @@ impl CopyTraderPanel {
 
                                 ui.label(s.limits_bridge);
                                 ui.horizontal(|ui| {
+                                    let copier_pal = crate::theme::ThemePalette::for_theme(if ui.visuals().dark_mode {
+                                        crate::theme::AppTheme::Dark
+                                    } else {
+                                        crate::theme::AppTheme::Light
+                                    });
                                     ui.label(s.poll_ms);
-                                    ui.add(egui::DragValue::new(&mut self.cfg.poll_interval_ms).range(50..=5000));
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "copier_poll_ms",
+                                        &copier_pal,
+                                        &mut self.cfg.poll_interval_ms,
+                                        |v| egui::DragValue::new(v).range(50..=5000),
+                                        10.0,
+                                        50.0,
+                                        5000.0,
+                                    );
                                     ui.label(s.slippage_pts);
-                                    ui.add(egui::DragValue::new(&mut self.cfg.max_slippage_points).range(0..=500));
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "copier_slippage",
+                                        &copier_pal,
+                                        &mut self.cfg.max_slippage_points,
+                                        |v| egui::DragValue::new(v).range(0..=500),
+                                        1.0,
+                                        0.0,
+                                        500.0,
+                                    );
                                     ui.label(s.max_lot_cap);
-                                    ui.add(egui::DragValue::new(&mut self.cfg.max_lot_cap).speed(0.1).range(0.0..=1000.0));
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "copier_max_lot",
+                                        &copier_pal,
+                                        &mut self.cfg.max_lot_cap,
+                                        |v| egui::DragValue::new(v).speed(0.1).range(0.0..=1000.0),
+                                        0.1,
+                                        0.0,
+                                        1000.0,
+                                    );
                                     ui.label(s.magic_filter);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.magic_filter_text)

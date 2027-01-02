@@ -415,8 +415,11 @@ impl AdvancedMetaApp {
                 }) {
                     ind.enabled = !ind.enabled;
                 } else {
-                    let pal = self.palette();
-                    let color = if period == 20 { pal.ema20 } else { pal.ema50 };
+                    let color = if period == 20 {
+                        egui::Color32::from_rgb(56, 189, 248)
+                    } else {
+                        egui::Color32::from_rgb(245, 158, 11)
+                    };
                     let id = self.next_indicator_id;
                     self.next_indicator_id += 1;
                     self.indicators.push(crate::indicators::ChartIndicator {

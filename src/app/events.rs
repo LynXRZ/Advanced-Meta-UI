@@ -118,7 +118,55 @@ impl AdvancedMetaApp {
                             connected_account_mail_body(lang, &h.server, &h.currency, h.leverage, &h.terminal_path),
                         );
                     }
+                    let dst_exe = self.active_terminal_exe();
+                    let dst_login = h.account;
+                    let dst_symbols = h.symbols.clone();
+                    let (prev_exe, prev_login) = self
+                        .prev_terminal_for_remap
+                        .take()
+                        .unwrap_or_default();
                     self.hello = Some(h);
+                    if !dst_symbols.is_empty() {
+                        let resolve_on_broker = |sym: &str| -> Option<String> {
+                            if let Some(exact) = dst_symbols.iter().find(|s| s.eq_ignore_ascii_case(sym)) {
+                                return (exact != sym).then(|| exact.clone());
+                            }
+                            let direct = crate::mt5_pipe::resolve_symbol_for_account(sym, &dst_symbols);
+                            if let Some(found) = dst_symbols.iter().find(|s| s.eq_ignore_ascii_case(&direct)) {
+                                return Some(found.clone());
+                            }
+                            crate::multi_account::resolve_pair_match_for_target(
+                                &self.saved_pair_matches,
+                                (!prev_exe.is_empty()).then_some(prev_exe.as_str()),
+                                prev_login,
+                                &dst_exe,
+                                dst_login,
+                                sym,
+                                &dst_symbols,
+                            )
+                        };
+                        for pane in &mut self.panes {
+                            if let Some(new_sym) = resolve_on_broker(&pane.symbol) {
+                                pane.symbol = new_sym;
+                                pane.digits = infer_digits(&pane.symbol, None);
+                                pane.bars.clear();
+                            }
+                        }
+                        for tab in &mut self.chart_tabs {
+                            for pane in &mut tab.panes {
+                                if let Some(new_sym) = resolve_on_broker(&pane.symbol) {
+                                    pane.symbol = new_sym;
+                                    pane.digits = infer_digits(&pane.symbol, None);
+                                    pane.bars.clear();
+                                }
+                            }
+                        }
+                        for w in &mut self.watchlist {
+                            if let Some(new_sym) = resolve_on_broker(w) {
+                                *w = new_sym;
+                            }
+                        }
+                    }
                     for pane in &mut self.panes {
                         pane.has_more_history = true;
                         pane.loading_history = false;
@@ -276,6 +324,8 @@ impl AdvancedMetaApp {
                     let count_changed = items.len() != self.last_positions_count;
                     self.last_positions_count = items.len();
                     self.positions = items;
+                    let acct_key = self.selected_terminal.to_ascii_lowercase();
+                    self.sync_account_initial_risk(&acct_key, true);
                     if count_changed {
                         self.agenda.invalidate();
                     }
@@ -290,6 +340,8 @@ impl AdvancedMetaApp {
                 DriverEvent::Orders { items } => {
                     if !self.terminal_switching {
                         self.orders = items;
+                        let acct_key = self.selected_terminal.to_ascii_lowercase();
+                        self.sync_account_initial_risk(&acct_key, true);
                     }
                 }
                 DriverEvent::Exposure { items } => {
@@ -517,6 +569,39 @@ impl AdvancedMetaApp {
         }
     }
 
+    fn sync_account_initial_risk(&mut self, acct_key: &str, from_viewed: bool) {
+        if acct_key.is_empty() {
+            return;
+        }
+        let mut active = std::collections::HashSet::new();
+        if from_viewed {
+            for p in &self.positions {
+                active.insert(p.ticket);
+                if p.sl > 0.0 {
+                    let d = (p.open_price - p.sl).abs();
+                    if d > 1e-12 {
+                        self.initial_risk_by_account_ticket
+                            .entry((acct_key.to_string(), p.ticket))
+                            .or_insert(d);
+                    }
+                }
+            }
+            for o in &self.orders {
+                active.insert(o.ticket);
+                if o.sl > 0.0 {
+                    let d = (o.price - o.sl).abs();
+                    if d > 1e-12 {
+                        self.initial_risk_by_account_ticket
+                            .entry((acct_key.to_string(), o.ticket))
+                            .or_insert(d);
+                    }
+                }
+            }
+        }
+        self.initial_risk_by_account_ticket
+            .retain(|(k, t), _| k != acct_key || active.contains(t));
+    }
+
     pub(super) fn drain_multi_events(&mut self) {
         let lang = self.language;
         while let Ok(ev) = self.multi_bridge.event_rx.try_recv() {
@@ -524,6 +609,36 @@ impl AdvancedMetaApp {
                 MultiEvent::Snapshot(slots) => {
                     for s in &slots {
                         self.multi_enabled.entry(s.exe_path.clone()).or_insert(true);
+                        if s.connected && s.terminal_connected {
+                            let acct_key = s.exe_path.to_ascii_lowercase();
+                            let mut active = std::collections::HashSet::new();
+                            for p in &s.positions {
+                                let t = p.ticket as u64;
+                                active.insert(t);
+                                if p.sl > 0.0 {
+                                    let d = (p.open_price - p.sl).abs();
+                                    if d > 1e-12 {
+                                        self.initial_risk_by_account_ticket
+                                            .entry((acct_key.clone(), t))
+                                            .or_insert(d);
+                                    }
+                                }
+                            }
+                            for o in &s.orders {
+                                let t = o.ticket as u64;
+                                active.insert(t);
+                                if o.sl > 0.0 {
+                                    let d = (o.open_price - o.sl).abs();
+                                    if d > 1e-12 {
+                                        self.initial_risk_by_account_ticket
+                                            .entry((acct_key.clone(), t))
+                                            .or_insert(d);
+                                    }
+                                }
+                            }
+                            self.initial_risk_by_account_ticket
+                                .retain(|(k, t), _| k != &acct_key || active.contains(t));
+                        }
                     }
                     self.multi_slots = slots;
                 }
@@ -623,6 +738,7 @@ impl AdvancedMetaApp {
                                     self.saved_pair_matches.clone(),
                                 ),
                             );
+                            self.worker.send(&crate::protocol::DriverCommand::ReloadPairMatches);
                         }
                     }
                     let same_ui_pair = self.pair_match_ui.exe_a.eq_ignore_ascii_case(&exe_a)

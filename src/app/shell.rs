@@ -17,9 +17,11 @@ impl AdvancedMetaApp {
     pub(super) fn set_theme(&mut self, theme: AppTheme, ctx: &egui::Context) {
         if self.theme != theme {
             self.theme = theme;
-            apply_theme(ctx, theme);
+            let to = if theme.is_dark() { 0.0 } else { 1.0 };
+            self.theme_anim = Some((Instant::now(), self.theme_blend, to));
             self.native_theme_sync_frames = self.native_theme_sync_frames.max(2);
             save_theme(theme);
+            ctx.request_repaint();
         }
     }
 
@@ -38,14 +40,28 @@ impl AdvancedMetaApp {
     }
 
     pub(super) fn sync_native_theme_and_viewport(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        let expected_egui_theme = if self.theme.is_dark() {
-            egui::Theme::Dark
+        if let Some((start, from, to)) = self.theme_anim {
+            let u = (start.elapsed().as_secs_f32() / 0.28).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - u).powi(3);
+            self.theme_blend = from + (to - from) * eased;
+            if u >= 1.0 {
+                self.theme_anim = None;
+                self.theme_blend = to;
+                apply_theme(ctx, self.theme);
+            } else {
+                crate::theme::apply_blended_theme(ctx, self.theme_blend);
+                ctx.request_repaint();
+            }
         } else {
-            egui::Theme::Light
-        };
-        if ctx.theme() != expected_egui_theme {
-            apply_theme(ctx, self.theme);
-            self.native_theme_sync_frames = self.native_theme_sync_frames.max(2);
+            let expected_egui_theme = if self.theme.is_dark() {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            };
+            if ctx.theme() != expected_egui_theme {
+                apply_theme(ctx, self.theme);
+                self.native_theme_sync_frames = self.native_theme_sync_frames.max(2);
+            }
         }
         // Applying mid-drag rescales the size slider under the pointer, so wait for release.
         if (self.font_preset != self.last_applied_font_preset
@@ -409,11 +425,29 @@ impl AdvancedMetaApp {
                 self.render_right_rail_icons(ui, pal, true);
             });
 
-        // 2b. Expandable Right Drawer (Watchlist or Alarms) -- only once a
-        // tab is actually pinned open; otherwise just the bare rail above.
-        if self.right_drawer != RightDrawerTab::None {
+        // 2b. Expandable Right Drawer (Watchlist or Alarms) -- smoothly animated open/close.
+        let drawer_open = self.right_drawer != RightDrawerTab::None;
+        let last_tab_id = egui::Id::unique("right_drawer_last_tab");
+        if drawer_open {
+            ui.ctx().data_mut(|d| d.insert_temp(last_tab_id, self.right_drawer));
+        }
+        let active_tab = if drawer_open {
+            self.right_drawer
+        } else {
+            ui.ctx()
+                .data(|d| d.get_temp::<RightDrawerTab>(last_tab_id))
+                .unwrap_or(RightDrawerTab::None)
+        };
+        let drawer_t = ui.ctx().animate_bool_with_time(
+            egui::Id::unique("right_drawer_open_anim"),
+            drawer_open,
+            0.18,
+        );
+        if drawer_t > 0.0 && drawer_t < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        if drawer_t > 0.01 && active_tab != RightDrawerTab::None {
             let s = self.s();
-            let active_tab = self.right_drawer;
             let mut collapse = false;
             let mut alarm_actions = Vec::new();
             let avail_rect = ui.available_rect_before_wrap();
@@ -433,108 +467,147 @@ impl AdvancedMetaApp {
                 self.right_drawer_width = self.right_drawer_width.clamp(220.0, max_drawer_w);
             }
 
-            let panel_resp = egui::Panel::right("right_drawer")
-                .resizable(false)
-                .exact_size(self.right_drawer_width)
-                .max_size(self.right_drawer_width)
-                .show_separator_line(true)
-                .show(ui, |ui| {
-                    let clip = ui.clip_rect().intersect(ui.max_rect());
-                    ui.set_clip_rect(clip);
-                    ui.set_max_width(ui.available_width());
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    ui.horizontal(|ui| {
-                        let title = match active_tab {
-                            RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
-                            RightDrawerTab::Drawings => s.shell.drawer_drawings_title,
-                            RightDrawerTab::Indicators => s.shell.drawer_indicators_title,
-                            RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
-                            RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
-                            RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
-                            RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
-                            RightDrawerTab::News => s.shell.drawer_news_title,
-                            RightDrawerTab::Info => self.language.pick([
-                                "INFORMATION",
-                                "BİLGİ",
-                                "INFORMATION",
-                                "INFORMATIONS",
-                                "INFORMACIÓN",
-                                "INFORMAZIONI",
-                                "INFORMAÇÕES",
-                                "जानकारी",
-                                "ИНФОРМАЦИЯ",
-                                "معلومات",
-                            ]),
-                            RightDrawerTab::Settings => s.settings.window_title,
-                            RightDrawerTab::None => "",
-                        };
-                        ui.strong(title);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if crate::ui_icons::small_icon_button(
-                                ui,
-                                crate::ui_icons::UiIcon::ChevronsRight,
-                                12.0,
-                                ui.visuals().text_color(),
-                            )
-                            .on_hover_text(s.shell.drawer_collapse_hover)
-                            .clicked()
-                            {
-                                collapse = true;
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    match active_tab {
-                        RightDrawerTab::Watchlist => self.render_right_watchlist(ui),
-                        RightDrawerTab::Drawings => self.render_right_drawings(ui),
-                        RightDrawerTab::Indicators => self.render_right_indicators(ui),
-                        RightDrawerTab::Alarms => {
-                            alarm_actions = self.render_right_alarms(ui, all_symbols);
+            let drawer_w = self.right_drawer_width;
+            let anim_w = (drawer_w * drawer_t).max(1.0);
+            let mut render_drawer_body = |ui: &mut egui::Ui| {
+                ui.set_max_width(ui.available_width());
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                ui.horizontal(|ui| {
+                    let title = match active_tab {
+                        RightDrawerTab::Watchlist => s.shell.drawer_watchlist_title,
+                        RightDrawerTab::Drawings => s.shell.drawer_drawings_title,
+                        RightDrawerTab::Indicators => s.shell.drawer_indicators_title,
+                        RightDrawerTab::Alarms => s.shell.drawer_alarms_title,
+                        RightDrawerTab::Accounts => s.shell.drawer_accounts_title,
+                        RightDrawerTab::Guardian => s.shell.drawer_guardian_title,
+                        RightDrawerTab::Agenda => s.shell.drawer_agenda_title,
+                        RightDrawerTab::News => s.shell.drawer_news_title,
+                        RightDrawerTab::Info => self.language.pick([
+                            "INFORMATION",
+                            "BİLGİ",
+                            "INFORMATION",
+                            "INFORMATIONS",
+                            "INFORMACIÓN",
+                            "INFORMAZIONI",
+                            "INFORMAÇÕES",
+                            "जानकारी",
+                            "ИНФОРМАЦИЯ",
+                            "معلومات",
+                        ]),
+                        RightDrawerTab::Settings => s.settings.window_title,
+                        RightDrawerTab::None => "",
+                    };
+                    ui.strong(title);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui_icons::small_icon_button(
+                            ui,
+                            crate::ui_icons::UiIcon::ChevronsRight,
+                            12.0,
+                            ui.visuals().text_color(),
+                        )
+                        .on_hover_text(s.shell.drawer_collapse_hover)
+                        .clicked()
+                        {
+                            collapse = true;
                         }
-                        RightDrawerTab::Accounts => self.render_right_accounts(ui),
-                        RightDrawerTab::Guardian => self.render_right_guardian(ui),
-                        RightDrawerTab::Agenda => self.render_right_agenda(ui),
-                        RightDrawerTab::News => self.render_right_news(ui),
-                        RightDrawerTab::Info => self.render_right_info(ui),
-                        RightDrawerTab::Settings => self.render_right_settings(ui),
-                        RightDrawerTab::None => {}
-                    }
+                    });
                 });
+                ui.separator();
 
-            let panel_rect = panel_resp.response.rect;
-            let split_rect = egui::Rect::from_min_max(
-                egui::Pos2::new(panel_rect.min.x - 5.0, panel_rect.min.y),
-                egui::Pos2::new(panel_rect.min.x + 5.0, panel_rect.max.y),
-            );
-            let split_resp = ui.interact(split_rect, splitter_id, egui::Sense::click_and_drag());
-            if split_resp.hovered() || split_resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                let col = if split_resp.dragged() {
-                    pal.splitter_drag
-                } else {
-                    pal.splitter_hover
-                };
-                ui.ctx()
-                    .layer_painter(egui::LayerId::new(
-                        egui::Order::Foreground,
-                        ui.scope_id().with("right_drawer_splitter_line"),
-                    ))
-                    .line_segment(
-                        [
-                            egui::Pos2::new(panel_rect.min.x, panel_rect.min.y),
-                            egui::Pos2::new(panel_rect.min.x, panel_rect.max.y),
-                        ],
-                        Stroke::new(2.0, col),
-                    );
-            }
-            if split_resp.dragged() {
-                if let Some(pos) = ui.ctx().pointer_latest_pos() {
-                    self.right_drawer_width = (right_edge_x - pos.x).clamp(220.0, max_drawer_w);
+                match active_tab {
+                    RightDrawerTab::Watchlist => self.render_right_watchlist(ui),
+                    RightDrawerTab::Drawings => self.render_right_drawings(ui),
+                    RightDrawerTab::Indicators => self.render_right_indicators(ui),
+                    RightDrawerTab::Alarms => {
+                        alarm_actions = self.render_right_alarms(ui, all_symbols);
+                    }
+                    RightDrawerTab::Accounts => self.render_right_accounts(ui),
+                    RightDrawerTab::Guardian => self.render_right_guardian(ui),
+                    RightDrawerTab::Agenda => self.render_right_agenda(ui),
+                    RightDrawerTab::News => self.render_right_news(ui),
+                    RightDrawerTab::Info => self.render_right_info(ui),
+                    RightDrawerTab::Settings => self.render_right_settings(ui),
+                    RightDrawerTab::None => {}
                 }
-                ui.ctx().request_repaint();
-            } else if split_resp.double_clicked() {
-                self.right_drawer_width = 340.0;
+            };
+
+            if drawer_t >= 0.99 && drawer_open {
+                let panel_resp = egui::Panel::right("right_drawer")
+                    .resizable(false)
+                    .min_size(0.0)
+                    .exact_size(drawer_w)
+                    .show_separator_line(true)
+                    .show(ui, |ui| {
+                        render_drawer_body(ui);
+                    });
+
+                let panel_rect = panel_resp.response.rect;
+                let split_rect = egui::Rect::from_min_max(
+                    egui::Pos2::new(panel_rect.min.x - 5.0, panel_rect.min.y),
+                    egui::Pos2::new(panel_rect.min.x + 5.0, panel_rect.max.y),
+                );
+                let split_resp = ui.interact(split_rect, splitter_id, egui::Sense::click_and_drag());
+                if split_resp.hovered() || split_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    let col = if split_resp.dragged() {
+                        pal.splitter_drag
+                    } else {
+                        pal.splitter_hover
+                    };
+                    ui.ctx()
+                        .layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            ui.scope_id().with("right_drawer_splitter_line"),
+                        ))
+                        .line_segment(
+                            [
+                                egui::Pos2::new(panel_rect.min.x, panel_rect.min.y),
+                                egui::Pos2::new(panel_rect.min.x, panel_rect.max.y),
+                            ],
+                            Stroke::new(2.0, col),
+                        );
+                }
+                if split_resp.dragged() {
+                    if let Some(pos) = ui.ctx().pointer_latest_pos() {
+                        self.right_drawer_width = (right_edge_x - pos.x).clamp(220.0, max_drawer_w);
+                    }
+                    ui.ctx().request_repaint();
+                } else if split_resp.double_clicked() {
+                    self.right_drawer_width = 340.0;
+                }
+            } else {
+                // Reserve the animated width in `Panel::right("right_drawer")` and render
+                // the full-width body in a clipped child UI on the same layer so the
+                // chart resizes 1:1, `right_rail` is never covered or pushed, and `Area`
+                // viewport-constraining never shifts or hides the drawer mid-slide.
+                egui::Panel::right("right_drawer")
+                    .resizable(false)
+                    .min_size(0.0)
+                    .exact_size(anim_w)
+                    .frame(
+                        egui::Frame::side_top_panel(ui.style())
+                            .fill(pal.panel_fill)
+                            .inner_margin(egui::Margin::ZERO),
+                    )
+                    .show_separator_line(anim_w >= 4.0)
+                    .show(ui, |ui| {
+                        let slide_rect = ui.max_rect();
+                        let margin = ui.style().spacing.window_margin;
+                        let content_rect = egui::Rect::from_min_size(
+                            slide_rect.min + egui::vec2(margin.left as f32, margin.top as f32),
+                            egui::vec2(
+                                (drawer_w - margin.sum().x).max(120.0),
+                                (slide_rect.height() - margin.sum().y).max(40.0),
+                            ),
+                        );
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(content_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        child.set_clip_rect(slide_rect.intersect(ui.clip_rect()));
+                        render_drawer_body(&mut child);
+                    });
             }
             if collapse {
                 self.right_drawer = RightDrawerTab::None;
@@ -1185,6 +1258,60 @@ impl AdvancedMetaApp {
                             self.notifications.mark_all_read();
                         }
                     }
+
+                    ui.separator();
+                    let tz_secs = crate::config::effective_tz_offset_secs();
+                    let now_tz = chrono::Utc::now() + chrono::Duration::seconds(tz_secs as i64);
+                    let abs_m = (tz_secs / 60).abs();
+                    let sign = if tz_secs >= 0 { '+' } else { '-' };
+                    let utc_tag = if abs_m % 60 == 0 {
+                        format!("UTC{}{}", sign, abs_m / 60)
+                    } else {
+                        format!("UTC{}{}:{:02}", sign, abs_m / 60, abs_m % 60)
+                    };
+                    let clock_text = format!("{} ({})", now_tz.format("%H:%M:%S"), utc_tag);
+                    let tz_btn = ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(clock_text).monospace().size(13.5),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(s.settings.timezone_heading);
+                    if tz_btn.clicked() {
+                        nc_clicked = true;
+                    }
+                    egui::Popup::menu(&tz_btn)
+                        .align(egui::RectAlign::TOP_END)
+                        .show(|ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                let auto_lbl = if self.timezone_auto {
+                                    format!("{} ({})", s.settings.timezone_auto, utc_tag)
+                                } else {
+                                    s.settings.timezone_auto.to_string()
+                                };
+                                if ui.selectable_label(self.timezone_auto, auto_lbl).clicked() {
+                                    self.timezone_auto = true;
+                                    crate::config::set_app_timezone(
+                                        true,
+                                        self.timezone_offset_minutes,
+                                    );
+                                }
+                                ui.separator();
+                                for &(mins, label) in crate::config::TIMEZONE_OFFSETS {
+                                    let selected = !self.timezone_auto
+                                        && self.timezone_offset_minutes == mins;
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        self.timezone_auto = false;
+                                        self.timezone_offset_minutes = mins;
+                                        crate::config::set_app_timezone(false, mins);
+                                    }
+                                }
+                            });
+                    });
                 });
             });
             if bar_resp.clicked() && !nc_clicked {
@@ -2126,22 +2253,6 @@ impl AdvancedMetaApp {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 match self.settings_tab {
                     SettingsTab::General => {
-                        ui.strong(s.settings.theme_heading);
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            for theme_opt in [AppTheme::Dark, AppTheme::Light] {
-                                let selected = self.theme == theme_opt;
-                                let theme_lbl = match theme_opt {
-                                    AppTheme::Dark => s.settings.theme_dark_label,
-                                    AppTheme::Light => s.settings.theme_light_label,
-                                };
-                                if ui.radio(selected, theme_lbl).clicked() && !selected {
-                                    chosen_theme = Some(theme_opt);
-                                }
-                            }
-                        });
-
-                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let name = |preset: FontPreset| match preset {
                                 FontPreset::Tahoma => "Tahoma",
@@ -2241,6 +2352,30 @@ impl AdvancedMetaApp {
 
                         ui.add_space(8.0);
                         ui.separator();
+                        ui.strong(self.language.pick([
+                            "Notifications",
+                            "Bildirimler",
+                            "Benachrichtigungen",
+                            "Notifications",
+                            "Notificaciones",
+                            "Notifiche",
+                            "Notificações",
+                            "सूचनाएँ",
+                            "Уведомления",
+                            "اطلاعات",
+                        ]));
+                        ui.add_space(4.0);
+                        let notif_pal = ThemePalette::for_theme(self.theme);
+                        super::notifications::render_notification_placement_picker(
+                            ui,
+                            "settings_notif_placement",
+                            &mut self.notification_position,
+                            &notif_pal,
+                            self.language,
+                        );
+
+                        ui.add_space(8.0);
+                        ui.separator();
                         ui.strong(s.settings.privacy_heading);
                         ui.add_space(4.0);
                         ui.checkbox(&mut self.hide_sensitive_info, s.settings.hide_sensitive_info)
@@ -2262,6 +2397,147 @@ impl AdvancedMetaApp {
                         }
                     }
                     SettingsTab::Theme => {
+                        ui.strong(s.settings.theme_heading);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let is_light = self.theme == AppTheme::Light;
+                            let pal = self.palette();
+                            let dark_col = if !is_light {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                pal.muted_fg
+                            };
+                            let light_col = if is_light {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                pal.muted_fg
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(s.settings.theme_dark_label).color(dark_col),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                                && is_light
+                            {
+                                chosen_theme = Some(AppTheme::Dark);
+                            }
+
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(54.0, 26.0),
+                                egui::Sense::click(),
+                            );
+                            let t = ui.ctx().animate_bool_with_time(resp.id, is_light, 0.16);
+                            let track_dark = egui::Color32::from_rgb(28, 36, 54);
+                            let track_light = egui::Color32::from_rgb(218, 232, 248);
+                            let lerp_u8 = |a: u8, b: u8| -> u8 {
+                                (a as f32 + (b as f32 - a as f32) * t).round() as u8
+                            };
+                            let track_fill = egui::Color32::from_rgb(
+                                lerp_u8(track_dark.r(), track_light.r()),
+                                lerp_u8(track_dark.g(), track_light.g()),
+                                lerp_u8(track_dark.b(), track_light.b()),
+                            );
+                            let border_col = if resp.hovered() {
+                                pal.accent
+                            } else {
+                                pal.chart_border
+                            };
+                            let r_round = rect.height() * 0.5;
+                            ui.painter().rect_filled(rect, r_round, track_fill);
+                            ui.painter().rect_stroke(
+                                rect,
+                                r_round,
+                                egui::Stroke::new(1.0, border_col),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            if t < 0.85 {
+                                let star_c = egui::Color32::from_rgba_unmultiplied(
+                                    210,
+                                    224,
+                                    255,
+                                    ((1.0 - t) * 160.0) as u8,
+                                );
+                                ui.painter().circle_filled(
+                                    egui::pos2(rect.right() - 12.0, rect.top() + 8.0),
+                                    1.2,
+                                    star_c,
+                                );
+                                ui.painter().circle_filled(
+                                    egui::pos2(rect.right() - 17.0, rect.bottom() - 8.5),
+                                    0.9,
+                                    star_c,
+                                );
+                            }
+
+                            let pad = 3.0;
+                            let knob_r = (rect.height() - pad * 2.0) * 0.5;
+                            let x_min = rect.left() + pad + knob_r;
+                            let x_max = rect.right() - pad - knob_r;
+                            let knob_c = egui::pos2(x_min + (x_max - x_min) * t, rect.center().y);
+                            ui.painter().circle_filled(
+                                knob_c + egui::vec2(0.0, 1.0),
+                                knob_r,
+                                egui::Color32::from_black_alpha(50),
+                            );
+                            let knob_fill = egui::Color32::from_rgb(
+                                lerp_u8(52, 255),
+                                lerp_u8(66, 206),
+                                lerp_u8(96, 84),
+                            );
+                            ui.painter().circle_filled(knob_c, knob_r, knob_fill);
+                            if t < 0.5 {
+                                let moon_c = egui::Color32::from_rgb(235, 242, 255);
+                                ui.painter().circle_filled(knob_c, knob_r * 0.52, moon_c);
+                                ui.painter().circle_filled(
+                                    knob_c + egui::vec2(knob_r * 0.28, -knob_r * 0.2),
+                                    knob_r * 0.44,
+                                    knob_fill,
+                                );
+                            } else {
+                                let sun_c = egui::Color32::from_rgb(255, 248, 220);
+                                ui.painter().circle_filled(knob_c, knob_r * 0.42, sun_c);
+                                for k in 0..8 {
+                                    let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                                    let dir = egui::vec2(ang.cos(), ang.sin());
+                                    ui.painter().line_segment(
+                                        [
+                                            knob_c + dir * (knob_r * 0.56),
+                                            knob_c + dir * (knob_r * 0.78),
+                                        ],
+                                        egui::Stroke::new(1.2, sun_c),
+                                    );
+                                }
+                            }
+
+                            if resp.clicked() {
+                                chosen_theme = Some(if is_light {
+                                    AppTheme::Dark
+                                } else {
+                                    AppTheme::Light
+                                });
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(s.settings.theme_light_label)
+                                            .color(light_col),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                                && !is_light
+                            {
+                                chosen_theme = Some(AppTheme::Light);
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
                         let lang = self.language;
                         let t = |all: [&'static str; 10]| lang.pick(all);
                         ui.horizontal(|ui| {
@@ -2476,7 +2752,6 @@ impl AdvancedMetaApp {
                                         "Линейный график",
                                         "لائن سیریز",
                                     ]), &mut self.custom_theme.line_series);
-                                    edit_rgba_pair(ui, "EMA 20 / EMA 50", &mut self.custom_theme.ema20, &mut self.custom_theme.ema50);
 
                                     ui.add_space(6.0);
                                     ui.separator();
@@ -2653,11 +2928,21 @@ impl AdvancedMetaApp {
                             ui.indent("renko_brick_indent", |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(s.settings.renko_brick_size_label);
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.renko_brick_size)
-                                            .range(0.0..=100_000.0)
-                                            .speed(0.0005)
-                                            .max_decimals(5),
+                                    let s_pal = self.palette();
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "renko_brick",
+                                        &s_pal,
+                                        &mut self.renko_brick_size,
+                                        |v| {
+                                            egui::DragValue::new(v)
+                                                .range(0.0..=100_000.0)
+                                                .speed(0.0005)
+                                                .max_decimals(5)
+                                        },
+                                        0.001,
+                                        0.0,
+                                        100_000.0,
                                     );
                                     ui.small(s.settings.renko_auto_hint);
                                 })
@@ -2694,12 +2979,22 @@ impl AdvancedMetaApp {
                                 .on_hover_text(s.settings.chart_hover_style_hover);
                                 ui.horizontal(|ui| {
                                     ui.label(s.settings.chart_hover_deadzone_label);
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.chart_hover_deadzone_px)
-                                            .range(0.0..=50.0)
-                                            .speed(0.5)
-                                            .fixed_decimals(0)
-                                            .suffix(" px"),
+                                    let s_pal = self.palette();
+                                    crate::ui_icons::drag_with_thumbwheel(
+                                        ui,
+                                        "hover_deadzone",
+                                        &s_pal,
+                                        &mut self.chart_hover_deadzone_px,
+                                        |v| {
+                                            egui::DragValue::new(v)
+                                                .range(0.0..=50.0)
+                                                .speed(0.5)
+                                                .fixed_decimals(0)
+                                                .suffix(" px")
+                                        },
+                                        1.0,
+                                        0.0,
+                                        50.0,
                                     );
                                 })
                                 .response
@@ -3045,7 +3340,7 @@ fn draw_right_rail_button(
             egui::StrokeKind::Inside,
         );
     }
-    egui::Image::new(icon).tint(fg).paint_at(ui, rect.shrink(6.0));
+    egui::Image::new(icon).tint(fg).paint_at(ui, rect.shrink(3.5));
     resp
 }
 

@@ -1982,7 +1982,7 @@ impl DirectMt5Client {
                     live_sl = norm_sl;
                     live_tp = norm_tp;
                 } else {
-                    extra_err = format!("Opened #{}, SL/TP failed: {} {}", pos_id, sltp.retcode, sltp.ret_comment);
+                    extra_err = format!("Opened #{}, SL/TP failed: {}", pos_id, sltp.ret_comment);
                 }
             } else {
                 extra_err = "Opened market position, but ticket was not found to attach SL/TP".to_string();
