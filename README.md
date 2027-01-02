@@ -23,7 +23,7 @@ Advanced charting and trading front end for MetaTrader 5, built with rust.
 - Economic news from ForexFactory, TradingView or FXStreet, with day boxes, red live-time line, automatic post-release `Actual` enrichment, chart markers, and high-impact alerts.
 - Price alarms with priority colors, custom sounds, and chart lines.
 - Native Windows notifications, Notification Center, Hide MT5 taskbar windows, and transparency / click-through overlay.
-- English and Turkish interface.
+- 10 languages with automatic Windows UI language detection on first launch: English, Türkçe, Deutsch, Français, Español, Italiano, Português, Hindi, Russian, and Urdu.
 
 Community: [Discord](https://discord.gg/DVaUtwcwG) · See [CHANGELOG.md](CHANGELOG.md) for release details.
 
